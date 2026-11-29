@@ -82,6 +82,7 @@ def other_profile(monkeypatch):
         "_factory_mcp",
         "_factory_base",
         "_factory_meters",
+        "_factory_gardening",
         "_factory_policy",
         "_factory_recreate",
         "_factory_status",

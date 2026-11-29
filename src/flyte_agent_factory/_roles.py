@@ -11,6 +11,8 @@ from __future__ import annotations
 SUBAGENT_ACTION = "subagent"
 #: Flyte keeps at most this many characters of a short name (`task_serde._MAX_TASK_SHORT_NAME_LENGTH`).
 _SHORT_NAME_MAX = 63
+#: The session sub-agent roles, one per `_assets/agents/<role>.md`; `_policy` builds Codex keys from them.
+SESSION_ROLES = ("scope", "discover", "prototype", "shape", "build", "verify")
 
 #: alias -> the role it stands for. Removing the aliases is a gardening item after the rename window.
 ROLE_ALIASES = {"product": "scope", "designer": "shape", "dev": "build", "qa": "verify"}

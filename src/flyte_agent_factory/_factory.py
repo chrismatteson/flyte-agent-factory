@@ -29,6 +29,7 @@ from flyte_agent_factory import (
     _deploy,
     _factory_base,
     _factory_envs,
+    _factory_gardening,
     _factory_grants,
     _factory_live,
     _factory_meters,
@@ -39,7 +40,6 @@ from flyte_agent_factory import (
     _gardening,
     _gates,
     _git,
-    _github,
     _issues,
     _names,
     _oss_follow,
@@ -391,94 +391,12 @@ def _loop_issue(request: _queue.Request) -> bool:
     )
 
 
-def _ended_at(run: remote.Run) -> float | None:
-    """When a terminal run ended, as a timestamp; None while it has not."""
-    status = run.pb2.action.status
-    if not status.HasField("end_time"):
-        return None
-    return cast(float, status.end_time.ToDatetime().replace(tzinfo=timezone.utc).timestamp())
-
-
-def _gardening_targets() -> list[_gardening.Target] | None:
-    """Return the owner's targets from the workspace's default branch, or None when they cannot be read.
-
-    A workspace without `gardening.toml` has no targets: gardening is opt-in.
-    """
-    profile = _factory_base.PROFILE
-    if not (profile.github.configured and _deploy.GITHUB_KEY_ENV in os.environ and profile.repo):
-        return None
-    app = _github.GithubApp(
-        profile.github.app_id, os.environ[_deploy.GITHUB_KEY_ENV], permissions=_github.CONTENTS_READ
-    )
-    try:
-        text = app.read_file(_github.parse_repo(profile.repo), _gardening.FILE)
-    except _github.GithubError as exc:
-        if exc.status == 404:
-            return []
-        raise
-    return _gardening.parse(text, profile.repos)
-
-
-def gardening_decision(now: float | None = None) -> tuple[str, list[str]]:
-    """How a queued gardening launch ranks now (`_gardening.priority`), read from Flyte, state and GitHub."""
-    now = time.time() if now is None else now
-    runs = [
-        ended
-        for run in _factory_base._labelled_runs(_gardening.NAME, limit=50)
-        if _factory_base._phase(run) == "SUCCEEDED" and (ended := _ended_at(run)) is not None
-    ]
-    open_issues = 0
-    if (
-        _factory_base.PROFILE.github.configured
-        and _deploy.GITHUB_KEY_ENV in os.environ
-        and _factory_base.PROFILE.repo
-    ):
-        app = _github.GithubApp(
-            _factory_base.PROFILE.github.app_id,
-            os.environ[_deploy.GITHUB_KEY_ENV],
-            permissions=_github.ISSUES_READ,
-        )
-        open_issues = len(app.open_issues(_github.parse_repo(_factory_base.PROFILE.repo), _gardening.LABEL))
-    regression = _gardening.regressed(_gardening.read_counts())
-    # With the targets unknown, a reserved slot could go to a launch that has nothing to tend.
-    try:
-        targets = _gardening_targets()
-    except (*REMOTE_ERRORS, _github.GithubError) as exc:
-        return "low", [f"gardening targets unknown: {type(exc).__name__}: {exc}"]
-    if targets is None:
-        return "low", ["gardening targets unknown: GitHub or the workspace repository is not configured"]
-    return _gardening.priority(
-        now, runs, regression, open_issues, _factory_base.PROFILE.gardening, len(targets)
-    )
-
-
-def effective_priority(request: _queue.Request) -> str:
-    """Return the priority `request` is admitted by: its own, except a low gardening launch may rise."""
-    if request.priority != "low" or request.name != _gardening.NAME:
-        return request.priority
-    try:
-        return gardening_decision()[0]
-    except (*REMOTE_ERRORS, _github.GithubError) as exc:  # unknown is the quiet case: stay low
-        print(f"[queue] gardening priority unavailable, staying low: {type(exc).__name__}: {exc}", flush=True)
-        return "low"
-
-
-def gardening_status() -> str:
-    """Return the overview line for a waiting gardening launch, or "" when none waits."""
-    if not any(e.name == _gardening.NAME for e in _queue.pending(_factory_base.queue_root())):
-        return ""
-    try:
-        return _gardening.describe(*gardening_decision())
-    except (*REMOTE_ERRORS, _github.GithubError) as exc:
-        return f"gardening: priority unknown ({type(exc).__name__})"
-
-
 def _dispatch_pending(queue: str, waiting: list[_queue.Entry], exclude_run: str) -> list[str]:
     waiting = [e for e in waiting if not _reconcile(queue, e)]
     waits = _factory_policy.Waits()
     # `dispatch` passed only entries with a readable request. Python's sort is stable: within one priority
     # the order stays oldest first, with loop issues last.
-    levels = [effective_priority(cast(_queue.Request, e.request)) for e in waiting]
+    levels = [_factory_gardening.effective_priority(cast(_queue.Request, e.request)) for e in waiting]
     admission = _gardening.Admission(levels, [_loop_issue(cast(_queue.Request, e.request)) for e in waiting])
     all_live = operated_live()
     live = [r for r in all_live if r.name != exclude_run]
@@ -911,7 +829,7 @@ def queue_view(now: float | None = None) -> dict[str, Any]:
     view: dict[str, Any] = {"slots": slots, "queue": rows, "recent": recent}
     if holds := _factory_meters.reserve_holds(now=now):
         view["reserve"] = holds
-    if line := gardening_status():
+    if line := _factory_gardening.gardening_status():
         view["gardening"] = line
     return view
 
@@ -993,6 +911,7 @@ def read_status(name: str, rows: int = 40) -> dict[str, Any]:
         name=data.get("project") or result["name"],
         run_phase=_factory_base._phase(run),
         **_factory_status.phase_fields(phase),
+        **_factory_status.report_checkpoint_fields(data, time.time()),
         goal=data.get("goal", ""),
         verdict=data.get("verdict") or _dashboard.verdict(data),
         activity=data.get("activity") or _factory_status._html_activity(page),
@@ -1417,8 +1336,8 @@ async def scan_targets(names: list[str]) -> dict[str, dict[str, Any]]:
 async def garden_weekly() -> str:
     """Scan the targets, then queue the gardening project at low priority.
 
-    The scan records the standards-gate findings that `dispatch` weighs (`gardening_decision`) when it
-    decides whether the launch takes a slot early.
+    The scan records the standards-gate findings that `dispatch` weighs
+    (`_factory_gardening.gardening_decision`) when it decides whether the launch takes a slot early.
     """
     _union_identity.establish()
     if skipped := await _tick_guard.skip_reason(_deploy.GARDEN_TASK, project=PROJECT, domain=DOMAIN):

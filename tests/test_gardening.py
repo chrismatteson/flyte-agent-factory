@@ -16,6 +16,7 @@ from flyte_agent_factory import (
     _deploy,
     _factory,
     _factory_base,
+    _factory_gardening,
     _gardening,
     _gate_base,
     _gate_scope,
@@ -220,7 +221,7 @@ def enqueue(world, name, at, priority="normal"):
 
 
 def test_a_reserved_gardening_launch_takes_the_slot_ahead_of_normal_work(flyte_world, monkeypatch):
-    monkeypatch.setattr(_factory, "gardening_decision", lambda now=None: ("reserved", ["why"]))
+    monkeypatch.setattr(_factory_gardening, "gardening_decision", lambda now=None: ("reserved", ["why"]))
     flyte_world.add("one", _factory_base.SLOTS[0])
     enqueue(flyte_world, "work", 1.0)
     enqueue(flyte_world, _gardening.NAME, 2.0, "low")
@@ -228,7 +229,7 @@ def test_a_reserved_gardening_launch_takes_the_slot_ahead_of_normal_work(flyte_w
 
 
 def test_a_reserved_gardening_launch_waits_for_an_expedite_one(flyte_world, monkeypatch):
-    monkeypatch.setattr(_factory, "gardening_decision", lambda now=None: ("reserved", ["why"]))
+    monkeypatch.setattr(_factory_gardening, "gardening_decision", lambda now=None: ("reserved", ["why"]))
     flyte_world.add("one", _factory_base.SLOTS[0])
     enqueue(flyte_world, _gardening.NAME, 1.0, "low")
     enqueue(flyte_world, "urgent", 2.0, "expedite")
@@ -236,7 +237,7 @@ def test_a_reserved_gardening_launch_waits_for_an_expedite_one(flyte_world, monk
 
 
 def test_an_escalated_gardening_launch_is_served_in_order_with_normal_work(flyte_world, monkeypatch):
-    monkeypatch.setattr(_factory, "gardening_decision", lambda now=None: ("normal", ["why"]))
+    monkeypatch.setattr(_factory_gardening, "gardening_decision", lambda now=None: ("normal", ["why"]))
     flyte_world.add("one", _factory_base.SLOTS[0])
     enqueue(flyte_world, _gardening.NAME, 1.0, "low")
     enqueue(flyte_world, "work", 2.0)
@@ -244,7 +245,7 @@ def test_an_escalated_gardening_launch_is_served_in_order_with_normal_work(flyte
 
 
 def test_a_low_gardening_launch_waits_behind_normal_work(flyte_world, monkeypatch):
-    monkeypatch.setattr(_factory, "gardening_decision", lambda now=None: ("low", []))
+    monkeypatch.setattr(_factory_gardening, "gardening_decision", lambda now=None: ("low", []))
     flyte_world.add("one", _factory_base.SLOTS[0])
     enqueue(flyte_world, _gardening.NAME, 1.0, "low")
     enqueue(flyte_world, "work", 2.0)
@@ -255,18 +256,18 @@ def test_an_unreadable_decision_leaves_the_launch_low(flyte_world, monkeypatch):
     def broken(now=None):
         raise RuntimeError("no network")
 
-    monkeypatch.setattr(_factory, "gardening_decision", broken)
+    monkeypatch.setattr(_factory_gardening, "gardening_decision", broken)
     enqueue(flyte_world, _gardening.NAME, 1.0, "low")
     request = _queue.pending(flyte_world.queue)[0].request
     assert request is not None
-    assert _factory.effective_priority(request) == "low"
+    assert _factory_gardening.effective_priority(request) == "low"
 
 
 def test_only_a_low_gardening_launch_is_ever_raised(monkeypatch):
-    monkeypatch.setattr(_factory, "gardening_decision", lambda now=None: pytest.fail("not asked"))
+    monkeypatch.setattr(_factory_gardening, "gardening_decision", lambda now=None: pytest.fail("not asked"))
     for name, priority in (("other", "low"), (_gardening.NAME, "normal"), (_gardening.NAME, "expedite")):
         request = _queue.Request(name, 1, "new", "b", "opus", "r", "", {}, 1.0, priority=priority)
-        assert _factory.effective_priority(request) == priority
+        assert _factory_gardening.effective_priority(request) == priority
 
 
 # --- the overview (H5)
@@ -276,7 +277,7 @@ def test_the_overview_reports_why_gardening_is_raised(flyte_world, monkeypatch):
     from ops import operate
 
     reasons = ["no completed run in 9 days"]
-    monkeypatch.setattr(_factory, "gardening_decision", lambda now=None: ("normal", reasons))
+    monkeypatch.setattr(_factory_gardening, "gardening_decision", lambda now=None: ("normal", reasons))
     enqueue(flyte_world, _gardening.NAME, time.time(), "low")
     line = "gardening: normal priority (no completed run in 9 days)"
     assert _factory.queue_view()["gardening"] == line
@@ -299,25 +300,25 @@ def test_the_runs_end_times_the_decision_reads_come_from_succeeded_runs(flyte_wo
     from tests.test_factory import add_labelled
 
     now = datetime(2026, 1, 20, tzinfo=timezone.utc)
-    monkeypatch.setattr(_factory, "_gardening_targets", lambda: ["one target"])
+    monkeypatch.setattr(_factory_gardening, "_gardening_targets", lambda: ["one target"])
     for i, (phase, when) in enumerate([("SUCCEEDED", 2), ("FAILED", 1), ("SUCCEEDED", 30)]):
         run = add_labelled(
             flyte_world, f"g{i}", _gardening.NAME, _factory_base.SLOTS[0], gen=i + 1, phase=phase
         )
         ended_at(run, now - timedelta(days=when))
-    level, reasons = _factory.gardening_decision(now.timestamp())
+    level, reasons = _factory_gardening.gardening_decision(now.timestamp())
     assert (level, reasons) == ("low", [])
 
 
 def test_no_targets_leaves_the_decision_low_with_a_reason(flyte_world, monkeypatch):
-    monkeypatch.setattr(_factory, "_gardening_targets", lambda: [])
-    level, reasons = _factory.gardening_decision(NOW)
+    monkeypatch.setattr(_factory_gardening, "_gardening_targets", lambda: [])
+    level, reasons = _factory_gardening.gardening_decision(NOW)
     assert level == "low" and reasons == ["no targets in gardening.toml"]
 
 
 def test_unknown_targets_do_not_take_the_reserved_slot(flyte_world, monkeypatch):
-    monkeypatch.setattr(_factory, "_gardening_targets", lambda: None)
-    level, reasons = _factory.gardening_decision(NOW)
+    monkeypatch.setattr(_factory_gardening, "_gardening_targets", lambda: None)
+    level, reasons = _factory_gardening.gardening_decision(NOW)
     assert level == "low"
     assert len(reasons) == 1 and reasons[0].startswith("gardening targets unknown: ")
 
@@ -326,8 +327,8 @@ def test_targets_that_fail_to_read_do_not_take_the_reserved_slot(flyte_world, mo
     def broken():
         raise _github.GithubError("boom", 500)
 
-    monkeypatch.setattr(_factory, "_gardening_targets", broken)
-    level, reasons = _factory.gardening_decision(NOW)
+    monkeypatch.setattr(_factory_gardening, "_gardening_targets", broken)
+    level, reasons = _factory_gardening.gardening_decision(NOW)
     assert level == "low" and reasons[0].startswith("gardening targets unknown: ")
     assert "boom" in reasons[0]
 
@@ -347,7 +348,7 @@ def test_the_decision_reads_the_target_list_from_the_workspace_repo(flyte_world,
     monkeypatch.setattr(_factory_base, "PROFILE", profile)
     monkeypatch.setenv(_deploy.GITHUB_KEY_ENV, "offline-app-key")
     monkeypatch.setattr(_github, "GithubApp", lambda *_, **__: App())
-    assert _factory._gardening_targets() == []
+    assert _factory_gardening._gardening_targets() == []
 
 
 def _github_profile(monkeypatch, files, **repos):
@@ -376,18 +377,18 @@ def _github_profile(monkeypatch, files, **repos):
 
 def test_a_workspace_without_the_file_has_no_targets(flyte_world, monkeypatch):
     _github_profile(monkeypatch, {})
-    assert _factory._gardening_targets() == []
+    assert _factory_gardening._gardening_targets() == []
 
 
 def test_a_workspace_file_listing_no_target_has_none(flyte_world, monkeypatch):
     _github_profile(monkeypatch, {"gardening.toml": "# none\n"})
-    assert _factory._gardening_targets() == []
+    assert _factory_gardening._gardening_targets() == []
 
 
 def test_a_target_resolves_without_any_factory_entry_in_the_profile(flyte_world, monkeypatch):
     _github_profile(monkeypatch, {"gardening.toml": '[[target]]\nrepo = "other"\n'}, other=FACTORY)
     assert "factory" not in _factory_base.PROFILE.repos
-    assert [t.repo for t in _factory._gardening_targets() or []] == [FACTORY]
+    assert [t.repo for t in _factory_gardening._gardening_targets() or []] == [FACTORY]
 
 
 def test_the_weekly_task_skips_without_a_workspace_repo(weekly, monkeypatch):
@@ -427,7 +428,7 @@ def test_the_decision_counts_issues_on_the_workspace_repo(flyte_world, monkeypat
 
     _github_profile(monkeypatch, {})
     monkeypatch.setattr(_github, "GithubApp", App)
-    level, reasons = _factory.gardening_decision(NOW)
+    level, reasons = _factory_gardening.gardening_decision(NOW)
     assert asked == [("owner/workspace", _gardening.LABEL)]
     assert any("11 open gardening issues" in r for r in reasons)
 
@@ -448,7 +449,7 @@ def test_list_targets_has_none_when_the_workspace_has_no_file(monkeypatch):
 
 
 def test_gardening_does_not_read_the_engine_repo_entry():
-    for name in ("_factory.py", "_gardening.py"):
+    for name in ("_factory.py", "_factory_gardening.py", "_gardening.py"):
         text = (ROOT / "src" / "flyte_agent_factory" / name).read_text()
         assert (
             'repos["factory"]' not in text and '"factory" in' not in text and '"factory" not in' not in text
