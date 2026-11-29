@@ -233,6 +233,7 @@ env = flyte.TaskEnvironment(
         "_deploy.py",
         "_factory_base.py",
         "_factory_envs.py",
+        "_factory_gardening.py",
         "_factory_grants.py",
         "_factory_live.py",
         "_factory_meters.py",

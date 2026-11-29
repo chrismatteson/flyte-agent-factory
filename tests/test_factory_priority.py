@@ -8,6 +8,7 @@ import pytest
 from flyte_agent_factory import _factory as factory
 from flyte_agent_factory import (
     _factory_base,
+    _factory_gardening,
     _factory_policy,
     _gardening,
     _github,
@@ -138,7 +139,7 @@ def _planned(world, monkeypatch, *requests, items=()):
         "PROFILE",
         dataclasses.replace(_factory_base.PROFILE, planner=_profile.Planner(admission="planner")),
     )
-    monkeypatch.setattr(factory, "gardening_decision", lambda now=None: ("low", []))
+    monkeypatch.setattr(_factory_gardening, "gardening_decision", lambda now=None: ("low", []))
     for name, at, priority in requests:
         enqueue(world, name, at, priority)
     manual, _ = _planner_runtime.import_requests(

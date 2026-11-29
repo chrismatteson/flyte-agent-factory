@@ -32,7 +32,7 @@ An earlier subscription probe on 2026-11-27, through a factory delegate, gave th
 
 Full `checks.sh` run on 2026-11-28, on the final source including the floor test, with both pytest lanes in child actions: exit 0. Fast lane 13,350 passed, 28 skipped (listed below); slow lane 175 passed, 1 xpassed; Ruff check and format, mypy (577 source files) and the packaged-skill checks passed.
 
-No test was removed, skipped, or loosened, and no waiver was added.
+For the pin bump, no test was removed, skipped, or loosened, and no waiver was added. The later rebase temporarily loosened two handoff tests, as recorded below.
 
 ## Remaining skips
 
@@ -77,3 +77,22 @@ Extra evidence for some of these, outside the full run:
 
 - The first subscription alias attempt could not start: the factory subagent action failed with `ImagePullBackOff` on an unqualified generated image name. The owner then authorised an API-key fallback capped at $3. Its three calls reported the correct init models but returned `is_error: true`, a `<synthetic>` message model, empty model usage, and $0 cost, so they proved nothing about model responses. The owner then pointed to the subscription credential, and the subscription probes above replaced them. Total API-key spend: $0.
 - A first instruction-loading probe (2026-11-27) started the session without the `write_settings` user settings, so `AGENTS.md` could not load. Its result (neither codeword seen in the logged line) was inconclusive. The 2026-11-28 probe above replaced it.
+
+## Checkpoint and policy keys rebase
+
+The reviewed checkpoint and policy keys changes are carried onto upstream `0ffd7ff9d9a418c1b59650b9e9007b90a5623d69`. The CI fixes are:
+
+- The module-size ratchet (`tests/test_gates_module_size.py::test_this_repository_does_not_grow_past_the_limit_from_its_own_head`) was addressed by splitting gardening responsibilities from `_factory.py`, without raising its limit.
+- The separate module-size gate (`tests/test_no_verdict.py::test_the_module_size_gate_still_holds`) was addressed by the same split, without raising its limit.
+- `AGENT_FACTORY_MCP_APP` is classified as an internal variable.
+- A `.git` directory changed during checkpoint copying is recopied when the staged repository is damaged or its refs are missing or stale.
+
+See `factory-improvement/REPORT.md` for the transplant and its Git-copy safeguards. The earlier pin-bump record above describes the upstream import.
+
+**QUALIFIED — inherited skips:** The full run after the handoff deadline fix passed: fast 13,544 passed / 28 skipped, slow 175 passed / 1 xpassed. Ruff, formatting, mypy and packaged-skill checks passed; the focused handoff, checkpoint, policy and size-gate selection passed 333 tests. The 28 skips were inherited from upstream 0ffd7ff: 17 need optional scikit-learn, five need private profiles, four have empty harness parameter sets, one needs nginx, and one is an opt-in live billed test. The individual cases and available separate evidence are listed under Remaining skips above. No test was newly skipped, removed or waived. Two original handoff tests were inadvertently loosened during the rebase; their indefinite checkpoint stalls are now restored. The restored tests timed out before the fix, which restored caller-side asyncio deadlines while preserving the internal checkpoint timeout. The focused handoff/cancellation run then passed 6 tests and staging passed 40 tests. Live infrastructure was NOT RUN.
+
+## Follow-ups
+
+- A stalled filesystem operation can delay checkpoint cancellation and retries: cleanup now waits behind the copy worker, which checks its stop flag only between filesystem calls (`_state.py`, `_stage` and `_save`), although the checkpoint timeout is documented as bounding copying. Investigate an isolated copy process or detached, ordered cleanup with resource limits; test a worker held beyond the deadline and eventual cleanup.
+- A valid non-UTF-8 Git filename can fail checkpoint filtering: `_save` decodes NUL-delimited `git ls-files` output as UTF-8. Use filesystem decoding with surrogate escapes and test tracked and ignored byte filenames.
+- An empty `COORDINATOR_ENGINE` can discard a nonempty deprecated `AUTHOR_ENGINE`: `_profile._policy` uses `setdefault` after removing the alias. Treat an empty coordinator value as unset and test both keys together.

@@ -330,7 +330,7 @@ def mcp_under(monkeypatch):
         "_factory_meters",
         "_factory_policy",
     )
-    names += ("_factory_recreate", "_factory_status")
+    names += ("_factory_gardening", "_factory_recreate", "_factory_status")
     before = {n: sys.modules.pop(f"flyte_agent_factory.{n}", None) for n in names}
     for name in names:
         monkeypatch.delattr(flyte_agent_factory, name, raising=False)
