@@ -150,6 +150,13 @@ factory image, CI and the tests read; `tests/test_scanners.py` fails if another 
 To move a pin: change the version, URL and SHA-256 (from the release's checksums file) in `_scanners.py`; the cache
 key changes with it, so the first CI run downloads once and the image rebuilds on the next deploy.
 
+## Browser tests
+
+Both test jobs install the image-pinned Playwright MCP and Chromium. The fast lane includes the UX render
+checks; the slow lane includes the browser gate tests. Each job exports `PLAYWRIGHT_BROWSERS_PATH` because
+individual tests use a temporary `XDG_CACHE_HOME`. Missing browser dependencies fail the tests rather than
+skipping them.
+
 ## The owner literal list
 
 The personal-literal guard in the fast lane checks generic shapes, plus the owner's own identifiers when the

@@ -23,14 +23,13 @@ def _slow_lane_install(name: str = "Install Terraform") -> str:
     assert len(install) == 1, (
         f"the slow lane has no {name!r} step, so the tests that need it would skip or fail"
     )
-    # Only the slow job installs it, and there unconditionally.
     assert "if" not in install[0]
-    assert not [s for s in _jobs()["tests-fast"]["steps"] if s.get("name") == name]
     return str(install[0]["run"])
 
 
 def test_the_slow_lane_installs_the_terraform_the_benchmark_pins():
     run = _slow_lane_install()
+    assert not [s for s in _jobs()["tests-fast"]["steps"] if s.get("name") == "Install Terraform"]
     assert f"terraform_{_images.TERRAFORM_VERSION}_linux_amd64.zip" in run
     assert f"{_images.TERRAFORM_SHA256}  " in run and "sha256sum --check" in run
 
@@ -42,6 +41,26 @@ def test_the_slow_lane_installs_the_playwright_mcp_the_images_pin():
     # The tests run with a temporary XDG_CACHE_HOME each, so the browser must be found by an explicit path.
     assert 'export PLAYWRIGHT_BROWSERS_PATH="$RUNNER_TEMP/ms-playwright"' in run
     assert 'echo "PLAYWRIGHT_BROWSERS_PATH=$PLAYWRIGHT_BROWSERS_PATH" >> "$GITHUB_ENV"' in run
+
+
+def test_the_fast_lane_installs_playwright_before_its_tests():
+    steps = _jobs()["tests-fast"]["steps"]
+    installs = [s for s in steps if s.get("name") == "Install Playwright MCP and Chromium"]
+    assert len(installs) == 1
+    assert "if" not in installs[0]
+    slow = next(s for s in _jobs()["tests-slow"]["steps"] if s.get("name") == installs[0]["name"])
+    assert installs[0]["run"] == slow["run"]
+    assert steps.index(installs[0]) < next(
+        i for i, step in enumerate(steps) if "pytest tests" in step.get("run", "")
+    )
+
+
+def test_the_standards_gate_installs_playwright_before_running_evidence():
+    steps = _jobs()["standards"]["steps"]
+    [install] = [s for s in steps if s.get("name") == "Install Playwright MCP and Chromium"]
+    assert "if" not in install and "continue-on-error" not in install
+    assert install["run"] == _slow_lane_install("Install Playwright MCP and Chromium")
+    assert steps.index(install) < steps.index(_gate_step())
 
 
 def _pytest_marker(job: str) -> str:

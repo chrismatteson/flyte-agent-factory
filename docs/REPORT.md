@@ -223,3 +223,49 @@ renamed lock tests in `tests/test_deployer.py` and `tests/test_deployer_runs.py`
 counted as tests this change removed. The operator resolved that by putting upstream `f83200e`'s blobs on
 main and then re-importing the whole project at `f83200e`, so main's copy and this branch now share that base;
 against main, this change removes no test and adds no skip.
+
+---
+
+# UX standard delivery: CI and payload
+
+The workspace's existing engine looks for `playwright` in the project, `NODE_PATH`, and npm's global root, including `@playwright/mcp/node_modules/playwright`. This uses the browser gate's existing MCP installation and its Chromium instead of installing a second Playwright version. The upstream delivery must preserve that nested lookup. Both CI test lanes install that pinned MCP and Chromium, with the pin enforced by a workflow test. The current `tests/lane_durations.json` already records the UX test files in the per-lane format.
+
+The existing standards encoder accepts up to 96,000 encoded bytes and limits uncompressed files to 512,000 bytes; its decoder enforces the same limits. The upstream delivery must preserve that 96,000-byte limit: the upstream 48 KB limit rejected the complete standard. The deployment regression copies the shipped standards into a workspace, selects UX, round-trips the deployment profile, verifies every check script and its contents, and checks the resulting environment string against Linux's 128 KiB per-string limit. In this workspace the selected standard encodes to 82,900 bytes. This leaves room for a normal profile, but unusually large profiles or standards still fail the existing limits.
+
+The slot's global installation contains `@playwright/mcp` 0.0.83 and its nested `playwright` 1.64.0-alpha-1790635538000, matching upstream CI. With `NODE_PATH` unset and no top-level global Playwright, `PYTHONPATH=src uv run python -m pytest tests/test_ux_checks_render.py -q -n 4` passed all 112 tests, including the new lookup regression and the missing-Playwright failure test. The implementation and lane entries already existed in the workspace branch, so these regression tests do not change production behaviour relative to that branch.
+
+
+## 2026-11-26 continuation: fast CI browser dependencies
+
+The UX render file is selected by `not slow`; it exercises Chromium for real and fails without Playwright.
+`checks.yml` installed the pinned MCP and Chromium only in `tests-slow`, while `docs/ci.md` says both test
+jobs run on every commit. Keep render tests in the default fast lane,
+and install the same MCP and Chromium there as in slow. Moving the entire file would also move its non-browser
+cases out of the default run. Both jobs pay the browser installation cost, while keeping render coverage in the
+default local and CI lane. The workflow regression requires the fast install to be unconditional, identical
+to the pinned slow install, and before pytest. The slow pin and Terraform-only assertions remain in force.
+No lane durations or render tests were changed. The existing nested MCP lookup and payload limits are unchanged.
+
+The workflow regression was run before the fix and failed because the fast install was absent; afterward
+`PYTHONPATH=src uv run python -m pytest tests/test_ci_workflow.py -q -n 0` passed 18 tests. Ruff check and
+format check passed on `src tests ops .github`.
+
+For a real browser run in this unprivileged Debian container, `npm install --prefix /tmp/ux-ci-npm -g
+@playwright/mcp@0.0.83` and the nested `playwright-core/cli.js install chromium` installed the same MCP and
+browser in temporary paths. The container has no sudo and lacks the runner's browser libraries and fonts, so
+Debian library and font packages were downloaded and extracted under `/tmp/ux-ci-libs`; `LD_LIBRARY_PATH` and
+`FONTCONFIG_FILE` pointed there. With `NODE_PATH` unset, `npm_config_prefix=/tmp/ux-ci-npm`, and
+`PLAYWRIGHT_BROWSERS_PATH=/tmp/ux-ci-browsers`, `PYTHONPATH=src uv run python -m pytest
+ tests/test_ux_checks_render.py -q -n 2` passed all 112 tests. An earlier run without those fonts and alongside
+the full suite had 12 failures (layout measurements and browser processes closing), after an initial run without
+libraries could not start Chromium. This reproduces the pinned browser and isolated cache, but not the Ubuntu
+runner's privileged `install-deps` step.
+
+A full two-lane run was attempted with two workers and the same temporary browser setup. It was interrupted before completion: the fast lane had reached
+about 17% and displayed one failure without a pytest failure summary; the slow lane had reached about 88%.
+The full suite and the script's subsequent mypy and package checks therefore remain for verify to run.
+
+A subsequent full run with the isolated pinned MCP, Chromium, libraries and fonts configured before pytest
+passed: 12,290 fast tests and 161 slow tests, with 28 existing skips and one unexpected pass. Ruff, format,
+mypy and both packaged-skill checks passed as well. The real UX render and MCP browser gate smoke tests passed
+before the full run.
