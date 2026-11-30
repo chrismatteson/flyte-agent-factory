@@ -292,6 +292,12 @@ With GitHub configured, work uses `factory/<name>`. Review opens a draft PR (rea
 marks it ready on a pass and writes `factory/verifier` status. Pre-review check failures do not open a PR.
 The factory never merges or force-pushes (except `[loop] merge = "on"` on the `[loop] repo` repository, which needs the App there); the user merges, or tells you to merge with the GitHub connector. Slot secrets are not an isolation boundary.
 
+Before merging work that passed review (yourself on standing permission, or on the person's word), read the
+project's whole "passed review" question, including its triage Recommendation, not only the verdict. Merge only
+when the Recommendation agrees. If it says to fix something first, to retry a review whose notes were lost, or not
+to treat the work as released, send that follow-up to the project on the same branch and pull request and merge
+after it passes; tell the person if they asked for the merge.
+
 ## Questions and direction
 
 Condition names are `<kind>-a<attempt>-<seq>`. Use the cheap monitoring calls above to locate open conditions.
