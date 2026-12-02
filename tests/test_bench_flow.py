@@ -113,7 +113,7 @@ def world(monkeypatch):
 
 def planned(**over):
     return {
-        **_bench.plan_cases("r1", SHA, [], 1, {"CRAFT_EFFORT": "low"}, "opus")[0],
+        **_bench.plan_cases("r1", SHA, [], 1, {"JUDGE_EFFORT": "low"}, "opus")[0],
         "env": "bench-0123456-1",
         **over,
     }
@@ -143,7 +143,7 @@ def test_a_case_that_passes_review_is_accepted_and_stopped(world):
     assert created["inputs"]["branch"] == f"bench/{case['case']}"
     assert created["inputs"]["name"] == case["case"] and "{name}" not in created["inputs"]["brief"]
     assert f"cp -r bench/shortlinks {case['case']}" in created["inputs"]["brief"]
-    assert created["context"]["env_vars"] == {"AGENT_FACTORY_CRAFT_EFFORT": "low"}
+    assert created["context"]["env_vars"] == {"AGENT_FACTORY_JUDGE_EFFORT": "low"}
     assert created["context"]["labels"] == {
         "factory-bench": "r1",
         "bench-arm": "candidate",
@@ -664,6 +664,20 @@ def test_the_check_runs_without_this_pods_environment(tmp_path, monkeypatch):
     project = tmp_path / "p"
     project.mkdir()
     assert _bench_check.run_hidden_check(task, project, key_vars=())["exit_code"] == 0
+
+
+def test_a_check_gets_its_own_temporary_directory(tmp_path):
+    # Beside the hidden files, inside the check's directory: not the machine's shared /tmp.
+    beside = (
+        "import os, sys, tempfile; "
+        "sys.exit(os.path.dirname(tempfile.gettempdir()) != os.path.dirname(sys.argv[1]))"
+    )
+    task = dataclasses.replace(
+        _bench_suite.get("bugfix-shortlinks"),
+        check_files={"x.txt": "hidden"},
+        check_commands=(("python", "-c", beside, "{hidden}"),),
+    )
+    assert _bench_check.run_hidden_check(task, tmp_path, key_vars=())["exit_code"] == 0
 
 
 def test_a_hung_check_is_killed(tmp_path):
@@ -1440,7 +1454,7 @@ def test_same_sha_with_different_policies_is_an_experiment(benchmark_world):
     store, _, launched = benchmark_world
     asyncio.run(
         _bench_flow.benchmark.func(
-            SHA, baseline_sha=SHA, candidate_policy='{"CRAFT_EFFORT": "low"}', max_usd=1000
+            SHA, baseline_sha=SHA, candidate_policy='{"JUDGE_EFFORT": "low"}', max_usd=1000
         )
     )
     assert not store.aa

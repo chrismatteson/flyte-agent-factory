@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -97,7 +98,11 @@ else:
 os.environ["AGENT_FACTORY_BASE"] = str(TEST_BASE)
 # The tf-bucket hidden check downloads the AWS provider on every `terraform init` (several per case) unless it
 # has a plugin cache; one per process, since concurrent installs into one cache race.
-os.environ.setdefault("TF_PLUGIN_CACHE_DIR", str(TEST_BASE / "terraform-plugins"))
+if os.environ.get("PYTEST_XDIST_WORKER"):
+    # A launcher may supply a shared cache, but Terraform cannot safely populate it concurrently.
+    os.environ["TF_PLUGIN_CACHE_DIR"] = str(TEST_BASE / "terraform-plugins")
+else:
+    os.environ.setdefault("TF_PLUGIN_CACHE_DIR", str(TEST_BASE / "terraform-plugins"))
 Path(os.environ["TF_PLUGIN_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
 # The bridge likewise: unset it defaults to $HOME/.claude-flyte/bridge, the live supervisor's, where a
 # test's `Delegations` would fail every live delegation request on construction.
@@ -148,6 +153,39 @@ def _suite_profile_survives_every_test():
     yield
     os.environ["AGENT_FACTORY_PROFILE"] = str(TEST_PROFILE)
     os.environ.pop("AGENT_FACTORY_PROFILE_TOML", None)
+
+
+# Roles and settings that tests invent on purpose, so they read a knob `_policy.POLICY_KEYS` does not list.
+TEST_ONLY_KNOBS: frozenset[str] = frozenset(
+    {
+        # tests/test_policy.py asks `resolve_codex("api-review")`: a role the profile never names still takes
+        # the `<ROLE>_CODEX_*` overrides and the judge defaults.
+        "API_REVIEW_CODEX_MODEL",
+        "API_REVIEW_CODEX_EFFORT",
+        # tests/test_codex_author.py routes the invented purpose `repair` through `_usage._route`.
+        "REPAIR_ENGINE",
+        # Tests call `_reviewer._call_reviewer` with no purpose (every caller in the source passes one), which
+        # reads the engine pin of the empty name.
+        "_ENGINE",
+    }
+)
+
+
+@pytest.fixture(autouse=True)
+def _tests_read_only_listed_policy_knobs(request):
+    """A knob the code reads must be in `_policy.POLICY_KEYS`, or a profile that sets it is refused at load.
+
+    The source scan in test_policy_keys.py sees names written out in the code; this sees the ones built at
+    runtime, by recording what each test actually reads.
+    """
+    from flyte_agent_factory import _policy
+
+    before = set(_policy.knobs_seen)
+    yield
+    unlisted = set(_policy.knobs_seen) - before - _policy.POLICY_KEYS - TEST_ONLY_KNOBS
+    assert not unlisted, (
+        f"{request.node.nodeid} read policy knobs missing from _policy.POLICY_KEYS: {sorted(unlisted)}"
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -245,6 +283,30 @@ def _reset_workspace_env(monkeypatch):
     monkeypatch.delenv("AGENT_FACTORY_WORKSPACE", raising=False)
     # `child.write_context` exports the run context the same way.
     monkeypatch.delenv("AGENT_FACTORY_RUN_CONTEXT", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_author_pin(monkeypatch):
+    """Undo the run-wide pin state `agent.project` sets before every test.
+
+    `project` records its `engine` input in `_pins.engine_input` and its `hard_pin` in `_usage._hard_pins`,
+    and exports AGENT_FACTORY_CHOSEN_AUTHOR_ENGINE, so without this a test that runs it pinned to codex
+    pins the next test on the same worker to codex too.
+    """
+    from flyte_agent_factory import _pins
+
+    monkeypatch.setattr(_pins, "engine_input", "")
+    monkeypatch.setattr(_usage, "_hard_pins", False)
+    monkeypatch.delenv("AGENT_FACTORY_CHOSEN_AUTHOR_ENGINE", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_checkpoint_health(monkeypatch):
+    """`_state.save_checkpoint` records into a module global that outlives the test: a later test's run report
+    would carry an earlier test's checkpoint, and its age."""
+    from flyte_agent_factory import _state
+
+    monkeypatch.setattr(_state, "health", _state.CheckpointHealth())
 
 
 @pytest.fixture
@@ -433,6 +495,19 @@ def _raw_terminal_log_in_tmp(tmp_path, monkeypatch):
 @pytest.fixture(autouse=True)
 def _gate_cache_in_tmp(tmp_path_factory, monkeypatch):
     """Gate results are cached under the cache root: no test may write the real one or read a stale hit."""
+    if "PLAYWRIGHT_BROWSERS_PATH" not in os.environ:
+        # Match the render check's slot fallback, then Playwright's platform-specific default.
+        if Path("/ms-playwright").is_dir():
+            browsers = Path("/ms-playwright")
+        elif sys.platform == "darwin":
+            browsers = Path.home() / "Library" / "Caches" / "ms-playwright"
+        elif sys.platform == "win32":
+            browsers = (
+                Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "ms-playwright"
+            )
+        else:
+            browsers = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ms-playwright"
+        monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(browsers))
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("gate-cache")))
 
 
@@ -444,6 +519,27 @@ def _isolated_factory_gates(request, monkeypatch):
     from flyte_agent_factory import _gates
 
     monkeypatch.setattr(_gates, "run", lambda *_args: "")
+
+
+@pytest.fixture(autouse=True)
+def _bounded_simulated_review_base(request, monkeypatch):
+    """Keep simulated reviews from diffing unrelated workspace history."""
+    if request.node.path.name != "test_nudge.py":
+        return
+    from flyte_agent_factory import _gates
+
+    resolve_base = _gates.resolve_base
+    root = Path.cwd().resolve()
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True, timeout=10
+    ).stdout.strip()
+
+    def bounded_base(workspace, name):
+        if not name and workspace.resolve() == root:
+            return head
+        return resolve_base(workspace, name)
+
+    monkeypatch.setattr(_gates, "resolve_base", bounded_base)
 
 
 @pytest.fixture(autouse=True)

@@ -65,6 +65,14 @@ checks out two commits, so the module-size rule measures growth against the comm
 base it merges into; on a push of several commits to main, the last one's parent): a module already over the limit
 that did not grow is reported as debt, not a failure.
 
+### The linters the test jobs install
+
+The gate's tests (`tests/test_gate_upstream_lint.py`) run the real shellcheck, eslint and prettier, so
+`Tests (not slow)` installs them before pytest, without root, into `$RUNNER_TEMP`: shellcheck is the v0.11.0 release
+the other jobs download (checksum-verified), eslint and prettier are the factory image's pins (`_images.TOOLS`), kept
+equal by `tests/test_ci_workflow.py`. Nothing skips those tests when a linter is absent: run locally without one, they
+fail with the gate's own `image defect: <tool> missing` message.
+
 ### Why both test jobs run on every change
 
 Before the gate blocked, `Tests (not slow)` and `Tests (slow)` ran only for a change that could affect them
@@ -141,6 +149,13 @@ factory image, CI and the tests read; `tests/test_scanners.py` fails if another 
 
 To move a pin: change the version, URL and SHA-256 (from the release's checksums file) in `_scanners.py`; the cache
 key changes with it, so the first CI run downloads once and the image rebuilds on the next deploy.
+
+## Browser tests
+
+Both test jobs install the image-pinned Playwright MCP and Chromium. The fast lane includes the UX render
+checks; the slow lane includes the browser gate tests. Each job exports `PLAYWRIGHT_BROWSERS_PATH` because
+individual tests use a temporary `XDG_CACHE_HOME`. Missing browser dependencies fail the tests rather than
+skipping them.
 
 ## The owner literal list
 

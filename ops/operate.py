@@ -47,6 +47,7 @@ from flyte_agent_factory import (  # noqa: E402 -- must follow select_from_argv(
     _dashboard,
     _factory,
     _factory_base,
+    _factory_gardening,
     _factory_meters,
     _factory_policy,
     _meter,
@@ -499,7 +500,7 @@ def overview(args: argparse.Namespace) -> None:
     queued, gardening, reserve = [], "", []
     try:
         queued = _factory.waiting_rows(_factory_base.queue_root(), time.time())
-        gardening = _factory.gardening_status()
+        gardening = _factory_gardening.gardening_status()
         reserve = _factory_meters.reserve_holds()
     except REMOTE_ERRORS as e:  # the projects are still worth showing without the queue
         print(f"(queue unavailable: {type(e).__name__}: {e})")

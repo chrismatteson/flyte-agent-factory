@@ -234,7 +234,7 @@ def test_narration_guidance_states_the_measured_cost():
 
 
 def test_tracked_root_markdown_is_only_readme_and_agents():
-    """One README; every other document lives under docs/."""
+    """Keep root documents limited to the repository and delivery interfaces."""
     tracked = subprocess.run(
         ["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True
     ).stdout.split()
@@ -243,8 +243,16 @@ def test_tracked_root_markdown_is_only_readme_and_agents():
     # are the community files GitHub shows a public repository's visitors (#110 asks for them at the root);
     # each is a short pointer to its page under docs/. REPORT.md is the project report its brief names at
     # this path (issue #49: "answer the issue's open questions in REPORT.md").
+    # SUMMARY.md may be present in a workspace promotion, but is absent in the delivered repository.
     assert "README.md" in root_docs
-    assert root_docs <= {"README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "REPORT.md"}
+    assert root_docs <= {
+        "README.md",
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "REPORT.md",
+        "SUMMARY.md",
+    }
 
 
 _FLOOR_KEYWORDS = (

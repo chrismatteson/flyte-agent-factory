@@ -82,8 +82,8 @@ deployed task. Environment variables that already existed (`OPERATE_PROJECT`, `O
 | `[repo_aliases]` `<repo key> = ["<old URL>", ...]` | no | Earlier URLs of a `[repo]` entry, e.g. `factory = ["git@github.com:you/old-name.git"]` after a GitHub rename. A launch, resume or queued request that names an old URL (ssh and https spellings match) is treated as the entry's current URL, and the slot's `AGENT_FACTORY_REPO_KEYS` maps each old URL to the entry's deploy key. Each key must name a `[repo]` key; an old URL may not be a current `[repo]` URL or be listed under two keys. |
 | `[repo_keys]` `<repo key> = "<secret>"` | no | A deploy key secret for another `[repo]` entry **only where the GitHub App is not installed** (a private repository the App is installed on is read with a contents-read App token, so it needs no key; not `project`, which uses `[secrets] deploy_key`), e.g. `factory = "my_factory_deploy_key"`. Each must name a `[repo]` key and differ from `[secrets] deploy_key`. A slot mounts it as `GIT_DEPLOY_KEY_<KEY>` and gets `AGENT_FACTORY_REPO_KEYS` (JSON, repo URL to variable). The pod installs the key for the repo the project was launched on (the default key for any other), then removes every `GIT_DEPLOY_KEY*` variable, so a project holds exactly one key, as a file. The `pre-push` hook refuses a push to any URL other than the launch repository's and checks nothing else. |
 | `[secrets]` `gateway_key`, `api_key`, `codex_token` | no | LLM gateway key; a project's Anthropic key (mounted as `PROJECT_ANTHROPIC_API_KEY`); Codex access token (see "Codex access token"). |
-| `[policy]` `<KEY> = "<value>"` | no | Deployed as `AGENT_FACTORY_<KEY>`, e.g. `AUTHOR_MODEL = "opus"`. Applies over the same variable in the deploy shell. A key is `A-Z`, `0-9` and `_`, with no `AGENT_FACTORY_` prefix and not starting with `PROFILE`. |
-| `[browser]` `personal`, `profile_uri`, `personal_env`, `exit_node`, `tailscale_secret` | no | For the in-pod browser, set `exit_node` and `tailscale_secret` together to enable [browser-only exit-node egress](../docs/browser-exit-node.md). For the personal browser, `personal = true` needs `profile_uri` (optional when `[state] bucket` or `volume` is set: it then defaults to `<bucket>/browser/<identity>/profile.tar.gz`, or the volume's path) and `personal_env` is deprecated and ignored (identities are `[browser.identities.<name>]`). `[self_agent]` was retired (self-improvement is an ordinary workspace project, imported and promoted: [Promotion](../docs/architecture-repos.md#promotion)) and a profile that still has it is accepted with a warning and the table is ignored (pods deployed before the retirement carry it). |
+| `[policy]` `<KEY> = "<value>"` | no | Deployed as `AGENT_FACTORY_<KEY>`, e.g. `AUTHOR_MODEL = "opus"`. Applies over the same variable in the deploy shell. A key is `A-Z`, `0-9` and `_`, with no `AGENT_FACTORY_` prefix and not starting with `PROFILE`. Only the keys the code reads are accepted ([Policy keys](../docs/architecture.md#policy-keys)); any other is refused at load, naming the closest one (`unknown key in [policy]: COORDINATR_ENGINE (did you mean COORDINATOR_ENGINE?)`), so a typo cannot silently do nothing. `AUTHOR_ENGINE` is the deprecated old name of `COORDINATOR_ENGINE`: it still loads, with a warning, and will be removed. |
+| `[browser]` `personal`, `profile_uri`, `personal_env`, `exit_node`, `tailscale_secret` | no | For the in-pod browser, set `exit_node` and `tailscale_secret` together to enable [browser-only exit-node egress](../docs/browser-exit-node.md). For the personal browser, `personal = true` needs `profile_uri` (optional when `[state] bucket` or `volume` is set: it then defaults to `<bucket>/browser/<identity>/profile.tar.gz`, or the volume's path) and `personal_env` is deprecated and ignored, with a warning, and will be removed (identities are `[browser.identities.<name>]`). `[self_agent]` was retired (self-improvement is an ordinary workspace project, imported and promoted: [Promotion](../docs/architecture-repos.md#promotion)) and a profile that still has it is accepted with a warning and the table is ignored (pods deployed before the retirement carry it). |
 | `allow_placeholders` | no | Top-level. A value containing `TODO-` is refused unless this is `true`; only a skeleton sets it. |
 | `[deploy]` `auto` | no | `true` makes the `factory-deployer` task poll the `[deploy] repo` default branch every 5 minutes (every 60 minutes when `webhook_secret` is set and `[deploy] webhook = true`, with immediate push wakeups) and deploy the slots, factory, factory-mcp and itself, so a merge ships on the next tick plus build time. It skips a commit while its CI is failing or pending, or has no passing check (none, or only skipped ones). Default `false`: the trigger still ticks and does nothing. Deploys `[deploy] repo`, default `[repo] factory` (a github.com repository; set it to deploy another, such as the public engine repository, which needs no App there: the deployer reads it anonymously, deploys only a head whose CI passed, and takes its lock on the state branch of `[repo] project` as it always does; production deploys only that merged default branch, and a modified engine copy in the workspace is deployed only for testing and benchmarking (`factory-bench`), never as production's source; `webhook = true` only when pushes to it reach the factory webhook, that is when the App is installed there; otherwise leave it `false` so the 5-minute poll stays). Requires `[github] app_id` and `private_key_secret`. The children are deployed with the merged tree's `profiles/<name>.toml` when the tree has that profile (an invalid one deploys nothing), else with the profile the deployer pod started with; its standards are those its `[standards] dir` names, since an engine tree's own `standards/` is never a default (a `[direction]` profile instead defaults to its direction repository's `standards/`, below). **A new profile key ships with its code in one release.** The running deployer is the previous release, so it decides nothing about what is deployed: it fetches the engine at the SHA, reads the profile only for what it acts on itself (`name` and `[direction]`; every table it knows, `[direction]`, `[deploy]`, `[github]`, `[state]`, `[repo]`, `[[slots]]` and the rest, is still validated, and a top-level key it does not know is let through with a warning), and then runs that engine's own code, the module `flyte_agent_factory._deploy_child`, from the fetched tree. That code reads the profile strictly and decides everything else: the slot recipes and their secrets, which factory environments the profile enables, and the deploy child scripts. So a release that adds `[board]` (with a new environment, or a new slot variable) and the profile commit that sets it deploy together, in one tick. The check runs before anything is deployed (2 minutes at most); a key that engine does not know either (a typo, or the engine unchanged) fails the tick naming it, deploys nothing, and counts towards the 3 attempts. The deploy itself is killed after 50 minutes, its deploy children with it, and recorded as a failed attempt. A release run's `envs` output is what the deploy children report having deployed; if one the engine planned is missing, the tick fails instead of recording it. Limits: only top-level keys are tolerated, so a new key inside an existing table (say `[deploy]`) still waits until the engine that knows it is deployed. An engine commit without `_deploy_child` (from before this behaviour) is refused, so rolling back past it is a hand deploy. A deployer from before this behaviour still refuses any key it does not know and still deploys with its own recipes, so the release that brings this behaviour is deployed before any new key is added. |
 | `[direction]` `repo`, `profile`, `ref` | no | Read the deployed profile from a separate direction repository instead of the deployed engine tree's `profiles/<name>.toml`. `repo` (required) is a github.com repository, as `[repo] factory`; `profile` is the path inside it (default `profiles/<profile name>.toml`; relative, no `..`); `ref` is a branch (default: the repository's default branch). Requires `[deploy] auto = true` and so the `[github]` App, which must be installed on the direction repo too. Each tick resolves the engine head E (the head of `[deploy] repo`) and the direction head D, and deploys when the pair (E, D) differs from the newest successful deploy's recorded `sha` and `direction_sha` (its run output; one without `direction_sha` deploys once). Code comes from the engine tree at E; the profile and its default `standards/` come from the direction tree at D; the profile must have the same `name` and must itself carry a `[direction]` table (the deployer redeploys itself with it; a file without one fails the tick). **Switching to a direction repo:** install the App on it, put the profile (with this `[direction]` table) there, then deploy once with `--profile <direction checkout>/profiles/<name>.toml` (`ops/deploy_factory.py` and `ops/deploy_work.py`; for a workspace made by guided setup, the bootstrap's `--redeploy` does both, see [quickstart.md](../docs/quickstart.md)); from then on the deployer follows it. **Moving `[direction]` to another repo is a commit, not a hand deploy**, in two sides: first commit, in the new repo, a profile whose `[direction]` names the new repo itself; then commit, in the old (currently deployed) repo, `[direction]` naming the new repo. The deployer verifies both sides, logs `direction moved: old -> new at <sha>`, and deploys from the new repo afterwards (it is recorded as `direction_sha`; install the App on the new repo first). If only one side names the other, or the new repo is unreadable, nothing is deployed and the report says what is missing. Committing the old repo first works too: each tick says what the new repo is missing, none counts towards the 3 attempts, and the move deploys on the first tick after the new repo's commit. Pending or failing CI on the new head waits the same way; it is not counted as a failure. A profile in the new repo that the engine being deployed refuses (an unknown key, for instance) waits the same way, and deploys on the first tick after the fixing commit in the new repo. Afterwards the old repo can be archived. Removing `[direction]` is refused. A relative `[standards] dir` or `brand` resolves beside the actual direction profile first, then against the direction repository root for compatibility; it never uses the installed engine or process working directory. With `dir` unset, the direction repository's root `standards/` is captured before the fetched checkout is removed. The 3-attempt cap keys on the pair, and during a move on the new repo's head too, so a fixing commit there gets fresh attempts. Commit health is checked on E and, when it has statuses or check-runs, on D too; a failing or pending D skips the tick. **No fallback:** if D cannot be resolved, fetched or parsed, or the file is missing, the tick fails and nothing is deployed, never with the pod's profile. Pods carry the direction profile's text as `AGENT_FACTORY_PROFILE_TOML`. |
@@ -192,8 +192,8 @@ Custom files are captured when the deployment profile is handed to the deploymen
 subprocess or pod, compressed inside the existing `AGENT_FACTORY_PROFILE_TOML`
 payload. This works for private folders outside this repository and does not depend
 on image package data. All language packs travel so newly created project files can
-activate a pack at review. The bundle is limited to 512 KB uncompressed and 48 KB
-encoded; oversized bundles fail with an actionable error rather than truncating
+activate a pack at review. The bundle is limited to 512 KB uncompressed and 96 KB
+encoded (it must fit, with the rest of the profile, in one environment variable, which Linux caps at 128 KiB); oversized bundles fail with an actionable error rather than truncating
 rules. Redeploy to pick up edits. As with other non-policy tables, select the
 profile using `AGENT_FACTORY_PROFILE`; no separate standards override convention
 is introduced. The internal `standards_payload` key is generated by deployment.
@@ -305,29 +305,35 @@ supervisors and `factory-reconcile`. Both its explicit environment name and Unio
 name are removed before children start. This shares the App key's same-uid limitation: environment
 removal does not isolate secrets from processes running as the supervisor's user.
 
-The board's Status (Backlog, Ready, In flight, In review, Upstream, Done), Size, Kind (GitHub reserves `Type`),
+The board's Status (Backlog, Ready, In flight, In review, Stopped, Upstream, Done), Size, Kind (GitHub reserves `Type`),
 Flyte, Branch and Engine fields are created by `factory-reconcile` whenever one is missing, including
 one deleted by hand later. Project input `issue="owner/repo#123"`, or the issue a factory launch links
 (its queue request's `issue`, with or without issue intake), associates a run with an existing board
 item. Nothing is queued: an item's values are a projection of its issue's newest project
 run, found by the run's `factory-issue` label. A live run is In flight, or In review once it has a
 pull request; a run that passed review is Done, or In review while it has a pull request (the merge, or
-the issue closing, makes it Done); Flyte, Branch and Engine come from the run and its report. The supervisor's
+the issue closing, makes it Done); Flyte, Branch and Engine come from the run and its report. Passed means
+the last QA verdict was PASS with no newer review round, a restored legacy pass with no newer round, or a
+release; a session that exited cleanly (phase `done`, as after `/stop`) without one is Stopped, not Done,
+while the run is live or after Flyte reports it succeeded. The planner does not admit a Stopped card, so the
+owner moves it to Ready to relaunch it; the resumed run then takes it to In flight like any new run. The supervisor's
 release move follows the same rule. A Done from a run never takes a card out of Upstream. A failed or aborted run moves nothing. The run projection never sets Backlog or Ready; the
 [truth pass](#board-status) moves a card there only on the evidence listed below.
 
-The supervisor writes its moves (start, PR opened, release) as they happen. A write that fails is kept
+The supervisor writes its moves (start, PR opened, release, a clean stop without a pass) as they happen. A write that fails is kept
 in memory, with one ⚠️ row per failing streak (🚨 for a refused token or an item missing from the
 board), and retried every minute for the life of the run; board failures never stop project work.
 `factory-reconcile` looks at every board item, whatever its Status, whose issue has a project run that is
 live or ended in the last two hours, and writes only the values that differ. Past those two hours the run
 projection leaves the item alone; the truth pass below still examines it. For a run the item already
 shows (its Flyte field is that run's URL) it only moves Status forward (Backlog, Ready, In flight, In
-review, Upstream, Done), so a report that lags the supervisor, or a Done the owner set by hand on a live run,
-is never overwritten. Only the supervisor's direct write when it starts a review round puts a Done
+review, Stopped, Upstream, Done), so a report that lags the supervisor, or a Done the owner set by hand on a live run,
+is never overwritten, and it leaves a Status a person set after the run's newest event (or on a run whose
+report has no dated event) where they put it. Only the supervisor's direct write when it starts a review round puts a Done
 item back In review. If that write fails and the supervisor cannot retry it, reconciliation does not
 heal the reopen: preserving an owner's Done takes priority. An item that shows another run, or none,
-takes the new run's Status. A run that never started, or whose report is missing, is read as an empty
+takes the new run's Status, unless a person set its Status after that run's newest event (then only its
+other fields move). A run that never started, or whose report is missing, is read as an empty
 status. One tick lists the slots' runs once (one call per slot task, not one per item). A tick that cannot
 read or write the board fails, with
 a 🚨 row in its log when the board is not visible or the PAT is refused: the run list in the console
@@ -346,12 +352,16 @@ First rule that applies wins:
 2. A closed issue is Done (and never leaves Done), whoever set the card's Status.
 3. An upstream pull request merged and none open: Done (a closed one resubmitted and merged counts).
 4. The whole issue referenced by a commit on main: left alone, and flagged for review.
+4a. A Stopped card whose newest run stopped without a pass: left alone. A quiet spell, or a pull request no
+   newer than the run's last event, is not new evidence; a newer pull request (any, when the report has no
+   dated event), an upstream pull request changing state, or the issue closing, is.
 5. An open local pull request that references the issue (closing keyword or plain `#N`, or linked to
    it), or a live review round: In review, even for a card that was Done or Upstream.
-6. A live run: In flight, for a card that is behind it.
+6. A live run: In flight, for a card that is behind it or Stopped (a resumed run).
 7. An open upstream pull request: Upstream.
 8. Upstream pull requests closed, none merged: Ready, with a note on the issue, posted once per pull request.
-9. A Done card on an open issue whose newest run stopped without a pass: Ready.
+9. A Done card on an open issue whose newest run stopped without a pass: Stopped after a clean stop, Ready
+   after a failed or aborted run.
 10. In flight or In review with no live run, open pull request, queued launch or activity (a branch commit,
     the newest run's end, the Status's own last change) for two days: Ready.
 11. A card in Backlog whose launch request is waiting in the queue: Ready.
@@ -360,12 +370,18 @@ Backlog and Ready otherwise stay the owner's, but the pass reads upstream links 
 Status of an open issue: an open upstream pull request moves a card there to Upstream and a merged one to
 Done, while one closed unmerged leaves it where it is.
 
-A Status that a person (not a Bot) set in the last 24 hours is held (except on a closed issue, whose card
-always goes to Done): the pass logs
+A Status that a person set is held until there is evidence newer than the move for the proposed
+correction: the run's newest event, a pull request opened or reopened, or an upstream pull request changing
+state. Elapsed time is not evidence, so there is no expiry and rule 10 does not undo a person's later move
+either. A closed issue's card still goes to Done, and a merged upstream pull request still makes it Done.
+While held, the pass logs
 `Board truth <ref>: held <from> (set by hand <age> ago); would move to <to>: <reason>` and moves
-nothing; the audit still flags the card where one of its usual checks applies.
-The board PAT may be a person's own, in which case the factory's own writes look like hand moves; the guard
-is deliberately conservative, so a card the factory just moved is left alone for a day. Each correction
+nothing; the audit still flags the card where one of its usual checks applies. A card with no recorded
+setter or time is not held, nor is one a Bot set, with one exception in the run projection: a Bot-set In
+review is not moved back to Stopped until the run has an event newer than that write, since it can
+reflect pull-request evidence the stopped run does not know about.
+The board PAT may be a person's own, in which case the factory's own writes look like hand moves; such a
+write is then held the same way, until the run's next event. Each correction
 is one WARNING line `Board truth <ref>: <from> -> <to>: <reason>`, and is counted in the tick's result.
 One card's failure does not stop the others; the first error is raised at the end.
 

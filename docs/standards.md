@@ -43,7 +43,8 @@ standards/
   README.md            # optional: anything for people; not parsed
   engineering.md       # base files: their names are yours; [standards] include selects which apply
   security.md
-  brand.md             # optional: rules for visual or customer-facing work only
+  brand.md             # optional: rules for human-facing work only (implicitly `applies: human-facing`)
+  ux.md                # optional: any base file may say `applies: human-facing`, as below
   demo.md              # optional: rules for demos (see "Demos")
   languages/
     python.md          # language packs: selected by their `detect:` line, or by [standards] languages
@@ -57,6 +58,19 @@ standards/
 ```markdown
 detect: pyproject.toml, setup.py, **/*.py
 ```
+
+A base file whose rules are only for what people see or read says so, before its first rule heading:
+
+```markdown
+applies: human-facing
+```
+
+The key is case-insensitive, like `detect:`, and the line is not part of any rule. The rules of such a file, and
+those of `brand.md` (which needs no line), are *human-facing*: `Rule.human_facing`. The factory's prompts then
+say, naming the selected files, that their rules apply only to human-facing deliverables (UI, reports, CLI
+output read by people, docs sites, demos, slides), and that they are judged with evidence: screenshots at the
+stated viewports and a walkthrough of the main task. The session instructions, the contract writer and the
+craft reviewer get that sentence; when no selected file is human-facing, nothing is said.
 
 With `[standards] languages = "auto"` (the default) a pack applies when any project file matches; a list of
 pack names applies exactly those.
@@ -94,7 +108,8 @@ Enforced: check factory:fail-to-pass
 The rule's text goes to the factory's LLM reviewers (the craft judge, and the contract writer for `MUST`
 rules). A reviewer that finds the work breaks it names the rule ID and cites the file and line of the work it
 applies to. `SHOULD` findings and craft findings are advisory unless the profile's policy makes craft blocking.
-Rules in `brand.md` are judged only for visual or customer-facing deliverables.
+Rules of a human-facing file (`brand.md`, or one with `applies: human-facing`) are judged only for
+human-facing deliverables.
 
 ### `Enforced: check <name>`: a check built into the factory
 
@@ -188,6 +203,11 @@ Enforced: script checks/no_secrets_in_fixtures.py --strict
 directory: a `.py` file with the factory's Python, a `.sh` file with bash, anything else directly. Exit 0
 passes; its output is the report.
 
+A script may say the rule does not apply to this project: if it exits 0 and the first non-empty line of its
+output starts with `NOT APPLICABLE:`, the rule is recorded as *not applicable* with that output, and does not
+block. Only `script` rules can do this. The same line with a nonzero exit is a failure, and with exit 0 but not
+on the first non-empty line it is an ordinary pass.
+
 ### `Enforced: tool` with nothing after it
 
 Kept for rules that need a project-specific command nobody has configured: reported as tool unavailable. The
@@ -211,10 +231,11 @@ A waiver (`waivers.toml`) may name the check (`factory:fail-to-pass`) or any rul
 ## Vendored upstream trees
 
 A project that builds a cross-repository patch may keep byte-identical copies of other repositories in its
-directory. Those files are upstream's, not the project's, so `factory:module-size`, `factory:fail-to-pass` and
-language detection judge only what the project changed in them. A copy that is a git checkout (has `.git`)
-needs nothing: its own history says what changed. A copy committed without `.git` is declared in
-`vendored.toml` at the project's root:
+directory. Those files are upstream's, not the project's, so `factory:module-size`, `factory:fail-to-pass`, language
+detection, `factory:ui-evidence`, `factory:suppressions`, shell lint (shellcheck), `forbid` rules, ruff, eslint,
+prettier and `terraform fmt` judge only what the project changed in them. A copy that is a git checkout (has `.git`)
+needs nothing: its own history says what changed. A copy committed without `.git` is declared in `vendored.toml` at
+the project's root:
 
 ```toml
 [[tree]]
@@ -251,8 +272,146 @@ do. They read only the cache, which the supervisor fills off the loop before the
 a vendored tree as the project's.
 
 **What changes.** A file identical to upstream's at the same path (compared by git blob id) is skipped by
-`factory:module-size`, is not one of the project's changed tests for `factory:fail-to-pass`, and is left out of
-language detection (a vendored Django `package.json` does not select the TypeScript pack).
+`factory:module-size`, is not one of the project's changed tests for `factory:fail-to-pass`, is left out of language
+detection (a vendored Django `package.json` does not select the TypeScript pack) and does not make the project a UI
+for `factory:ui-evidence`. The same holds for the tools that judge each file alone: shellcheck is not given an
+unchanged `.sh` (one named in the rule's command is dropped from it; with no script left it checks a temporary
+`#!/bin/sh` script, so its options are still checked), ruff, eslint, prettier and `terraform fmt`
+leave the unchanged paths out as below, and a `forbid` rule skips the file. No command line grows with the number of
+excluded files beyond 64 KiB (Linux refuses a single argument over 128 KiB):
+
+- `ruff check`, `ruff format`: by default the paths are added inline, `--config 'extend-exclude = ["./repo"]'`.
+  That adds to every configuration ruff finds, so the project's settings, its own `extend-exclude` included,
+  still apply, and so does a `ruff.toml` or `pyproject.toml` in a subdirectory, for the files below it. The ruff
+  `lint` kind gets the same and keeps `--isolated`, so it still reads no configuration but the excludes.
+  `--force-exclude` is never applied to a path the rule names: it would make the project's own excludes apply
+  to the command line (`ruff check gen.py` lints `gen.py` whatever the project's `extend-exclude` says). The
+  gate drops the upstream paths the command names itself: an unchanged file the rule names is dropped, and so
+  is a directory inside an upstream tree that holds no file of the project's. Any other directory the rule
+  names ruff walks itself, so every configuration it finds (the project's, a nested one, `[lint]` and
+  `[format]` excludes) applies to the files below it as with no upstream, and the gate's excludes, each of
+  which lies below such a directory, drop the unchanged ones. When every operand was dropped, an empty
+  temporary `.py` file in the project is named so that ruff does not fall back to `.`.
+  - When that argument would exceed 64 KiB and the command's only operand is `.`, the `.` is replaced by the
+    project's own files that ruff reads, as the fewest paths: a directory below the project root that holds no
+    unchanged file, else the file. Ruff still finds the closest configuration for each. The gate wrote every
+    operand, so `--force-exclude` is added here, and only here: it drops nothing the rule named, and keeps the
+    project's own excludes applying to the substitutes as the walk of `.` would. A git-ignored path, which ruff
+    would skip walking `.` but lints when named, is left out (asked of the git repository holding it; outside
+    one ruff reads no `.gitignore`).
+  - When that list would exceed 64 KiB too, or the command names anything but `.`, the excludes go in a
+    temporary configuration file passed with `--config`, which `extend`s the configuration ruff would otherwise
+    read at the project root (the project's `.ruff.toml`, `ruff.toml` or `pyproject.toml` with `[tool.ruff`, else
+    the gate's baseline; for the `lint` kind, which runs without `--isolated` then since ruff refuses a file
+    with it, nothing). A file replaces ruff's search for configuration, so no configuration nested below the
+    project root is read, and the rule's output says so: `Ruff read no configuration nested below the project
+    root: ...`.
+- eslint: a flat config that imports the one eslint would use (the file the rule's command names with `-c` or
+  `--config`, which the wrapper then replaces, else the project's `eslint.config.*`, else the gate's baseline) and
+  appends a global `ignores` entry, passed with `--config`; that config's rules and ignores still apply. With a
+  legacy `.eslintrc*` and no flat config, an ignore file passed with `--ignore-path`, holding the lines of the
+  ignore file the command names with `--ignore-path` (which it replaces), else of `.eslintignore`, and the
+  excludes, since `--ignore-path` replaces `.eslintignore`. With `--no-config-lookup` and no config named,
+  eslint reads no config, and the wrapper imports none. A flat config file in a subdirectory is not read by
+  eslint 9 in any case, so wrapping the root one loses none.
+  When the rule names a path inside an upstream tree, eslint also gets `--no-error-on-unmatched-pattern
+  --no-warn-ignored`, so a path that is wholly upstream's, and so wholly ignored, is skipped as walking `.`
+  would skip it rather than refused. Only then: those options would also hide a mistyped path.
+- prettier: an ignore file passed with `--ignore-path`. It also applies to files named in the command, and
+  `.gitignore` and `.prettierignore` are passed with it, since any `--ignore-path` replaces prettier's defaults.
+  An ignore file cannot spell `?` (prettier 3.5.3 and legacy eslint read `\?` as nothing and `[?]` as the
+  wildcard), so a command checking `.` is given the project's files, as below, when an excluded path holds one.
+  Otherwise, and for a legacy `.eslintrc`, `?` is written bare where no other file the tool reads would match it;
+  a file it would is judged as the project's and named in the output.
+- eslint (with a flat config) and prettier, past 50 excluded paths when the command checks `.`: the `.` is replaced
+  by the project's own files of any extension, collapsed as for ruff, and no ignore list is built. Eslint slows with
+  every global ignore it matches each file against (on a checkout of 40,000 files: 33 s with none, 35 s with 50,
+  60 s with 200, over 300 s with 2,500), and prettier likewise, so naming the project's files keeps such a run near
+  the time of a plain one. Eslint is passed `--no-error-on-unmatched-pattern --no-warn-ignored`, prettier
+  `--ignore-unknown --no-error-on-unmatched-pattern`, so a named file that the project's own ignores or config skip
+  (for eslint, one no config's `files` matches) is skipped silently, as walking `.` would; the project's config and
+  ignores, prettier's `.gitignore` and `.prettierignore` included, still apply to named files. Eslint reads no
+  `.gitignore`, so no git-ignored path is left out for it. When the list would exceed 64 KiB, or the command checks
+  something other than `.`, the ignore list is used as above; so it is with a legacy `.eslintrc`, since legacy
+  eslint lints a named file whatever its extension.
+- `terraform fmt -recursive` with no path: `terraform fmt` has no exclude option, but it takes files, so
+  `-recursive` is replaced by the project's own `.tf`, `.tfvars`, `.tftest.hcl` and `.tfmock.hcl` files, each named
+  (one beginning with `-` as `./-x.tf`): `terraform fmt -check main.tf sub/x.tf`. A hidden file, or one in a hidden
+  directory (`.terraform/modules/`), is not named: terraform's own walk never reaches it, and named it would be
+  checked. When no file is left, an empty temporary `.tf` is named, so terraform does not walk the directory. When
+  the list would exceed 64 KiB, or the rule names a path, the command runs as written, and in the first case its
+  output says so. Without a nested checkout or `vendored.toml` tree the command always runs as written.
+
+Eslint's and prettier's files hold any number of paths. The temporary files are removed when the tool exits. The
+recorded command is the one that ran, temporary file names included.
+
+The excluded paths are as few as cover every unchanged file the tool reads: the highest directory inside an upstream
+tree that holds no project file the tool reads (a whole untouched checkout is one path, `repo`), and an unchanged
+file one by one only where its directory also holds one. Which files ruff reads is asked of ruff (`ruff check
+--show-settings --no-force-exclude` for an empty file at the project root, with the command's `--isolated` or
+`--config`, so a project that excludes such a file's name still answers: the `include` and `extend-include` the
+project root's configuration resolves to, by default `*.py`, `*.pyi`, `*.ipynb`, `*.md`, `pyproject.toml`,
+`ruff.toml` and `.ruff.toml`), so a git-ignored `__pycache__/x.pyc` of the project's does not keep its directory
+from being excluded whole. Only the root configuration's `include` is asked, not a nested checkout's: a nested ruff
+configuration with a narrower one makes ruff skip a file the gate counts as read, which can only make ruff lint an
+owned file it otherwise would not, never skip one. A flat eslint config's `files` decide which files eslint reads
+(`.vue`, `.md`, `.es6` ...), and prettier's plugins which it formats, so for both any file of the project's keeps
+its directory, and every unchanged upstream file is excluded whatever its extension. Each path is anchored at the
+project: ruff's start with `./` (a bare `repo` would also exclude the project's own `tools/repo`), eslint's are
+resolved against the project, ignore-file lines start with `/`. Glob characters in a file name are escaped
+(`a\[1\].py`), so an exclude never matches a file of the project's that the pattern would otherwise cover.
+
+In a nested git checkout a file is upstream's only when it is in the checkout's base tree and git reports no change
+to it. A file new to the checkout is the project's, including one the checkout's `.gitignore` hides (git status
+does not list it): `factory:module-size`, test removal, language detection, `factory:ui-evidence` and the linters
+judge it as any other file of the project's. Walking a directory, ruff still skips git-ignored files,
+the project's own as much as these; one named in the rule's command is linted. A file inside a submodule, or
+inside a checkout cloned within the checkout, is judged against that checkout's own base (the innermost checkout
+holding it).
+
+The rule's output ends with what was taken as upstream's, including nested git checkouts: `Nested git checkouts
+judged against their base: repo (base <12 hex>); repo/sub (base <12 hex>).` A nested checkout's base is its merge-base with the first of:
+its remote's default branch (`origin/HEAD`, `origin/main` or `origin/master`); the commit it last fetched
+(`FETCH_HEAD`, written by `git fetch <url> <sha>` at any depth); a commit a shallow fetch cut its history at. So
+`git init`, `git fetch <url> <sha>` and `git checkout FETCH_HEAD` (the benchmark layout) needs neither a
+remote-tracking branch nor a local branch, with or without `--depth`. A local `main` or `master` is never a base:
+a repository the project created with `git init` and committed to, or a full clone whose remote was removed and
+that was not fetched into since, has none of the three (a clone writes no `FETCH_HEAD`; a later `git fetch` or
+`git pull` does), so every file in it is the project's, and the output says so. A checkout inside a checkout is
+judged against the commit the outer checkout's base records for it (a submodule's entry): a project that moves a
+submodule on changed its files. A clone inside a checkout that the outer's base does not record has a base by the
+rule above. A recorded commit the submodule does not hold leaves its base unknown.
+A nested git checkout needs no manifest; a copy without `.git` is
+recognised through `vendored.toml`, by the same rule: a file is upstream's only when identical to it.
+
+How each gate path that walks the project's files or runs a tool over them treats an unchanged upstream file. A
+file new to a nested checkout, git-ignored or not, is not one: every path judges it as the
+project's.
+
+| Gate path | Unchanged upstream file | Why |
+|---|---|---|
+| language detection | not counted | says nothing about the project's languages |
+| `factory:module-size` | skipped | judged against upstream's line count |
+| `factory:fail-to-pass` (test removal) | not one of the project's changed tests | judged against upstream's version |
+| `factory:fail-to-pass` (did the start tree have tests, for the `refactor: no behaviour change` exemption) | counted | an upstream test suite is tests the project can run and must keep passing, so a refactor of the checkout has behaviour to preserve |
+| `factory:ui-evidence` (is there UI: `.html`, `.htm`, `.tsx`, `.jsx`, `.vue`, `.svelte`) | not counted | an unchanged upstream page is upstream's UI, not the project's |
+| shellcheck file list | not listed | per-file linter: its findings are upstream's |
+| `forbid` rules | skipped | a pattern in upstream's file is upstream's |
+| `ruff check` / `ruff format` | excluded: inline `extend-exclude`; an unchanged file the command names is dropped, as is a named directory inside an upstream tree holding no project file; any other named directory ruff walks itself (none left: an empty file, so ruff does not fall back to `.`); past 64 KiB the project's files named in place of the rule's sole `.`, with `--force-exclude` so the project's own excludes still apply to them; past that a temporary `--config` file, noted in the output. A path the rule names is never subject to `--force-exclude` | per-file linter |
+| ruff `lint` kind (`--isolated`) | excluded (as above, keeping `--isolated`; the temporary file replaces it and extends nothing) | per-file linter |
+| eslint | excluded (temporary flat config importing the config the command names, else the project's or the baseline config; `--ignore-path` file for a legacy `.eslintrc`; past 50 paths, with a flat config, the project's files named in place of `.`; a named upstream path is skipped when wholly ignored) | per-file linter, when run on a directory or glob |
+| prettier `--check` | excluded (temporary ignore file; past 50 paths the project's files named in place of `.`) | per-file linter |
+| mypy / pyright | still judged | whole-program: the project's change elsewhere can break an unchanged file; configure it to exclude vendored trees |
+| pytest | still run | tests run as a whole; upstream's own failures are not filtered |
+| tsc (incl. the baseline `files` list) | still judged | whole-program, like mypy |
+| tflint | still judged | evaluates a module as a whole |
+| `terraform fmt -check -recursive` | excluded: the project's own `.tf`, `.tfvars`, `.tftest.hcl` and `.tfmock.hcl` files named in place of `-recursive`, hidden paths left out as terraform's walk leaves them; past 64 KiB run as written, and the output says so | per-file formatter |
+| `terraform validate` | still judged | evaluates a module as a whole, like tflint |
+| suppressions policy (`changed_lines`) | skipped | with a base commit it judges only the lines the project added, and an identical file adds none; without one it checks every `.py` except a file identical to upstream's, and its output names the trees |
+| `script` rules | not affected | run by the rule's own script, which gets no file list |
+
+Two other walks read the project's tree but judge nothing in it: finding the nested git checkouts themselves, and
+the content hash of the start tree that keys the cache of its rule results.
 
 **What still fails.** Judgement is against upstream's version, not against nothing: growing an over-limit
 module (`... lines, was N`), adding a skip to a vendored test or removing a test from it
@@ -280,6 +439,66 @@ Pattern demos replace QA-3, QA-9 and SEC-2.
 rules for a `Demo kind: pattern` project. A rule with the line `Applies: showcase` also applies to a
 `Demo kind: showcase` project, whose other rules are not applied.
 
+## Naming your users and brand: product.toml
+
+A project may keep a `product.toml` at its root (beside its `README.md`, not in the standards directory). It
+tells the factory who the product is for and which brand applies to this project. Without the file nothing
+below happens.
+
+```toml
+[audience]
+users = "Children learning to read, and the parent who sets the game up"   # who, in a sentence (required)
+age_band = "6-8"          # required: shown in prompts; "6-8", "13+", "65+", "adult" are read for their ages
+# under_13 = true         # true | false: required when age_band is any other text, and must agree with a range
+expertise = "novice"      # required: novice | intermediate | expert
+reading_grade = 2         # required: highest US school grade of text users must read, integer 0..18
+main_task = "Create a world and walk into its first room"   # required: the one task a first-time user must finish
+
+[brand]
+file = "BRAND.md"   # path relative to the project root; "none" = no brand rules; omitted = the workspace brand
+
+[surfaces]          # used by the workspace's UX check scripts, not by the engine
+pages = ["prototype/index.html"]          # project files or http(s) URLs to render
+serve = "npx --yes serve -l 4173 dist"    # optional, started before rendering
+ready = "http://localhost:4173/"          # polled until it answers, when serve is set
+viewports = ["320x640", "390x844", "1280x800"]
+text = ["src/strings/*.json"]             # extra files whose user-facing text is reading-level checked
+cli = "mytool"                            # the command a person runs, for a command-line tool
+cli_invalid = ["--no-such-option"]        # arguments the tool must reject; required when cli is set
+cli_main = ["--version"]                  # one successful run; required when cli is set; [] = bare command
+```
+
+**`[audience]`.** When all five fields are valid (and `under_13`, where `age_band` needs it, agrees with the age band), a short "This product's users" section is added to the
+session instructions, the contract writer's prompt and the prompt of every reviewer. It states the fields and
+that it overrides any audience named in `brand.md`, including whether children under 13 are among the users. When the file is present but not usable (invalid TOML, a
+missing field, an `expertise` outside the three values, a `reading_grade` that is not an integer from 0 to 18),
+the section says which fields are wrong instead, and the problems are also printed to standard error. An
+unknown key in `[audience]` or `[brand]` is reported and ignored; it does not discard the valid fields.
+
+**`[brand]`.** `file` names a file inside the project; its text becomes the project's `brand.md` for this
+project only (the workspace's file is not touched). `"none"` removes `brand.md` from the selection. Omitted, the
+workspace's brand applies as before, and the session's `BRAND.md` fallback is unchanged. A path that is absolute,
+climbs out with `..`, leaves the project through a link, or is not a file is reported and ignored: the workspace
+brand is kept. Only `Enforced: judgement` rules are taken from a project's brand file; a rule with any other
+kind is dropped and reported, because a project must not grant itself a mechanical check or a script. So is a
+rule whose ID another selected standard already uses, which would otherwise hide that rule. A file
+without rules (colours, type, tone) is fine and is passed on as guidance text.
+
+**`[surfaces]`** is not read by the engine. The workspace's UX check scripts (`Enforced: script`) read it from
+the project's directory, which is their working directory; a script with no `[surfaces]` to check can print
+`NOT APPLICABLE:` as above. Each script validates every declared `text` entry (it must match a regular file
+inside the project) before it reports a result. The CLI script runs each declared `cli` command, without a
+shell, with `--help`, with the `cli_invalid` arguments and with the `cli_main` arguments: help must identify
+itself as usage (the word "usage" or an option list), the error must name a rejected argument or point to
+`--help`, and the main run must exit 0. The output of all three is piped, and any escape code or carriage
+return without a newline in it fails; the colour switches in the environment (`NO_COLOR`, `FORCE_COLOR`,
+`CLICOLOR`, `CLICOLOR_FORCE`) are removed and `TERM` is `xterm-256color`, so only the pipe can keep it plain.
+How to write a UX standard of your own, and what
+the template's checks measure, is in [ux-standard.md](ux-standard.md).
+
+The behaviour lives in `_product.py` (`parse`, `load`, `resolve_brand`, `find_problems`, `format_audience_block`); the
+brand is applied in `_standards.select`, so it holds for `materialize`, the gate and the reviewers alike.
+
 ## Checking a tree against your standards
 
 ```bash
@@ -301,3 +520,11 @@ The template's set maps its rules as follows (its IDs are its own; any others wo
 | `lint ruff ...` | the exception-handling rule |
 | `command ...` | the formatter, linter, type-checker and test rules in `languages/` |
 | `judgement` | everything else, including all of `security.md`, `brand.md` and `demo.md` |
+
+The behaviours added for human-facing work, in one place:
+
+| Behaviour | Where |
+|---|---|
+| A `script` that prints `NOT APPLICABLE:` first and exits 0 is not applicable | `Enforced: script` |
+| A base file with `applies: human-facing` is limited to human-facing work, like `brand.md` | "Files" |
+| `product.toml` names the audience, and may replace or remove the project's brand | "Naming your users and brand" |
