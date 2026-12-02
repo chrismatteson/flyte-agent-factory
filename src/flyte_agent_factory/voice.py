@@ -40,10 +40,12 @@ from pathlib import Path
 import flyte
 from flyte import remote
 from flyte.io import Dir
+from kubernetes.client import V1Container, V1PodSpec, V1Toleration
 
 from flyte_agent_factory import _profile, _union_identity
 from flyte_agent_factory._git import clone
 from flyte_agent_factory._images import VOICE_PACKAGES, agent_image
+from flyte_agent_factory._profile_compute import Compute
 
 #: The artifact this watches, produced by whoever stages recordings.
 AUDIO_ARTIFACT = "voice-target-audio"
@@ -68,9 +70,44 @@ retrain = flyte.Trigger(
     inputs={"audio": flyte.TriggeredArtifact},
 )
 
-# A GPU, and therefore on-demand: this cluster has no GPUs in any spot
-# nodepool, so `interruptible=True` with a GPU is rejected at admission. No
-# device class is named, so the scheduler can use whatever is free.
+
+def choose_gpu(compute: Compute) -> tuple[str | int, bool]:
+    """Return the GPU request and whether it is interruptible, from the profile's declared pools.
+
+    The first on-demand GPU pool, else the first spot one (an interruptible GPU is all the cluster has),
+    preferring a pool without taints: this environment carries no toleration.
+    Undeclared: one GPU of no named device, on-demand, so the scheduler uses whatever is free; on a cluster
+    whose GPUs are all spot that is rejected at admission, and `[compute]` is what fixes it.
+    """
+    pools = sorted(compute.list_gpu_pools(), key=lambda p: (p.spot, bool(p.taints)))
+    return (f"{pools[0].accelerator}:1", pools[0].spot) if pools else (1, False)
+
+
+def build_gpu_pod_template(compute: Compute) -> flyte.PodTemplate | None:
+    """Return a pod template tolerating the taints of the pools `choose_gpu` may land on; None if none.
+
+    The scheduler may place the pod on any pool with that device and capacity, so all of them count.
+    `choose_gpu` prefers an untainted pool, which needs nothing: this is the case of only tainted ones.
+    """
+    pools = sorted(compute.list_gpu_pools(), key=lambda p: (p.spot, bool(p.taints)))
+    if not pools or not pools[0].taints:
+        return None
+    chosen = pools[0]
+    taints = dict.fromkeys(
+        t for p in pools if (p.accelerator, p.spot) == (chosen.accelerator, chosen.spot) for t in p.taints
+    )
+    tolerations = [
+        V1Toleration(
+            key=t.key, operator="Equal" if t.value else "Exists", value=t.value or None, effect=t.effect
+        )
+        for t in taints
+    ]
+    return flyte.PodTemplate(
+        pod_spec=V1PodSpec(containers=[V1Container(name="primary")], tolerations=tolerations)
+    )
+
+
+_GPU, _INTERRUPTIBLE = choose_gpu(PROFILE.compute)
 _QUEUE_SECRETS, _QUEUE_ENV = _union_identity.pod_spec(PROFILE, "queue")
 env = flyte.TaskEnvironment(
     name="voice-factory",
@@ -81,8 +118,9 @@ env = flyte.TaskEnvironment(
         .with_apt_packages("ffmpeg", "libsndfile1")
         .with_pip_packages(*VOICE_PACKAGES)
     ),
-    resources=flyte.Resources(cpu=(2, 8), memory=("8Gi", "32Gi"), gpu=1, disk="50Gi"),
-    interruptible=False,
+    resources=flyte.Resources(cpu=(2, 8), memory=("8Gi", "32Gi"), gpu=_GPU, disk="50Gi"),  # type: ignore[arg-type]  # a profile string, not the SDK's Literal
+    interruptible=_INTERRUPTIBLE,
+    pod_template=build_gpu_pod_template(PROFILE.compute),
     env_vars={"PYTHONUNBUFFERED": "1", **_profile.pod_env(), **_QUEUE_ENV},
     secrets=[flyte.Secret(key=PROFILE.secrets.deploy_key, as_env_var="GIT_DEPLOY_KEY"), *_QUEUE_SECRETS],
 )

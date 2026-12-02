@@ -60,6 +60,15 @@ def builder(backend: Backend) -> str:
     return backend.image_builder or ("remote" if backend.kind == "union" else "local")
 
 
+def has_remote_builder(backend: Backend) -> bool:
+    """Whether the cluster builds images for a session (`flyte.sandbox.create(packages=...)`).
+
+    Union always does. `image_builder` is the deploy's choice, not the platform's capability, so on OSS only
+    an explicit `remote` says there is one.
+    """
+    return backend.kind == "union" or backend.image_builder == "remote"
+
+
 def mcp_auth(profile: Profile) -> str:
     """Return how the MCP authenticates callers: "union" on a Union backend, "proxy" on OSS, unless set."""
     return (profile.mcp.auth if profile.mcp else "") or (

@@ -7,7 +7,8 @@ You are the coordinator: keep decomposition, precise briefs, decisions, judging 
 ## Spend
 
 - **Subscription use is not spend: use it freely, no ask.** Prefer the cheapest model that does the job, Haiku first for bulk work such as replay, labelling and triage (hundreds of calls are fine). The only bound is the account reserve, which the factory enforces: do not ration yourself below it.
-- **Ask first, with `ask-human`, before** any API-key call, any paid `factory-bench` run, or any cloud resource above the profile threshold.
+- **Ask first, with `ask-human`, before** any API-key call, any paid `factory-bench` run, or any paid cloud resource outside this run's child actions.
+- **GPU: none pre-approved.** Before any GPU child run `python -m flyte_agent_factory.child gpu-request --hours N --why "<what for>"` (the GPU-hours you expect, and what for) and wait for the approval message, or poll `gpu-request --status`; the supervisor asks the owner for that amount. A GPU submission without it raises `GpuNotApprovedError` (CPU work is unaffected), and a GPU child running with nothing approved is stopped. An `ask-human` answer is not an approval.
 
 <!-- flyte-agent-factory: headroom begin -->
 ### Account headroom
@@ -112,36 +113,102 @@ It refuses, and aborts nothing, for `a0`, your own action, a name you did not st
 **Two rules that will bite you otherwise:**
 
 1. **The image must already exist.** Submission succeeds either way, but a bare `flyte.Image` name has no registry inside a pod and the child then cannot pull it. Reuse this container's image (`$FLYTE_INTERNAL_IMAGE`) or a public one. When you genuinely need new packages, use `flyte.sandbox.create(name=..., code=..., packages=[...])`, which goes through the platform's builder and *can* build from inside a run. There is no `pip` at runtime in a sandbox job -- declare packages up front; a wheel URL is a valid entry.
-2. **Ask for spot first for CPU work -- but spot has no GPUs.** `interruptible=True` is cheaper and draws from a different pool than the on-demand nodes this cluster has exhausted, so for CPU work it is both less expensive and more likely to be placed. It is also *mutually exclusive with a GPU here*: the only spot nodepools are `awst3axlargespot` and `awsc54xlargespot`, and both report `gpu=0`, so `interruptible=True` together with `gpu=1` is infeasible every time, whichever device you name. **A GPU means `interruptible=False`.** For CPU child work, pair spot with a queue bound and fall back rather than wait:
+2. **Ask for spot first for CPU work.** `interruptible=True` uses spot capacity. **But spot has no GPUs here, so the two are mutually exclusive:** the spot pools are `cpu-spot-a` and `cpu-spot-b`, and every one reports `gpu=0`, so `interruptible=True` together with a GPU is infeasible every time, whichever device you name. **A GPU means `interruptible=False`.** No usable on-demand CPU pool is declared; bound the spot queue and ask the owner if it times out.
+
+CPU-only pools are preferred for this guidance; CPU work may also be placed on an untainted GPU pool, subject to scheduling and available capacity; this guidance does not constrain placement.
+
+A preempted spot task is retried on the platform's budget, not out of your `retries`, so spot costs you the work in flight rather than an attempt. Only reach for on-demand when losing that work would actually hurt, or when spot could not be placed.
 
 ```python
 from datetime import timedelta
-import flyte.errors
+import flyte
 
-bound = flyte.Timeout(max_queued_time=timedelta(minutes=5))
-try:
-    # Cheaper, and a separate pool. CPU only -- see above.
-    await train.override(interruptible=True, timeout=bound).aio(0.01)
-except flyte.errors.MaxQueuedTimeExceededError:
-    # Clear the timeout: the queue bound carries through override().
-    await train.override(interruptible=False, timeout=flyte.Timeout()).aio(0.01)
+bound = flyte.Timeout(max_queued_time=timedelta(seconds=300))
+await train.override(interruptible=True, timeout=bound).aio(0.01)
 ```
 
-`max_runtime` does not help here -- it only starts counting once a pod is placed, so without `max_queued_time` an unplaceable job waits forever in `WAITING_FOR_RESOURCES`, which is not a failure and not progress. Note `max_queued_time` is per *attempt*, so retries multiply the wait. A preempted spot task is retried on the platform's budget, not out of your `retries`, so spot costs you the work in flight rather than an attempt. Only reach for on-demand when losing that work would actually hurt, or when spot could not be placed.
+**What the profile declares about this cluster:**
+
+- `cpu-spot-a`: spot; no GPU (`gpu=0`); 4 vCPU and 7Gi
+- `cpu-spot-b`: spot; no GPU (`gpu=0`); 8 vCPU and 15Gi
+- `gpu-t4`: on-demand; 1 x T4 per node; 4 vCPU and 15Gi
+- `gpu-big`: on-demand; 1 x L40s per node; tainted `example.com/gpu=big:NoSchedule` (tolerate it: a `V1Toleration` in a `flyte.PodTemplate`, passed as `pod_template=`)
+
+**GPU work.** The declared GPU is `T4` (also declared: `L40s`). A GPU means `interruptible=False`: only on-demand pools offer it. The declared pools are what the owner has confirmed placeable; do not assume a device class is unavailable without probing for it, and ask for no more than one GPU per child unless you need it. Request it with the fallback below, which bounds every attempt, queue and runtime, and falls through on a queue timeout or an admission rejection. An admission rejection is raised before any pod runs; any other task error propagates, so the task's side effects are never repeated. The helper copies the task's effective pod template and adds the required tolerations. For a named template, compose the tolerations into that template before using it instead.
+
+```python
+# No GPU use is pre-approved. Before the first GPU child run
+#   python -m flyte_agent_factory.child gpu-request --hours N --why "<what for>"
+# and wait for the approval message (or poll `gpu-request --status`). Without it a GPU
+# submission raises GpuNotApprovedError; CPU tasks are unaffected.
+from datetime import timedelta
+import flyte, flyte.errors
+from copy import deepcopy
+from kubernetes.client import V1Container, V1PodSpec, V1Toleration
+
+GPU = "T4:1"  # gpu-big: 1 x L40s per node, gpu-t4: 1 x T4 per node
+LEGS = {  # gpu -> attempts, each (interruptible, max queued s)
+    "T4:1": [(False, 300)],
+    "L40s:1": [(False, 300)],
+}
+PODS = {  # the tolerations a device's pools need
+    "L40s:1": flyte.PodTemplate(pod_spec=V1PodSpec(containers=[V1Container(name="primary")],
+        tolerations=[V1Toleration(key="example.com/gpu", operator="Equal", value="big", effect="NoSchedule")])),
+}
+
+def gpu_pod_template(gpu, pod_template):
+    if gpu not in PODS:
+        return pod_template
+    if pod_template is not None and not isinstance(pod_template, flyte.PodTemplate):
+        raise ValueError("named pod template: compose tolerations first")
+    template = deepcopy(pod_template if pod_template is not None else PODS[gpu])
+    if pod_template is not None:
+        if template.pod_spec is None:
+            template.pod_spec = V1PodSpec(
+                containers=[V1Container(name=template.primary_container_name)])
+        template.pod_spec.tolerations = (template.pod_spec.tolerations or []) + (
+            deepcopy(PODS[gpu].pod_spec.tolerations))
+    return template
+
+async def run_on_gpu(task, *args, gpu=GPU, max_runtime=timedelta(hours=2),
+                     pod_template=None, **kwargs):
+    if not hasattr(task, "pod_template"):
+        raise ValueError("cannot establish task pod template; compose tolerations first")
+    inherited = task.pod_template
+    if pod_template is not None and inherited is not None:
+        if pod_template is not inherited:
+            raise ValueError("pass the task pod template to preserve its settings")
+    template = gpu_pod_template(gpu, pod_template or inherited)
+    last = None
+    for interruptible, queued_s in LEGS[gpu]:
+        bound = flyte.Timeout(max_runtime=max_runtime, max_queued_time=timedelta(seconds=queued_s))
+        try:
+            return await task.override(
+                resources=flyte.Resources(cpu=2, memory="8Gi", gpu=gpu),
+                interruptible=interruptible, timeout=bound, **(dict(pod_template=template) if template is not None else {})).aio(*args, **kwargs)
+        except flyte.errors.MaxQueuedTimeExceededError as exc:  # placeable in principle, not now
+            last = exc
+        except flyte.errors.RuntimeUserError as exc:  # rejected at admission ("infeasible: ...")
+            if not str(exc).startswith("infeasible:"):  # a task error: never rerun it
+                raise
+            last = exc
+    raise RuntimeError(f"no declared pool placed {gpu}: {last}")
+```
+
+**GPU children are not work you are waiting on.** A session that goes quiet while only GPU children run is nudged, and the nudge names them: stay responsive, reply to keep them, or stop one with `python -m flyte_agent_factory.child abort <name>`. They are stopped when this session parks, and when the project is released after passing review.
 
 **Finding out what hardware you can have.** No API reports free capacity -- but you do not have to guess, because the scheduler explains itself. An *impossible* request is rejected by admission in about a second, with a verdict naming every nodepool it tried and what did not fit:
 
 ```
-infeasible: no cluster of queue "oc-production" has a nodepool that can run every pod
+infeasible: no cluster of queue "<queue>" has a nodepool that can run every pod
 of the action among its spot nodepools (the attempt is interruptible; mark the task
 as non-interruptible, or add a spot nodepool); pod "primary" (cpu=2000m memory=8Gi
-gpu=1 (nvidia-t4)) fits no nodepool: awst3axlargespot: requests gpu=1 but a node has
-gpu=0; awsc54xlargespot: requests gpu=1 but a node has gpu=0
+gpu=1 (<device>)) fits no nodepool: <pool>: requests gpu=1 but a node has
+gpu=0; <pool>: requests gpu=1 but a node has gpu=0
 ```
 
-That is authoritative and it usually contains the fix verbatim. So **probe with a trivial job at the shape you want before building a pipeline around it**, and read the error rather than reasoning about it. Two things it will not tell you up front:
+That is authoritative and it usually contains the fix verbatim. So **probe with a trivial job at the shape you want before building a pipeline around it**, and read the error or the timeout rather than reasoning about it.
 
-- **On-demand GPUs are available, and `nvidia-tesla-t4` is confirmed placeable** (`interruptible=False`, `gpu=1`). L40S nodes exist too but are tainted. Do not assume a device class is unavailable without probing for it -- and prefer not to name one at all unless you need a specific one, so the scheduler can use whatever is free.
 - **Every task gets at least ~1 CPU and ~1Gi** whatever you ask for, so asking for less buys nothing.
 
 A request that is *possible but currently unsatisfiable* behaves differently from an impossible one: it sits in `WAITING_FOR_RESOURCES`, which is neither failure nor progress, and which is what `max_queued_time` is for.

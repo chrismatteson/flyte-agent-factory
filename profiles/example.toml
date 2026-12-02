@@ -46,6 +46,21 @@ subagent_env = "agent-b-sub"
 # [slots.policy]
 # CRAFT_ENGINE = "codex"
 
+# Optional: what the cluster offers. Without it sessions are told the cluster is undeclared and to probe it.
+# Pool names, devices and taints are yours to write; ops/compute_from_nodes.py drafts this from `kubectl get nodes`.
+# [compute]
+# project_gpu_hours = 0            # GPU-hours a project may use without asking; 0: ask before any GPU child
+# [[compute.pools]]
+# name = "cpu-spot"
+# spot = true                      # spot pools here have no GPU
+# cpu = 4
+# memory = "7Gi"
+# [[compute.pools]]
+# name = "gpu-t4"
+# spot = false
+# accelerator = "T4"
+# gpus = 1
+
 # A deployment can leave out every [[slots]] entry above (and `cap`): projects then share one
 # environment and this table bounds them. It is read only without [[slots]]; with slots, `cap` is the bound.
 # [concurrency]

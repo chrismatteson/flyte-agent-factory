@@ -594,6 +594,34 @@ def _working(data: Snapshot, now: float) -> str:
     return _section("Working on now", out or '<p class="mute">nothing recorded yet</p>')
 
 
+def _render_gpu(data: Snapshot) -> str:
+    """GPU-hours used against allowed, and a line per GPU child; nothing when there is no GPU story."""
+    gpu = data.get("gpu") or {}
+    children = gpu.get("children") or []
+    if not children and not gpu.get("allowance_h") and not gpu.get("error"):
+        return ""
+    allowed = gpu.get("allowance_h", 0) + gpu.get("granted_h", 0)
+    limit = f"{allowed:g}" if allowed else "0 pre-approved"
+    rows = [("GPU-hours used / allowed", _e(f"{gpu.get('used_h', 0):.1f} / {limit}"))]
+    if gpu.get("closed"):
+        rows.append(("GPU allowance", '<span class="bad">reached; owner did not approve more</span>'))
+    if gpu.get("error"):
+        rows.append(("GPU children", f'<span class="bad">not visible: {_e(gpu["error"])}</span>'))
+    for c in children:
+        spot = "spot" if c.get("spot") else "on-demand"
+        bound = "" if c.get("max_runtime") else ", no max_runtime"
+        rows.append(
+            (
+                c["name"],
+                _e(
+                    f"{c.get('count', 1)} x {c.get('accelerator') or 'GPU'}, {spot}, "
+                    f"{str(c.get('phase', '')).lower()}, {duration(c.get('placed_s', 0))} placed{bound}"
+                ),
+            )
+        )
+    return _section("GPU", _kv(rows))
+
+
 def _tokens(t: Snapshot) -> str:
     def m(key: str) -> str:
         return f"{t.get(key, 0) / 1e6:.2f}M"
@@ -764,6 +792,7 @@ def render(
         + _progress(data)
         + _review(data)
         + _working(data, now)
+        + _render_gpu(data)
         + _cost(data, meter_rows)
         + _deliverables(data)
         + _risks(data)

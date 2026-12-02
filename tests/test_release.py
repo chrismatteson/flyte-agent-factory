@@ -124,6 +124,9 @@ class Rig:
         )
         self.workspace: Path | None = tmp_path
         self.task: asyncio.Task[Any] | None = None
+        # Real work the pump has handed to a thread (a fake's listing, say): `advance` does not move the
+        # clock while any of these says it is still out, so the fake clock cannot outrun it.
+        self.in_flight: list[Callable[[], bool]] = []
 
         async def review_round(workspace, brief, acceptance, round_, timeline):
             if self.review_gate is not None:
@@ -187,6 +190,9 @@ class Rig:
         assert self.task is not None
         end = self.clock.now + seconds
         while self.clock.now < end:
+            # The pump times a look out by the fake clock (`CHILDREN_LIST_TIMEOUT_S`), the look runs on a
+            # real thread: on a slow pod two steps can pass before it returns and it is then given up on.
+            await wait_for(lambda: not any(out() for out in self.in_flight), what="a look still out")
             self.clock.now = min(end, self.clock.now + step)
             await asyncio.sleep(0.01)
             if self.task.done():

@@ -21,6 +21,7 @@ from flyte_agent_factory import (
     _session_config,
     _supervise_support,
 )
+from tests import compute_profiles
 
 SANDBOX = "git@example.org:team/work-sandbox.git"
 FACTORY = "git@example.org:team/factory.git"
@@ -374,6 +375,7 @@ SNAPSHOTS = Path(__file__).parent / "snapshots"
     ],
 )
 def test_sandbox_memory_matches_the_text_before_the_root_layout_change(snapshot, kwargs, monkeypatch):
+    compute_profiles.use(monkeypatch, "union")  # the snapshots carry the Union-like cluster's compute text
     # The API-key section appears only in a pod that mounts the key; the snapshots are rendered without it.
     monkeypatch.delenv("PROJECT_ANTHROPIC_API_KEY", raising=False)
     # The snapshots predate the context guard, so they are the guard-off text (#92 turned it on by default).

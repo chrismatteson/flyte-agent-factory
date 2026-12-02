@@ -6,6 +6,8 @@ recognise it by content: the current seed, or a hash recorded when an earlier se
 """
 
 import hashlib
+import os
+import stat
 from pathlib import Path
 
 DESIGN_FILE = "DESIGN.md"
@@ -22,6 +24,9 @@ EARLIER_SEEDS = frozenset(
         "77cca3952d2b6d3ec99f263a749c8ee4d9559a7c126e3c7977d1ceaafc3197eb",
         "92ad82f62f9d5e35376d0568bb22954aca7c8e4a2937169a4726d9f07edd1dc1",
         "24e65fe23d9b67381058853b9372f464812c0403d96e1be6824a9b0434015cab",
+        "1d6e7a211274f6a51ff1a2c3ab112b25f99d5031fd4fb38b5f5b27b11639ecaa",
+        # The seed that named one cluster's image builder and queue fallback (before #99).
+        "10ac08d7bd3afa40982f2f8d08caf5d86ff9dd5320422d954b7f0e8d8d7dab20",
     }
 )
 
@@ -55,12 +60,11 @@ this project guidance.
 - Attach once with `flyte_agent_factory.child.attach()`, then write ordinary Flyte.
   Anything you submit becomes a child action of this run.
 - **Images must already exist.** Reuse `$FLYTE_INTERNAL_IMAGE` or a public
-  image; use `flyte.sandbox.create(packages=[...])` when you genuinely need a
-  new one built.
+  image; how to get a new one on this cluster is in CLAUDE.md.
 - **Always bound the queue** with `flyte.Timeout(max_queued_time=...)`, and on
-  `MaxQueuedTimeExceededError` fall back -- spot first, then on-demand with the
-  timeout cleared. A job with no queue bound waits forever and that is not a
-  failure.
+  `MaxQueuedTimeExceededError` follow CLAUDE.md's guidance for this cluster: retry
+  if a fallback is declared, otherwise ask the owner. A job with no queue bound
+  waits forever and that is not a failure.
 - **Keep the workspace small.** It is checkpointed whole on a timer, so cost
   scales with its size. Datasets and model artifacts belong in a child action's
   outputs, not in the working tree.
@@ -83,12 +87,42 @@ def _digest(data: bytes) -> str:
 
 def record(workspace: Path) -> None:
     """Remember the current seed's hash in the harness directory of `workspace`."""
-    path = workspace / HASHES_FILE
-    known = path.read_text().split() if path.is_file() else []
-    digest = _digest(SEED.encode())
-    if digest not in known:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(f"{h}\n" for h in [*known, digest]))
+    # Directory-relative opens with O_NOFOLLOW keep a swapped symlink from redirecting writes.
+    try:
+        root_fd = os.open(workspace, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            try:
+                os.mkdir(".claude-flyte", dir_fd=root_fd)
+            except FileExistsError:
+                pass
+            dir_fd = os.open(".claude-flyte", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            try:
+                fd = os.open(
+                    "design-seed.sha256",
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    0o666,
+                    dir_fd=dir_fd,
+                )
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        return
+                    with os.fdopen(fd, "r+", encoding="utf-8", closefd=False) as hashes:
+                        known = hashes.read().split()
+                        digest = _digest(SEED.encode())
+                        if digest not in known:
+                            hashes.seek(0)
+                            hashes.write("".join(f"{h}\n" for h in [*known, digest]))
+                            hashes.truncate()
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            os.close(root_fd)
+    except (OSError, UnicodeError):
+        # Hash bookkeeping is optional; never replace guidance or follow an unsafe path.
+        return
 
 
 def is_untouched_seed(workspace: Path, path: str, current: bytes | None, original: bytes | None) -> bool:
@@ -100,5 +134,25 @@ def is_untouched_seed(workspace: Path, path: str, current: bytes | None, origina
         return False
     if current == SEED.encode() or _digest(current) in EARLIER_SEEDS:
         return True
-    hashes = workspace / HASHES_FILE
-    return hashes.is_file() and _digest(current) in hashes.read_text().split()
+    try:
+        # O_PATH needs only search permission; platforms without it retain the read-only open.
+        directory_flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY
+        root_fd = os.open(workspace, directory_flags)
+        try:
+            dir_fd = os.open(".claude-flyte", directory_flags | os.O_NOFOLLOW, dir_fd=root_fd)
+            try:
+                fd = os.open("design-seed.sha256", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        return False
+                    with os.fdopen(fd, encoding="utf-8", closefd=False) as hashes:
+                        return _digest(current) in hashes.read().split()
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            os.close(root_fd)
+    except (OSError, UnicodeError):
+        return False

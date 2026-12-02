@@ -472,16 +472,20 @@ def _scattered_declines_text(summary: str, count: int) -> str:
     )
 
 
-def _nudge_text(count: int, outstanding: str) -> str:
+def _nudge_text(count: int, outstanding: str, gpu: str = "") -> str:
     """Return the first nudge is the generic one; later ones say what is actually open.
+
+    `gpu` (the running GPU children, if any) is appended to every nudge, the first included.
 
     Repeating the same sentence three times is how a stuck session learns to
     ignore it. A concrete fact -- "2 commits unpushed" -- is something it can act on.
     """
     if count <= 1:
-        return _NUDGE
+        return f"{_NUDGE} {gpu}" if gpu else _NUDGE
     state = outstanding or "nothing mechanical is outstanding, so this is a judgement call: decide it"
-    return f"Reminder {count} of {_session_config.MAX_NUDGES}. {_NUDGE} Right now: {state}"
+    return f"Reminder {count} of {_session_config.MAX_NUDGES}. {_NUDGE} Right now: {state}" + (
+        f" {gpu}" if gpu else ""
+    )
 
 
 #: Set by the pump when review escalates; a grant is accepted only then, so one

@@ -52,6 +52,21 @@ subagent_env = "agent-b-sub"
 # max_projects = 4                      # default 4, a guess until `ops/probes/setup_token.py --max-k` measures it
 # per_engine = { claude = 3, codex = 2 }  # optional: also cap the projects whose author runs on each engine
 
+# Optional: what the cluster offers. Without it sessions are told the cluster is undeclared and to probe it.
+# ops/compute_from_nodes.py drafts this from `kubectl get nodes -o json` (it cannot see a pool scaled to zero).
+# [compute]
+# project_gpu_hours = 4            # GPU-hours a project may use without asking; 0: ask before any GPU child
+# [[compute.pools]]
+# name = "gpu-l4-spot"
+# spot = true
+# accelerator = "L4"
+# gpus = 1                         # per node
+# cpu = 4
+# memory = "15Gi"
+# taints = ["nvidia.com/gpu=present:NoSchedule"]
+# scale_from_zero = true
+# startup_s = 600                  # seconds from the request to a placed pod
+
 [secrets]
 # Flyte secret names, created with `flyte create secret`.
 claude_token = "claude_code_oauth_token"       # required: the `claude setup-token` token; the value lives only in Flyte

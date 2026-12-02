@@ -412,19 +412,23 @@ Own container, own hardware, own logs, own row in the run — and never a new
 run, so the project stays one thing to watch, abort and bill. This replaced a
 CLI with six verbs and a JSON file protocol: about 450 lines of worse.
 
-Two rules, both learned by breaking them on a real cluster:
+Two rules, both learned by breaking them on a real cluster. The session is told the facts of *this* cluster
+from the profile's `[compute]` table ([compute.md](compute.md)), so this page states the rules, not the facts:
 
 - **The image must already exist.** Submission works regardless, but a bare
   `flyte.Image` name has no registry inside a pod and the child cannot pull it.
-  Reuse `$FLYTE_INTERNAL_IMAGE` or a public image; use
-  `flyte.sandbox.create(packages=[...])` when a new image is genuinely needed —
-  that goes through the platform builder and works from inside a run.
+  Reuse `$FLYTE_INTERNAL_IMAGE` or a public image. Where the backend has an
+  image builder (Union always; OSS when `[backend] image_builder = "remote"`),
+  `flyte.sandbox.create(packages=[...])` builds a new one from inside a run;
+  where it has none, the session installs packages when the task starts or
+  asks the owner to publish an image.
 - **Bound the queue, then fall back.** `max_runtime` only counts once a pod is
   placed, so without `max_queued_time` an unplaceable job waits forever in
   `WAITING_FOR_RESOURCES`, which is neither failure nor progress. Catch
-  `MaxQueuedTimeExceededError`: try spot (`interruptible=True`) first, then
-  on-demand with the timeout cleared, since the bound carries through
-  `override()`.
+  `MaxQueuedTimeExceededError`: the declared pools say whether spot, on-demand
+  or both can place the work (a GPU is requested only where a declared pool
+  offers it, with a queue bound at least that pool's declared start time), and
+  a cluster without a declaration is probed first.
 
 **Sub-agents** — `subagent(brief=..., role="<role>")`, a nested headless
 `claude -p` in its own container, on a warm `ReusePolicy` pool. For work

@@ -12,7 +12,8 @@ from typing import cast
 
 import flyte
 
-from flyte_agent_factory import _demo_checks, voice
+from flyte_agent_factory import _demo_checks, _profile_compute, voice
+from tests import compute_profiles
 
 
 def test_it_triggers_on_the_audio_artifact():
@@ -235,3 +236,34 @@ def test_the_runtime_top_up_is_not_fatal():
     assert "requirements top-up failed, continuing on the image" in source
     # And the build-isolation flag whisper needs is present.
     assert "--no-build-isolation" in source
+
+
+def test_the_gpu_choice_follows_the_declared_pools():
+    # On-demand first, and the untainted pool: the T4, not the tainted pool that sorts before it by name.
+    assert voice.choose_gpu(compute_profiles.compute("union")) == ("T4:1", False)
+    assert voice.choose_gpu(compute_profiles.compute("gke")) == ("L4:1", True)  # only spot has one
+    assert voice.choose_gpu(compute_profiles.compute("cpu")) == (1, False)
+    assert voice.choose_gpu(_profile_compute.Compute()) == (1, False)  # undeclared: today's behaviour
+
+
+def test_a_voice_environment_tolerates_the_taint_of_the_only_gpu_pool_it_can_use():
+    # No untainted GPU pool: the choice is the tainted one, and without a toleration the pod never schedules.
+    mixed = compute_profiles.compute("mixed")
+    assert voice.choose_gpu(mixed) == ("A100:1", False)
+    template = voice.build_gpu_pod_template(mixed)
+    assert template is not None and template.pod_spec is not None
+    [toleration] = template.pod_spec.tolerations or []
+    assert (toleration.key, toleration.operator, toleration.value, toleration.effect) == (
+        "dedicated",
+        "Equal",
+        "gpu",
+        "NoSchedule",
+    )
+    assert voice.build_gpu_pod_template(compute_profiles.compute("gke")) is not None  # its L4 is tainted
+
+
+def test_an_untainted_gpu_pool_is_preferred_and_needs_no_pod_template():
+    assert voice.build_gpu_pod_template(compute_profiles.compute("union")) is None  # the T4
+    assert voice.build_gpu_pod_template(compute_profiles.compute("cpu")) is None
+    assert voice.build_gpu_pod_template(_profile_compute.Compute()) is None
+    assert (voice.env.pod_template is None) == (voice.build_gpu_pod_template(voice.PROFILE.compute) is None)

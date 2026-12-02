@@ -13,11 +13,13 @@ from flyte_agent_factory import (
     _session_config,
     _timeline,
 )
+from tests import compute_profiles
 
 RESET = 1_700_000_000.0  # 2023-11-14 22:13 UTC
 
 
-def test_the_spend_policy_says_what_needs_no_ask_and_what_does():
+def test_the_spend_policy_says_what_needs_no_ask_and_what_does(monkeypatch):
+    compute_profiles.use(monkeypatch, "union")
     text = _instructions.spend_policy_block()
     assert "Subscription use is not spend" in text
     assert "Prefer the cheapest model that does the job" in text
@@ -25,7 +27,9 @@ def test_the_spend_policy_says_what_needs_no_ask_and_what_does():
     assert "account reserve" in text and "the factory enforces" in text
     # What the session must ask before doing.
     ask = text.split("Ask first")[1]
-    assert "API-key" in ask and "factory-bench" in ask and "profile threshold" in ask
+    assert "API-key" in ask and "factory-bench" in ask and "paid cloud resource" in ask
+    # The GPU figure is the profile's real one, not a threshold that does not exist.
+    assert "GPU: none pre-approved" in ask and "profile threshold" not in text
     # A bulk cheap-model job is on the no-ask side of the line.
     assert "API-key" not in text.split("Ask first")[0]
 

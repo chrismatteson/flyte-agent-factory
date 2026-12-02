@@ -1398,25 +1398,26 @@ class Bridge(TriageMixin):
         """Keep the shared counter ahead of `used`, which `open_condition` advanced past a collision."""
         self._seq = max(self._seq, used)
 
-    def notify_owner(self, text: str, timeout_s: float) -> str:
+    def notify_owner(self, text: str, timeout_s: float, *, approve: bool = False) -> str:
         """Open a question in Union on the supervisor's behalf; return its request id.
 
         For what the session cannot say itself because it is parked or out of usage. It goes through
         the same request file as `ask-human`, so it is serviced, timed out and closed like any ask.
         """
         request_id = f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
-        # Nothing waits on this ask, as `ask-human` would. The marker makes `_service` hand an answer to
-        # the session's inbox as a late one instead of leaving it in a file nobody reads.
-        _write_atomic(
-            gave_up_path(self.root / ANSWERS / f"{request_id}.json"),
-            {"id": request_id, "gave_up_at": time.time()},
-        )
+        # Nothing waits on this ask: the marker makes `_service` hand an answer to the session's inbox as a
+        # late one. Not for an approve ask, whose answer file the supervisor reads itself.
+        if not approve:
+            _write_atomic(
+                gave_up_path(self.root / ANSWERS / f"{request_id}.json"),
+                {"id": request_id, "gave_up_at": time.time()},
+            )
         _write_atomic(
             self.root / REQUESTS / f"{request_id}.json",
             {
                 "id": request_id,
                 "question": text,
-                "kind": "text",
+                "kind": "approve" if approve else "text",
                 "supersedes": [],
                 "timeout_s": timeout_s,
                 "created_at": time.time(),

@@ -15,8 +15,10 @@ from flyte_agent_factory import (
     _checkpoint,
     _contract,
     _demo_checks,
+    _gpu_budget,
     _inbox,
     _pre_review,
+    _profile_compute,
     _review,
     _review_advice,
     _review_wait,
@@ -90,6 +92,7 @@ async def _pump(
     warned_memory = False
     warned_zombies = False
     in_flight = 0
+    gpu = _gpu_budget.Watch(workspace, _profile_compute.read_allowance(_session_config._PROFILE))
     # -inf, not 0: `time.monotonic()` counts from boot, and 0 held the first listing on a fresh host.
     last_children_check = float("-inf")
     # The listing in flight: its daemon-thread future (whose `.thread` may outlive the timeout),
@@ -1128,6 +1131,22 @@ async def _pump(
                 len(listing_threads) < 2
                 and time.monotonic() - children_started_at > _session_config.CHILDREN_STALE_S
             )
+            await gpu.poll(idle=idle, timeline=timeline)
+            # A stop that waited for a look is only for a park or release that still holds.
+            holding = frozenset(
+                ({"park"} if exhausted_announced else set())
+                | (
+                    {"release"}
+                    if passed_round is not None
+                    and quiet_for >= _session_config.RELEASE_IDLE_S
+                    and (
+                        _inbox._last_direction_at is None
+                        or now - _inbox._last_direction_at >= _session_config.RELEASE_IDLE_S
+                    )
+                    else set()
+                )
+            )
+            await gpu.enforce(bridge, proc, timeline, holding=holding)
             if idle and children_task is None and may_list and time.monotonic() - last_children_check > 60:
                 last_children_check = time.monotonic()
                 # On a daemon thread: the listing is a blocking client call, and the pump is the
@@ -1161,7 +1180,8 @@ async def _pump(
                 children_task = None
                 _supervise_support._set_in_flight_error(error)
                 if not error:
-                    in_flight, children_failing_since = count, None
+                    # GPU children are not work the session waits on (the nudge names them instead).
+                    in_flight, children_failing_since = max(0, count - gpu.count_in_flight()), None
                 elif children_failing_since is None:
                     # The last good count stands for now (a failure's 0 is a worse guess), but
                     # only for `CHILDREN_STALE_S`: past that the gates below treat it as unknown.
@@ -1266,7 +1286,10 @@ async def _pump(
                 outstanding = (
                     await _supervise_support._done_preflight(workspace) if workspace and nudges > 1 else ""
                 )
-                await proc.submit(_supervise_support._nudge_text(nudges, outstanding), label="Idle reminder")
+                await proc.submit(
+                    _supervise_support._nudge_text(nudges, outstanding, gpu.render_nudge_line()),
+                    label="Idle reminder",
+                )
                 last_seen = time.monotonic()
             elif (
                 nudge_quiet > _session_config.NUDGE_AFTER_S
@@ -1283,6 +1306,7 @@ async def _pump(
                 # allowance spent is a different state and wants a human.
                 exhausted_announced = True
                 parked_at, parked_wall = time.monotonic(), time.time()
+                await gpu.stop("the session parked", timeline, state="park")
                 timeline.row(
                     "🚨",
                     f"parked: {_session_config.MAX_NUDGES} nudges went unanswered and the session has been "
@@ -1304,19 +1328,22 @@ async def _pump(
             # A parked session holds a slot nobody is using: after the grace period it ends the way
             # a released one does (final checkpoint, published workspace, slot handed to the next
             # launch), and launching the same name resumes it from that workspace.
-            if (
-                exhausted_announced
-                and parked_at is not None
-                and limited_since is None
-                and _checkpoint._park_release_s()
-            ):
+            # The owner's reply is checked even when parking never releases, so it still drops a stop
+            # that was waiting for a look.
+            if exhausted_announced and parked_at is not None and limited_since is None:
                 answered = getattr(bridge, "answered_since", None)
                 if (_inbox._last_direction_at is not None and _inbox._last_direction_at > parked_at) or (
                     answered is not None and answered(parked_wall)
                 ):
                     timeline.row("✅", "owner replied; the parked session keeps its slot")
+                    gpu.drop_stop()
                     nudges, exhausted_announced, parked_at, last_seen = 0, False, None, now
-                elif now - parked_at >= _checkpoint._park_release_s() and not holds_slot():
+                elif (
+                    _checkpoint._park_release_s()
+                    and now - parked_at >= _checkpoint._park_release_s()
+                    and not holds_slot()
+                    and await gpu.stop_for_release("the session parked", timeline, state="park")
+                ):
                     timeline.row(
                         "💤",
                         f"parked for {(now - parked_at) / 60:.0f}m with no reply; releasing its slot "
@@ -1342,6 +1369,11 @@ async def _pump(
                     or now - _inbox._last_direction_at >= _session_config.RELEASE_IDLE_S
                 )
                 and quiet_for >= _session_config.RELEASE_IDLE_S
+                # Last, so it only stops anything when everything else says release; held while a
+                # stop is waiting for a look at the control plane.
+                and await gpu.stop_for_release(
+                    "the project is released after passing review", timeline, state="release"
+                )
             ):
                 timeline.row(
                     "💤",

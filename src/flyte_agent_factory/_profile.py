@@ -29,9 +29,11 @@ from . import (
     _git,
     _github,
     _names,
+    _profile_compute,
     _profile_oss,
     _profile_policy,
     _profile_repo_aliases,
+    _profile_repos,
     _profile_resources,
     _profile_state,
     _profile_telemetry,
@@ -330,6 +332,7 @@ class Profile:
     telemetry_flyte_sdk: bool = False  # [telemetry] flyte_sdk: the Flyte SDK may report (`telemetry_env`)
     # [resources.<component>] -> the keys it sets; `_resources.for_component` lays them over the defaults.
     resources: Mapping[str, _profile_resources.Spec] = field(default_factory=lambda: MappingProxyType({}))
+    compute: _profile_compute.Compute = _profile_compute.Compute()  # [compute]: the cluster's pools
     # [repo] key -> its earlier URLs (a GitHub rename): requests and projects from before still name them.
     repo_aliases: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({}))
     standards: _standards.Standards = field(default_factory=_standards.Standards)
@@ -674,25 +677,6 @@ def _parse_concurrency(table: Mapping[str, Any], where: str) -> Concurrency:
     return Concurrency(max_projects=max_projects, per_engine=MappingProxyType(dict(per_engine)))
 
 
-def _repo_keys(
-    table: Mapping[str, Any], repos: Mapping[str, str], secrets: Secrets, where: str
-) -> Mapping[str, str]:
-    for key, value in table.items():
-        if key == "project":
-            raise ProfileError(
-                f"{where}: [repo_keys] project: the project repository uses [secrets] deploy_key"
-            )
-        if key not in repos:
-            raise ProfileError(f"{where}: [repo_keys] {key} is not a key of [repo] ({', '.join(repos)})")
-        if not isinstance(value, str) or not value.strip():
-            raise ProfileError(f"{where}: [repo_keys] {key} must be a non-empty string")
-        # The project's own key under a second name is a copy-paste slip: this repo would get
-        # the project repository's key, which cannot reach it.
-        if value.strip() == secrets.deploy_key:
-            raise ProfileError(f"{where}: [repo_keys] {key} must differ from [secrets] deploy_key")
-    return MappingProxyType({key: value.strip() for key, value in table.items()})
-
-
 #: Warnings already printed: a process parses its profile several times, and one notice is enough.
 _warned: set[str] = set()
 
@@ -758,6 +742,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
             "seal",
             "judgement",
             "resources",
+            "compute",
             "telemetry",
             "standards",
             "standards_payload",
@@ -874,11 +859,14 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
     for s in slots:
         _check_pinned_engine({**policy, **s.policy}, s, secrets, where)
 
-    repo_keys = _repo_keys(_table(data, "repo_keys", where, required=False), repo, secrets, where)
-
     try:
-        repo_aliases = _profile_repo_aliases.parse(_table(data, "repo_aliases", where, required=False), repo)
-    except _profile_repo_aliases.AliasError as exc:
+        repo_keys = _profile_repos.parse_repo_keys(
+            _table(data, "repo_keys", where, required=False), repo, secrets.deploy_key
+        )
+        repo_aliases = _profile_repo_aliases.parse_repo_aliases(
+            _table(data, "repo_aliases", where, required=False), repo
+        )
+    except (_profile_repos.RepoError, _profile_repo_aliases.AliasError) as exc:
         raise ProfileError(f"{where}: {exc}") from exc
 
     mcp = None
@@ -1123,10 +1111,12 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
         judgement = _profile_policy.parse_judgement(_table(data, "judgement", where, required=False))
         seal = _profile_policy.parse_seal(_table(data, "seal", where, required=False))
         resources = _profile_resources.parse(_table(data, "resources", where, required=False))
+        compute = _profile_compute.parse(_table(data, "compute", where, required=False))
         telemetry = _profile_telemetry.parse(_table(data, "telemetry", where, required=False))
     except (
         _profile_policy.PolicyError,
         _profile_resources.ResourcesError,
+        _profile_compute.ComputeError,
         _profile_telemetry.TelemetryError,
     ) as exc:
         raise ProfileError(f"{where}: {exc}") from exc
@@ -1170,6 +1160,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
         judgement=judgement,
         telemetry_flyte_sdk=telemetry,
         resources=MappingProxyType(resources),
+        compute=compute,
         repo_aliases=repo_aliases,
         standards=standards,
         standards_payload=payload,

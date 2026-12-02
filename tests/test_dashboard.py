@@ -1778,3 +1778,51 @@ def test_overview_survives_a_state_store_that_raises_an_unexpected_error_class(m
 
     monkeypatch.setattr(operate._state_store, "current", lambda: Store())
     assert operate.recent_state_changes() is None
+
+
+def test_the_report_shows_gpu_hours_and_each_gpu_child():
+    timeline = _timeline._Timeline()
+    timeline.gpu = {
+        "allowance_h": 4.0,
+        "granted_h": 0.0,
+        "used_h": 1.5,
+        "closed": False,
+        "ask": None,
+        "error": "",
+        "children": [
+            {
+                "name": "a7",
+                "accelerator": "L4",
+                "count": 1,
+                "spot": True,
+                "phase": "RUNNING",
+                "placed_s": 5400,
+                "max_runtime": False,
+            }
+        ],
+    }
+    assert timeline.snapshot()["gpu"] == timeline.gpu
+    page = _dashboard._render_gpu(timeline.snapshot())
+    assert "GPU-hours used / allowed" in page and "1.5 / 4" in page
+    assert "a7" in page and "1 x L4, spot, running" in page and "no max_runtime" in page
+
+
+def test_the_report_says_nothing_of_gpus_when_there_is_no_gpu_story():
+    assert _dashboard._render_gpu({"gpu": {}}) == ""
+    assert _dashboard._render_gpu({}) == ""
+    empty = {"allowance_h": 0, "granted_h": 0, "used_h": 0, "children": []}
+    assert _dashboard._render_gpu({"gpu": empty}) == ""
+
+
+def test_a_gpu_child_with_no_allowance_reads_as_zero_pre_approved():
+    page = _dashboard._render_gpu(
+        {
+            "gpu": {
+                "allowance_h": 0,
+                "granted_h": 0,
+                "used_h": 0.2,
+                "children": [{"name": "a7", "count": 1, "spot": False, "phase": "RUNNING", "placed_s": 60}],
+            }
+        }
+    )
+    assert "0.2 / 0 pre-approved" in page

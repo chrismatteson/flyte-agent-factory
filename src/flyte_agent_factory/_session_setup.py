@@ -173,6 +173,41 @@ def _alias_text(alias: str, role: str, text: str) -> str:
     return f"{header}{sep}Alias of `{role}`; use `{role}`.\n\n{body}"
 
 
+def _untracked_design(workspace: Path) -> bool:
+    """Only migrate when neither the index nor HEAD owns the guidance."""
+
+    def git(*args: str) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=workspace,
+            capture_output=True,
+            check=False,
+            timeout=10,
+            env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"},
+        )
+
+    try:
+        root = git("rev-parse", "--show-toplevel")
+        if root.returncode:
+            return root.returncode == 128 and root.stderr.startswith(b"fatal: not a git repository")
+        indexed = git("ls-files", "--error-unmatch", "--", "DESIGN.md")
+        if indexed.returncode != 1:
+            return False
+        head = git("ls-tree", "HEAD", "--", "DESIGN.md")
+        if head.returncode == 0:
+            return not head.stdout
+        if head.returncode != 128 or head.stderr.strip() != b"fatal: Not a valid object name HEAD":
+            return False
+        # An unborn branch has a symbolic HEAD whose target ref does not exist.
+        ref = git("symbolic-ref", "-q", "HEAD")
+        if ref.returncode != 0 or not ref.stdout.strip():
+            return False
+        exists = git("show-ref", "--verify", "--quiet", ref.stdout.strip().decode("utf-8"))
+        return exists.returncode == 1
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return False
+
+
 def _seed_team(workspace: Path) -> list[str]:
     """Install the role subagents, and the design guidance they are told to read.
 
@@ -201,8 +236,18 @@ def _seed_team(workspace: Path) -> list[str]:
             installed.append(alias)
 
     design = workspace / _session_config.DESIGN_FILE
+    if design.is_symlink():
+        return installed
     if not design.exists():
-        design.write_text(_design_seed.SEED)
+        if _untracked_design(workspace):
+            design.write_text(_design_seed.SEED)
+    elif design.is_file() and _design_seed._digest(design.read_bytes()) in {
+        "10ac08d7bd3afa40982f2f8d08caf5d86ff9dd5320422d954b7f0e8d8d7dab20",
+        "1d6e7a211274f6a51ff1a2c3ab112b25f99d5031fd4fb38b5f5b27b11639ecaa",
+    }:
+        # Only the known unsafe default may be migrated, and never project-tracked guidance.
+        if _untracked_design(workspace):
+            design.write_text(_design_seed.SEED)
     if design.is_file() and design.read_bytes() == _design_seed.SEED.encode():
         _design_seed.record(workspace)
     return installed

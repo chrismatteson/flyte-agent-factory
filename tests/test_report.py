@@ -2,6 +2,7 @@
 
 from flyte_agent_factory import _instructions, _session_config, _session_setup, _timeline
 from flyte_agent_factory._session_setup import _write_managed_block
+from tests import compute_profiles
 from tests.conftest import reload_agent
 
 
@@ -222,7 +223,7 @@ def test_roles_fall_back_to_the_package_for_local_runs(tmp_path, monkeypatch):
     }
 
 
-def test_memory_teaches_hardware_discovery_not_a_hardcoded_size():
+def test_memory_teaches_hardware_discovery_not_a_hardcoded_size(monkeypatch):
     """The agent should learn its limits from the scheduler, not from me.
 
     There is no API that reports free capacity, so an estimate baked in here
@@ -231,6 +232,7 @@ def test_memory_teaches_hardware_discovery_not_a_hardcoded_size():
     resize, resubmit.
     """
 
+    compute_profiles.use(monkeypatch, "union")  # these facts are the Union-like cluster's
     memory = _instructions._project_memory(browser_enabled=False)
 
     # A sample of a real verdict, so it recognises one and reads it rather than
@@ -324,8 +326,9 @@ def test_spot_is_the_default_for_children_but_not_the_supervisor():
     assert setup_env.interruptible is False, "a setup task waiting on a human should not be interrupted"
 
 
-def test_memory_makes_spot_the_default_for_cpu_work():
+def test_memory_makes_spot_the_default_for_cpu_work(monkeypatch):
 
+    compute_profiles.use(monkeypatch, "union")  # these facts are the Union-like cluster's
     memory = _instructions._project_memory(browser_enabled=False)
     assert "spot first for cpu work" in memory.lower()
     # And explains why it is safe, not just cheap.
@@ -333,7 +336,7 @@ def test_memory_makes_spot_the_default_for_cpu_work():
     assert "MaxQueuedTimeExceededError" in memory
 
 
-def test_memory_says_spot_and_gpu_are_mutually_exclusive():
+def test_memory_says_spot_and_gpu_are_mutually_exclusive(monkeypatch):
     """The previous wording caused a real failure.
 
     It said spot was "often the only way to get a GPU here". There are no GPUs
@@ -341,6 +344,7 @@ def test_memory_says_spot_and_gpu_are_mutually_exclusive():
     had its GPU probe rejected at admission in about a second.
     """
 
+    compute_profiles.use(monkeypatch, "union")  # these facts are the Union-like cluster's
     memory = _instructions._project_memory(browser_enabled=False)
 
     assert "interruptible=False" in memory, "a GPU requires on-demand"
@@ -348,7 +352,7 @@ def test_memory_says_spot_and_gpu_are_mutually_exclusive():
     assert "only way to get a GPU" not in memory, "the claim that caused the failure"
 
 
-def test_memory_does_not_claim_a_device_class_is_unavailable():
+def test_memory_does_not_claim_a_device_class_is_unavailable(monkeypatch):
     """Both verified on the cluster: no spot GPUs, but on-demand T4 is placeable.
 
     An intermediate version of this guidance said the cluster's GPUs were L40S
@@ -358,6 +362,7 @@ def test_memory_does_not_claim_a_device_class_is_unavailable():
     configuration is impossible is worse than telling it nothing.
     """
 
+    compute_profiles.use(monkeypatch, "union")  # these facts are the Union-like cluster's
     memory = _instructions._project_memory(browser_enabled=False)
 
     assert "can never be placed" not in memory

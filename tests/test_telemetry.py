@@ -31,6 +31,12 @@ def test_telemetry_is_off_unless_the_profile_opts_in():
     assert _profile.telemetry_env(None) == OFF
 
 
+def test_telemetry_and_compute_can_be_configured_together():
+    profile = _profile_with("\n[compute]\nproject_gpu_hours = 2\n[telemetry]\nflyte_sdk = true\n")
+    assert profile.compute.project_gpu_hours == 2
+    assert profile.telemetry_flyte_sdk is True
+
+
 def test_opting_in_leaves_the_sdk_switch_out():
     profile = _profile_with("\n[telemetry]\nflyte_sdk = true\n")
     assert profile.telemetry_flyte_sdk is True

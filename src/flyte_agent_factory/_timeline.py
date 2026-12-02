@@ -230,6 +230,8 @@ class _Timeline:
         self.round_scores: dict[int, int] = {}
         #: When the review pass was decided (the instant the "done" phase starts); None until then.
         self.passed_at: float | None = None
+        #: The GPU watch's block (hours used and allowed, each GPU child); {} until the supervisor sets it.
+        self.gpu: dict[str, Any] = {}
         #: The commit the last review round judged: where the next round's changes start.
         self.last_round_head = ""
         #: The latest review round's judges: judge -> {outcome, reason, engine, attempts, carried}.
@@ -754,6 +756,7 @@ class _Timeline:
                 "labels": [dict(row) for row in self.metric_labels],
             },
             "schema": _dashboard.SCHEMA,
+            "gpu": dict(self.gpu),
             # Where the factory finds this run again if it is aborted from inside (`_factory_recreate`):
             # the checkpoint it saves to, and the client id of its API key. Every report flush carries them.
             "checkpoint": _state.checkpoint_location(),

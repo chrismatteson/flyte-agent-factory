@@ -16,7 +16,7 @@ class AliasError(ValueError):
     """A `[repo_aliases]` table the profile cannot have; `_profile.parse` reports it as a `ProfileError`."""
 
 
-def parse(table: Mapping[str, Any], repos: Mapping[str, str]) -> Mapping[str, tuple[str, ...]]:
+def parse_repo_aliases(table: Mapping[str, Any], repos: Mapping[str, str]) -> Mapping[str, tuple[str, ...]]:
     """Return each `[repo]` key's earlier URLs; raise `AliasError` for a table the profile cannot have."""
     current = {_git._repo_identity(url): key for key, url in repos.items()}
     seen: dict[str, str] = {}

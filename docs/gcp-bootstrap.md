@@ -29,8 +29,10 @@ volume.
    `attempts` (3) times; `/abort` gives up. No answer within `max_wait_s` (900) counts as a
    failed attempt.
 3. The run report lists each step as it completes, and the task returns a summary: project,
-   service account, roles granted, APIs enabled, the `PREEMPTIBLE_NVIDIA_L4_GPUS` quota in the
-   region (reported only, never requested), and the secret name.
+   service account, roles granted, APIs enabled, the GPU quota in the
+   region for each GPU pool the profile's `[compute]` declares (`NVIDIA_<device>_GPUS`, with a
+   `PREEMPTIBLE_` prefix for a spot pool; reported only, never requested; without a declared GPU pool
+   the summary says so), and the secret name.
 
 ## What it does
 

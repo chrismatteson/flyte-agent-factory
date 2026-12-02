@@ -39,6 +39,8 @@ from urllib.parse import urlencode
 
 import httpx
 
+from ._profile_compute import Compute
+
 # The Cloud SDK's installed-app client. Google publishes this id and secret in the open-source
 # gcloud CLI; an installed-app "secret" is not confidential. PKCE is what protects the exchange.
 CLIENT_ID = "32555940559.apps.googleusercontent.com"
@@ -50,7 +52,8 @@ REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 SCOPE = "https://www.googleapis.com/auth/cloud-platform"
 
 SA_NAME = "factory-infra"
-QUOTA_METRIC = "PREEMPTIBLE_NVIDIA_L4_GPUS"
+#: `Pool.accelerator` names whose quota metric is spelled differently (the SDK's device name, then Google's).
+_METRIC_NAMES = {"A100_80G": "A100_80GB"}
 
 
 def setting(
@@ -469,21 +472,42 @@ async def rotate_key_record(
     return []
 
 
-async def l4_quota(api: Api, project_id: str, region: str) -> str:
+def list_quota_metrics(compute: Compute) -> tuple[str, ...]:
+    """Return each GPU pool's quota metric: `NVIDIA_<device>_GPUS`, `PREEMPTIBLE_`-prefixed for spot."""
+    metrics = []
+    for pool in compute.list_gpu_pools():
+        device = _METRIC_NAMES.get(pool.accelerator, pool.accelerator).upper()
+        metrics.append(f"{'PREEMPTIBLE_' if pool.spot else ''}NVIDIA_{device}_GPUS")
+    return tuple(dict.fromkeys(metrics))
+
+
+async def fetch_gpu_quota(api: Api, project_id: str, region: str, metrics: tuple[str, ...]) -> str:
+    """Return the region's limit and usage for each GPU quota metric, as one line for the report.
+
+    `metrics` come from the profile's declared GPU pools (`list_quota_metrics`); with none declared there
+    is nothing to ask. Raises ValueError when the API returns a limit or usage that is not a finite number.
+    """
+    if not metrics:
+        return "no GPU pool declared in [compute]"
     info = await api.call(
         "GET", f"https://compute.googleapis.com/compute/v1/projects/{project_id}/regions/{region}"
     )
-    for quota in info.get("quotas", []):
-        if quota.get("metric") == QUOTA_METRIC:
-            limit, usage = quota.get("limit"), quota.get("usage")
-            # The exact-type check excludes booleans before the numeric cast.
-            if any(
-                type(value) not in (int, float) or not math.isfinite(cast(float, value))
-                for value in (limit, usage)
-            ):
-                raise ValueError("quota limit or usage is not a finite number")
-            return f"{QUOTA_METRIC} in {region}: limit {limit:g}, usage {usage:g}"
-    return f"{QUOTA_METRIC} is not listed for {region}"
+    listed = {quota.get("metric"): quota for quota in info.get("quotas", [])}
+    lines = []
+    for metric in metrics:
+        quota = listed.get(metric)
+        if quota is None:
+            lines.append(f"{metric} is not listed for {region}")
+            continue
+        limit, usage = quota.get("limit"), quota.get("usage")
+        # The exact-type check excludes booleans before the numeric cast.
+        if any(
+            type(value) not in (int, float) or not math.isfinite(cast(float, value))
+            for value in (limit, usage)
+        ):
+            raise ValueError("quota limit or usage is not a finite number")
+        lines.append(f"{metric} in {region}: limit {limit:g}, usage {usage:g}")
+    return "; ".join(lines)
 
 
 def validate(project_id: str, billing_account: str, create_project: bool, region: str) -> None:
@@ -518,6 +542,7 @@ async def bootstrap(
     http: httpx.AsyncClient,
     sleep: Sleep = asyncio.sleep,
     attempts: int = 3,
+    quota_metrics: tuple[str, ...] = (),
 ) -> str:
     validate(project_id, billing_account, create_project, region)
     if not secret_name:
@@ -600,7 +625,7 @@ async def bootstrap(
 
         step = "quota"
         try:
-            quota = await l4_quota(api, project_id, region)
+            quota = await fetch_gpu_quota(api, project_id, region, quota_metrics)
         # Quota reporting must never fail bootstrap. Attribute/TypeError: a malformed quota entry.
         except (GcpError, httpx.HTTPError, ValueError, AttributeError, TypeError) as exc:
             quota = f"quota unavailable ({exc})"

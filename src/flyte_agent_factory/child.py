@@ -26,9 +26,9 @@ Two caveats, both load-bearing:
 
 **Images must already exist.** Submission works regardless, but a bare
 `flyte.Image` name has no registry inside a pod, so the child fails to pull.
-Reuse this container's image, or a public one, or use
-`flyte.sandbox.create(packages=[...])`, which goes through the platform's
-builder and can produce a new image from inside a run.
+Reuse this container's image, or a public one. Where the cluster has an
+image builder, `flyte.sandbox.create(packages=[...])` goes through it and can
+produce a new image from inside a run; whether this one does is in CLAUDE.md.
 
 **It leans on two private APIs.** `flyte.load_interactive_ctx` is public but
 documented for debuggers; `create_controller` is not, and neither is the
@@ -43,6 +43,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import sys
@@ -50,7 +51,7 @@ import tempfile
 from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from flyte.models import TaskContext
@@ -189,6 +190,8 @@ def attach(base_dir: str | Path | None = None) -> TaskContext:
 
     # Whatever is submitted from here on is this caller's to stop, and nobody else's.
     _install_hook()
+    # And a GPU task is refused until GPU-hours are approved (see `_gpu_grant`); only in attached processes.
+    install_gpu_gate(base, str(getattr(getattr(ctx, "action", None), "run_name", "") or ""))
     global _process_sink
     _process_sink = lambda name: record_child(base, ctx.action.name, name)  # noqa: E731 -- replaces, not stacks
     return ctx
@@ -236,6 +239,115 @@ def _install_hook() -> None:
 
     recording._records_submissions = True  # type: ignore[attr-defined]  # marker read via getattr above
     convert.generate_sub_action_id_and_output_path = recording
+
+
+# --- the GPU gate ----------------------------------------------------------------------------------
+#
+# No GPU use is pre-approved at the default allowance (see `_gpu_grant`, which holds the protocol). Telling a
+# GPU template from a CPU one is done here, with protobuf alone, so that importing this module, and
+# submitting CPU tasks, loads no other package module: the slow-lane launcher attaches through it.
+
+#: The ledger directory and run the gate checks against; None in a process that never attached.
+_gpu_gate: tuple[Path, str] | None = None
+
+
+def _count_quantity(value: object) -> int:
+    """Return how many devices a resource quantity asks for: "2" is 2, "0" or "" none, unreadable one."""
+    try:
+        return max(0, math.ceil(float(value)))  # type: ignore[arg-type]  # anything float() refuses is below
+    except (TypeError, ValueError, OverflowError):
+        return 1 if value else 0  # a quantity we cannot read is treated as a request
+
+
+def _is_gpu_key(key: str) -> bool:
+    # The SDK writes a pod template's GPU as the bare "gpu"; a hand-written spec names the vendor's resource.
+    return key == "gpu" or key.endswith("/gpu")
+
+
+def _count_asked_gpus(quantities: object) -> int:
+    if not isinstance(quantities, dict):
+        return 0
+    return max((_count_quantity(v) for k, v in quantities.items() if _is_gpu_key(str(k))), default=0)
+
+
+def _count_pod_gpus(pod_spec: dict[str, Any]) -> int:
+    """Return the GPUs a pod spec's containers ask for: per container the larger of its limit and request.
+
+    A spec of the wrong shape counts only what can be read from it; it never raises.
+    """
+    total = 0
+    for group in ("containers", "initContainers"):
+        containers = pod_spec.get(group)
+        for container in containers if isinstance(containers, list) else []:
+            resources = container.get("resources") if isinstance(container, dict) else None
+            if isinstance(resources, dict):
+                total += max(
+                    _count_asked_gpus(resources.get("limits")), _count_asked_gpus(resources.get("requests"))
+                )
+    return total
+
+
+def count_template_gpus(template: Any) -> int:
+    """Return how many GPUs a wire `TaskTemplate` asks for, wherever it says so.
+
+    The container's resources (the larger of limit and request: a zero or empty limit does not hide a
+    request), else the pod template's
+    containers (with a pod template the SDK leaves `container` empty and writes the GPU there). A device
+    named without a count is one device. The gate and the supervisor's accounting both read this, so a
+    task the gate holds back is the same task the supervisor counts.
+    """
+    from flyteidl2.core import tasks_pb2  # type: ignore[import-untyped]  # no py.typed marker
+
+    resources = template.container.resources
+    gpus = max(
+        (
+            _count_quantity(e.value)
+            for e in [*resources.limits, *resources.requests]
+            if e.name == tasks_pb2.Resources.GPU
+        ),
+        default=0,
+    )
+    if not gpus and template.HasField("k8s_pod"):
+        from google.protobuf import json_format  # type: ignore[import-untyped]  # no stubs installed
+
+        gpus = _count_pod_gpus(json_format.MessageToDict(template.k8s_pod.pod_spec))
+    if not gpus and template.extended_resources.gpu_accelerator.device:
+        gpus = 1
+    return gpus
+
+
+def requests_gpu(template: Any) -> bool:
+    """Whether a wire `TaskTemplate` asks for a GPU: container resources, accelerator or pod template."""
+    return count_template_gpus(template) > 0
+
+
+def install_gpu_gate(base: str | Path, run: str) -> None:
+    """Refuse GPU task submissions in this process unless the ledger under `base` authorizes them.
+
+    Called by `attach`; idempotent. Wraps `convert.generate_task_identity_hash`, which in the installed
+    SDK both remote controllers call with the full `TaskTemplate` before the action is created:
+    `flyte/_internal/controllers/remote/_controller.py` lines 274 (tasks) and 673 (task refs), and
+    `_r_controller.py` lines 251 and 643. Only a process that called this is gated.
+    """
+    from flyte._internal.runtime import convert
+
+    global _gpu_gate
+    _gpu_gate = (Path(base), run)  # a second attach replaces it
+    original = convert.generate_task_identity_hash
+    if getattr(original, "_gates_gpu", False):
+        return
+
+    def gate_gpu_template(task_template):  # type: ignore[no-untyped-def]  # mirrors the SDK function
+        if _gpu_gate is not None and requests_gpu(task_template):
+            from . import _gpu_grant  # only a GPU template loads the protocol
+
+            why = _gpu_grant.explain_refusal(*_gpu_gate)
+            if why:
+                raise _gpu_grant.GpuNotApprovedError(_gpu_grant.render_gate_message(why))
+        return original(task_template)
+
+    gate_gpu_template._gates_gpu = True  # type: ignore[attr-defined]  # marker read via getattr above
+    convert.generate_task_identity_hash = gate_gpu_template
 
 
 @contextlib.contextmanager
@@ -316,6 +428,38 @@ def abort_children(names: Sequence[str], reason: str, base_dir: str | Path | Non
         remote.Action.get(run_name=run_name, name=name).abort(reason=reason)
 
 
+def _parse_hours_arg(text: str) -> float:
+    from . import _gpu_grant
+
+    try:
+        return _gpu_grant.parse_hours(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _run_gpu_request(args: argparse.Namespace, base: Path) -> int:
+    """Run `gpu-request`: file the request, or print the state; return the exit status."""
+    from . import _gpu_grant
+
+    # The run name is in the context file; no Flyte controller is needed to ask.
+    run = str(json.loads(context_path(base).read_text()).get("run_name") or "")
+    if args.status:
+        print(_gpu_grant.describe_state(base, run))
+        return 0
+    request, new = _gpu_grant.file_request(base, args.hours, args.why.strip(), run)
+    if new:
+        print(
+            f"requested {request['hours']:g} GPU-hours ({request['id']}). The supervisor asks the owner; "
+            "wait for its approval message, or poll `gpu-request --status`, before submitting GPU work."
+        )
+    else:
+        print(
+            f"a request is already waiting for the owner ({request['id']}: {request['hours']:g} GPU-hours); "
+            "not filing another."
+        )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None, base_dir: str | Path | None = None) -> int:
     """Run the `python -m flyte_agent_factory.child` command line; return the exit status."""
     parser = argparse.ArgumentParser(prog="python -m flyte_agent_factory.child")
@@ -323,7 +467,18 @@ def main(argv: Sequence[str] | None = None, base_dir: str | Path | None = None) 
     abort = sub.add_parser("abort", help="abort child actions this session started, by exact name")
     abort.add_argument("names", nargs="+", metavar="name")
     abort.add_argument("--reason", default="Aborted by the session that started it.")
+    request = sub.add_parser(
+        "gpu-request",
+        help="ask the owner for GPU-hours (none are pre-approved by default), or show the state",
+    )
+    request.add_argument(
+        "--hours", type=_parse_hours_arg, help="GPU-hours you expect to use: finite, above 0"
+    )
+    request.add_argument("--why", default="", help="what the GPU is for")
+    request.add_argument("--status", action="store_true", help="print the allowance, grants and any request")
     args = parser.parse_args(argv)
+    if args.verb == "gpu-request" and not args.status and (args.hours is None or not args.why.strip()):
+        parser.error('gpu-request needs --hours N and --why "<what for>" (or --status)')
 
     base = Path(base_dir) if base_dir is not None else find_base()
     if not context_path(base).is_file():
@@ -331,6 +486,8 @@ def main(argv: Sequence[str] | None = None, base_dir: str | Path | None = None) 
         where = _names.getenv("AGENT_FACTORY_WORKSPACE") or "the workspace root"
         print(f"refused, nothing aborted: no run context here ({base}); run from {where}", file=sys.stderr)
         return 1
+    if args.verb == "gpu-request":
+        return _run_gpu_request(args, base)
     attach(base)
     try:
         abort_children(args.names, args.reason, base)

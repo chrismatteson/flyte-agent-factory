@@ -340,11 +340,13 @@ subagent_env = flyte.TaskEnvironment(
         **_token_secret_env(),
         **_codex_token_secret_env(),
     },
-    # Spot by default: a swarm is the bulk of the compute, it is discounted, and spot is a separate pool from
-    # the on-demand nodes this cluster has exhausted -- so it is both cheaper and likelier to be placed. A
-    # preempted sub-agent is retried on the platform's own budget rather than consuming `retries`; the cost
-    # is the work it had done, which for a short role invocation is small. Override to False for a sub-agent
-    # doing something long enough that losing it would hurt.
+    # Spot by default: a swarm is the bulk of the compute, it is discounted,
+    # and spot is a separate pool from the on-demand nodes -- so it is both
+    # cheaper and likelier to be placed. A preempted
+    # sub-agent is retried on the platform's own budget rather than consuming
+    # `retries`; the cost is the work it had done, which for a short role
+    # invocation is small. Override to False for a sub-agent doing something
+    # long enough that losing it would hurt.
     interruptible=True,
     # No `reusable` policy. A warm pool was the original design, but a reusable
     # (actor) action runs the image's `unionai-actor-bridge`, which the agent
@@ -1400,6 +1402,9 @@ async def gcp_bootstrap(
                 log=timeline.row,
                 http=http,
                 attempts=attempts,
+                quota_metrics=_gcp.list_quota_metrics(_session_config._PROFILE.compute)
+                if _session_config._PROFILE
+                else (),
             )
     finally:
         await timeline.flush(force=True)

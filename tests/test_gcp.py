@@ -13,9 +13,13 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
-from flyte_agent_factory import _gcp, _profile, _session_config
+from flyte_agent_factory import _gcp, _profile, _profile_compute, _session_config
+from tests import compute_profiles
 
 TOKEN = "ya29.OWNER-TOKEN-SECRET"
+# What the profile's declared GPU pools make the bootstrap report: the GKE-like spot L4.
+QUOTA_METRICS = _gcp.list_quota_metrics(compute_profiles.compute("gke"))
+QUOTA_METRIC = QUOTA_METRICS[0]
 KEY_JSON = json.dumps({"type": "service_account", "private_key": "PRIVATE-KEY-MATERIAL"})
 PROJECT = "my-infra-123"
 BILLING = "012345-6789AB-CDEF01"
@@ -126,7 +130,7 @@ class FakeGcp:
         if "/regions/" in url:
             quotas = [
                 {"metric": "CPUS", "limit": 24, "usage": 0},
-                {"metric": _gcp.QUOTA_METRIC, "limit": 4, "usage": 1},
+                {"metric": QUOTA_METRIC, "limit": 4, "usage": 1},
             ]
             return httpx.Response(200, json={"quotas": quotas})
         raise AssertionError(f"unexpected call {method} {url}")
@@ -168,6 +172,7 @@ class Run:
             "store_secret": self.store,
             "log": lambda icon, text: self.logs.append(f"{icon} {text}"),
             "sleep": no_sleep,
+            "quota_metrics": QUOTA_METRICS,
             **overrides,
         }
         async with httpx.AsyncClient(transport=httpx.MockTransport(self.fake.handler)) as http:
@@ -403,7 +408,7 @@ async def test_a_quota_missing_from_the_region_is_reported_as_such():
     fake = FakeGcp(project=True, billing=BILLING)
     summary = await Run(fake).go(region="europe-west4")
     assert "limit 4" in summary  # the fake serves the same quotas for any region
-    assert await _gcp.l4_quota(
+    assert await _gcp.fetch_gpu_quota(
         _gcp.Api(
             httpx.AsyncClient(
                 transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"quotas": []}))
@@ -412,6 +417,7 @@ async def test_a_quota_missing_from_the_region_is_reported_as_such():
         ),
         PROJECT,
         "us-west1",
+        QUOTA_METRICS,
     ) == ("PREEMPTIBLE_NVIDIA_L4_GPUS is not listed for us-west1")
 
 
@@ -614,9 +620,9 @@ async def test_rotation_preserves_unrelated_keys_and_labels():
 @pytest.mark.parametrize(
     "quota",
     [
-        {"metric": _gcp.QUOTA_METRIC},
-        {"metric": _gcp.QUOTA_METRIC, "limit": "odd", "usage": 0},
-        {"metric": _gcp.QUOTA_METRIC, "limit": True, "usage": 0},
+        {"metric": QUOTA_METRIC},
+        {"metric": QUOTA_METRIC, "limit": "odd", "usage": 0},
+        {"metric": QUOTA_METRIC, "limit": True, "usage": 0},
         None,
     ],
 )
@@ -750,3 +756,27 @@ async def test_an_unrecorded_key_is_not_deleted():
     await Run(fake).go()
     assert fake.keys == [old, f"projects/{PROJECT}/serviceAccounts/x/keys/new"]
     assert not any(method == "DELETE" for method, _ in fake.calls)
+
+
+def test_the_quota_metrics_come_from_the_declared_gpu_pools():
+    assert _gcp.list_quota_metrics(compute_profiles.compute("gke")) == ("PREEMPTIBLE_NVIDIA_L4_GPUS",)
+    union = compute_profiles.compute("union")
+    assert _gcp.list_quota_metrics(union) == ("NVIDIA_L40S_GPUS", "NVIDIA_T4_GPUS")
+    assert _gcp.list_quota_metrics(compute_profiles.compute("cpu")) == ()
+    assert _gcp.list_quota_metrics(_profile_compute.Compute()) == ()
+
+
+def test_a_device_whose_metric_is_spelled_differently_is_mapped():
+    compute = _profile_compute.parse(
+        {"pools": [{"name": "a", "spot": False, "accelerator": "A100_80G", "gpus": 8}]}
+    )
+    assert _gcp.list_quota_metrics(compute) == ("NVIDIA_A100_80GB_GPUS",)
+
+
+async def test_every_declared_gpu_pool_is_reported_and_none_declared_says_so():
+    fake = FakeGcp(project=True, billing=BILLING)
+    summary = await Run(fake).go(quota_metrics=("PREEMPTIBLE_NVIDIA_L4_GPUS", "NVIDIA_T4_GPUS"))
+    assert "PREEMPTIBLE_NVIDIA_L4_GPUS in us-west1: limit 4, usage 1; NVIDIA_T4_GPUS is not listed" in summary
+    assert "no GPU pool declared in [compute]" in await Run(FakeGcp(project=True, billing=BILLING)).go(
+        quota_metrics=()
+    )
