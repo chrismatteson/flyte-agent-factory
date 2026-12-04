@@ -424,6 +424,10 @@ INTERNAL_VARIABLES = frozenset(
         "AGENT_FACTORY_DEPLOYER_ENV",
         "AGENT_FACTORY_DEPLOY_KEY_ENV",
         "AGENT_FACTORY_STANDARDS_REPORT",
+        # Where deploy caches standards bundles (`_standards_bundle._list_cache_dirs`); tests use scratch.
+        "AGENT_FACTORY_STANDARDS_CACHE",
+        # Set where a process builds no code bundle (deploy-check imports, tests): no bundle is staged.
+        "AGENT_FACTORY_STANDARDS_NO_STAGING",
         "AGENT_FACTORY_STATE_BUCKET",
         # The factory-stage apps `ops/deploy_factory.py` asks its deploy child to restart (`_deploy_apps`).
         "AGENT_FACTORY_RESTART_APPS",

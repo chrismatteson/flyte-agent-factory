@@ -42,7 +42,6 @@ from flyte_agent_factory import (
     _git,
     _github,
     _profile,
-    _standards,
     _state_store,
     _union_identity,
 )
@@ -1200,8 +1199,7 @@ async def test_the_standards_come_from_the_tree_too(world):
     (standards / "security.md").write_text("# tree security\n")
     await world.tick()
     deployed = world.slot_calls[0]["profile"].deployment_text()
-    payload = deployed.splitlines()[0].split('"')[1]
-    assert "TREE-ENGINEERING-MARKER" in _standards.decode(payload)["engineering.md"]
+    assert "TREE-ENGINEERING-MARKER" in _profile.parse(deployed).captured_standards()["engineering.md"]
 
 
 async def test_an_engine_tree_profile_without_a_standards_dir_ships_no_standards(world):
@@ -1210,7 +1208,7 @@ async def test_an_engine_tree_profile_without_a_standards_dir_ships_no_standards
     (world.tree / "standards" / "engineering.md").write_text("# TREE-ENGINEERING-MARKER\n")
     await world.tick()
     deployed = world.slot_calls[0]["profile"].deployment_text()
-    assert _standards.decode(deployed.splitlines()[0].split('"')[1]) == {}
+    assert _profile.parse(deployed).captured_standards() == {}
 
 
 async def test_without_a_profile_in_the_tree_the_pod_profile_is_used(world, capsys):
@@ -1436,9 +1434,7 @@ async def test_the_standards_default_to_the_engine_tree_and_a_relative_dir_resol
         (tree / "standards" / "engineering.md").write_text(f"# {marker}\n")
         (tree / "standards" / "security.md").write_text("# s\n")
     await directed.tick()
-    files = _standards.decode(
-        directed.slot_calls[0]["profile"].deployment_text().splitlines()[0].split('"')[1]
-    )
+    files = _profile.parse(directed.slot_calls[0]["profile"].deployment_text()).captured_standards()
     assert "DIRECTION-MARKER" in files["engineering.md"]
     assert "ENGINE-TREE-MARKER" not in files["engineering.md"]
 
@@ -1449,9 +1445,7 @@ async def test_the_standards_default_to_the_engine_tree_and_a_relative_dir_resol
     directed.ship_direction_profile(directed.profile.text + '\n[standards]\ndir = "own"\n')
     directed.runs.clear()
     await directed.tick()
-    files = _standards.decode(
-        directed.slot_calls[1]["profile"].deployment_text().splitlines()[0].split('"')[1]
-    )
+    files = _profile.parse(directed.slot_calls[1]["profile"].deployment_text()).captured_standards()
     assert "OWN-DIR-MARKER" in files["engineering.md"]
 
 
@@ -2507,7 +2501,7 @@ def test_deploy_child_metadata_captures_uncaptured_profile_from_its_origin(tmp_p
     path.parent.mkdir(parents=True)
     path.write_text(WORK.read_text() + '\n[standards]\ndir = "standards"\n')
     profile = _profile.load(str(path))
-    assert not profile.standards_payload
+    assert not profile.standards_digest
     directory = tmp_path / "engine/standards"
     directory.mkdir()
     for name in ("engineering.md", "security.md"):
@@ -2566,7 +2560,7 @@ def test_direction_capture_log_and_bundle_survive_fetched_tree(tmp_path, monkeyp
     shipped = _deployer._direction_profile(profile, app, sha)
     assert fetched and not fetched[0].exists()
     deployed = _profile.parse(shipped.deployment_text(), _profile.TOML_ENV)
-    files = _standards.decode(deployed.standards_payload)
+    files = deployed.captured_standards()
     captured = capsys.readouterr()
     lines = [line for line in captured.out.splitlines() if "direction standards captured" in line]
     if populated:

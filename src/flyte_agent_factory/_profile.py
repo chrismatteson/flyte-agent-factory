@@ -37,6 +37,7 @@ from . import (
     _profile_telemetry,
     _profile_union,
     _standards,
+    _standards_bundle,
     _state_store,
 )
 from ._policy import ENGINE_KEYS, NUMERIC_POLICY, POLICY_KEYS, suggest_nearest_key
@@ -324,19 +325,23 @@ class Profile:
     # [repo] key -> its earlier URLs (a GitHub rename): requests and projects from before still name them.
     repo_aliases: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({}))
     standards: _standards.Standards = field(default_factory=_standards.Standards)
+    # `sha256:<hex>` of the captured bundle (`_standards_bundle`), and a parsed legacy payload kept in memory
+    # (meaningful only while it hashes to the digest): parsing writes nothing.
+    standards_digest: str = field(default="", compare=False)
     standards_payload: str = field(default="", compare=False)
     source_dir: Path = field(default=Path("."), compare=False)
     source_root: Path | None = field(default=None, compare=False)
 
-    def deployment_text(self) -> str:
+    def resolve_bundle_digest(self) -> str:
+        """Return the digest of the bundle this profile deploys, capturing it (and saving it) if need be."""
         profile = self
-        if not self.standards_payload and self.direction and self.source_root is not None:
+        if not self.standards_digest and self.direction and self.source_root is not None:
             profile = _with_tree(self, self.name, self.source_root, workspace=True)
-        payload = profile.standards_payload or _standards.encode(
-            _standards.capture(profile.standards, profile.source_dir, root=profile.source_root)
-        )
-        # Put the internal bundle before all tables so it remains a top-level key.
-        return f'standards_payload = "{payload}"\n' + self.text
+        return _standards_bundle.resolve_digest(profile)
+
+    def deployment_text(self) -> str:
+        # The bundle is a file (`_standards_bundle`); its digest goes first so it stays a top-level key.
+        return f'standards_digest = "{self.resolve_bundle_digest()}"\n' + self.text
 
     def captured_standards(self) -> dict[str, str]:
         """Return the standards this profile carries: its captured bundle, else a capture from its origin.
@@ -344,8 +349,8 @@ class Profile:
         As at deploy (`deployment_text`), a direction checkout's own `standards/` is the default when
         `[standards] dir` is unset; an engine checkout's never is (docs/standards.md).
         """
-        if self.standards_payload:
-            return _standards.decode(self.standards_payload)
+        if self.standards_digest:
+            return _standards_bundle.load(self.standards_digest, self.standards_payload)
         standards = self.standards
         if self.direction and self.source_root is not None and not standards.dir:
             default = self.source_root.resolve() / "standards"
@@ -760,6 +765,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
             "resources",
             "telemetry",
             "standards",
+            "standards_digest",
             "standards_payload",
         }
     )
@@ -770,11 +776,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
 
     try:
         standards = _standards.settings(dict(_table(data, "standards", where, required=False)))
-        payload = data.get("standards_payload", "")
-        if not isinstance(payload, str):
-            raise ProfileError(f"{where}: [standards] payload must be a string")
-        if payload:
-            _standards.decode(payload)
+        digest, payload = _standards_bundle.parse_digest_fields(data)
     except ValueError as exc:
         raise ProfileError(f"{where}: {exc}") from exc
 
@@ -1143,7 +1145,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
         )
     return Profile(
         name=name,
-        text=re.sub(r'^standards_payload = "[^"\n]*"\n', "", text, count=1),
+        text=re.sub(r'^standards_(?:digest|payload) = "[^"\n]*"\n', "", text, count=1),
         backend=Backend(insecure=insecure, **backend),
         repo=repo["project"],
         repos=repo,
@@ -1172,6 +1174,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
         resources=MappingProxyType(resources),
         repo_aliases=repo_aliases,
         standards=standards,
+        standards_digest=digest,
         standards_payload=payload,
         source_dir=Path(where).resolve().parent if where != TOML_ENV else Path("."),
     )
@@ -1306,7 +1309,7 @@ def _with_tree(profile: Profile, where: str, tree: Path, *, workspace: bool = Fa
     tree = tree.resolve()
     profile = replace(profile, source_root=tree)
     # A captured bundle belongs to the original checkout, which may already have been deleted.
-    if profile.standards_payload:
+    if profile.standards_digest:
         return profile
     standards = profile.standards
     # A workspace's own `standards/` is its default; an engine checkout's is never one (docs/standards.md):
@@ -1315,7 +1318,7 @@ def _with_tree(profile: Profile, where: str, tree: Path, *, workspace: bool = Fa
         standards = replace(standards, dir=str(tree / _standards.DEFAULT_DIR))
     try:
         captured = _standards.capture(standards, profile.source_dir, root=tree)
-        payload = _standards.encode(captured)
+        digest = _standards_bundle.save(_standards.encode(captured))
     except ValueError as exc:
         raise ProfileError(f"{where}: {exc}") from exc
     if not captured:
@@ -1326,7 +1329,7 @@ def _with_tree(profile: Profile, where: str, tree: Path, *, workspace: bool = Fa
             "so projects deployed from this profile have no rules (docs/standards.md)",
             file=sys.stderr,
         )
-    return replace(profile, standards=standards, standards_payload=payload)
+    return replace(profile, standards=standards, standards_digest=digest)
 
 
 def load_from_tree(tree: Path, name: str, *, tolerate_unknown: bool = False) -> Profile | None:
@@ -1391,14 +1394,16 @@ def require() -> Profile:
     return profile
 
 
-def child_env(profile: Profile, env: dict[str, str]) -> dict[str, str]:
+def child_env(profile: Profile, env: dict[str, str], src: Path | None = None) -> dict[str, str]:
     """`env` for a deploy subprocess that imports code from a throwaway worktree.
 
-    The worktree has no `profiles/` (real profiles are untracked), so the child gets the text.
+    The worktree has no `profiles/` (real profiles are untracked), so the child gets the text, as the engine
+    tree at `src` reads it (`_standards_bundle.convert_text_for_tree`; ValueError if it cannot take them).
     """
     # DO_NOT_TRACK: the profile decides (`telemetry_env`), not what the deployer inherited.
     out = {k: v for k, v in env.items() if k not in (PROFILE_ENV, "DO_NOT_TRACK")}
-    out[TOML_ENV] = profile.deployment_text()
+    text = profile.deployment_text()
+    out[TOML_ENV] = text if src is None else _standards_bundle.convert_text_for_tree(text, src)
     out.update(telemetry_env(profile))
     return out
 

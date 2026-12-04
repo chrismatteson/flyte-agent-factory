@@ -1,4 +1,8 @@
-"""Profile-selected standards, captured before deployment and selected again at review."""
+"""Profile-selected standards, captured before deployment and selected again at review.
+
+How the captured bundle reaches a pod is `_standards_bundle`; which tagged files a project takes is
+`_standards_select`.
+"""
 
 from __future__ import annotations
 
@@ -13,13 +17,16 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict, cast
 
+from . import _standards_select
+
 ROOT = Path(__file__).resolve().parents[2]
-#: The encoded bundle travels inside one environment variable (`AGENT_FACTORY_PROFILE_TOML`), and Linux caps a
-#: single environment string at 128 KiB (MAX_ARG_STRLEN): 96 KB leaves over 30 KB for the rest of the profile.
-MAX_PAYLOAD = 96_000
 #: A workspace's own standards directory when `[standards] dir` is unset (`_profile._with_tree`).
 DEFAULT_DIR = "standards"
-MAX_FILES = 512_000
+#: The most the selected files may total, uncompressed (their JSON). Every pod decompresses the bundle at
+#: start (`decode` stops there, against a zip bomb) and downloads it inside the code bundle, so the limit
+#: bounds both. Several hundred KB is ordinary; the bundle is a file (`_standards_bundle`), so this is the
+#: only size limit on it.
+MAX_FILES = 8 * 1024 * 1024
 TEXT_EXTENSIONS = {
     ".md",
     ".toml",
@@ -187,10 +194,7 @@ def forbid_parts(rule: Rule) -> tuple[str, list[str]]:
 
 def _is_human_facing(name: str, text: str) -> bool:
     """Whether a standards file's rules are for human-facing work: brand.md, or an `applies:` line says so."""
-    if name == "brand.md":
-        return True
-    preamble = re.split(r"^## ", text, maxsplit=1, flags=re.MULTILINE)[0]
-    return bool(re.search(r"^applies:[ \t]*human-facing[ \t]*$", preamble, re.MULTILINE | re.IGNORECASE))
+    return _standards_select.HUMAN_FACING in _standards_select.read_tags(name, text)
 
 
 def describe_human_facing_files(files: dict[str, str]) -> str:
@@ -360,16 +364,19 @@ def referenced_files(files: dict[str, str]) -> set[str]:
 def encode(files: dict[str, str]) -> str:
     raw = json.dumps(files).encode()
     if len(raw) > MAX_FILES:
-        raise ValueError("[standards] files exceed 512 KB; reduce the selected standards")
-    payload = base64.b64encode(zlib.compress(raw)).decode()
-    if len(payload) > MAX_PAYLOAD:
-        raise ValueError("[standards] compressed payload exceeds 96 KB; reduce the selected standards")
-    return payload
+        largest = sorted(files, key=lambda name: len(json.dumps(files[name]).encode()), reverse=True)[:5]
+        sizes = ", ".join(f"{name} ({len(json.dumps(files[name]).encode()):,} bytes)" for name in largest)
+        raise ValueError(
+            f"[standards] the selected standards total {len(raw):,} bytes uncompressed, over the "
+            f"{MAX_FILES:,}-byte limit; remove files from the standards directory or narrow "
+            "[standards] include. All language packs and support files travel together; "
+            "remove or reduce unneeded language packs or support files. "
+            f"Largest files (JSON-encoded): {sizes}"
+        )
+    return base64.b64encode(zlib.compress(raw)).decode()
 
 
 def decode(payload: str) -> dict[str, str]:
-    if len(payload) > MAX_PAYLOAD:
-        raise ValueError("[standards] payload exceeds 96 KB")
     decompressor = zlib.decompressobj()
     raw = decompressor.decompress(base64.b64decode(payload, validate=True), MAX_FILES + 1)
     if len(raw) > MAX_FILES or not decompressor.eof:
@@ -419,8 +426,12 @@ def select(
     demo: str = "",
     fetch: bool = True,
     trusted_base: str = "",
+    chosen: tuple[str, ...] = (),
 ) -> dict[str, str]:
     """Return the standards files that apply to `project`: its language packs, configs and referenced files.
+
+    `chosen` is the brief's `Standards:` line (`_standards_select.parse_standards_line`): it leaves out tagged
+    files it does not name; none, the default, leaves out nothing. An unknown name is a ValueError.
 
     A vendored file identical to upstream says nothing about the project's languages (`_vendored`). With
     `fetch=False` upstream is read only from the workspace and the cache: a snapshot on the supervisor's event
@@ -487,7 +498,7 @@ def select(
         selected.pop("brand.md", None)
     elif brand.action == "replace":
         selected["brand.md"] = brand.text
-    return selected
+    return _standards_select.narrow(files, selected, chosen)
 
 
 def materialize(
@@ -499,8 +510,11 @@ def materialize(
     demo: str = "",
     fetch: bool = True,
     trusted_base: str = "",
+    chosen: tuple[str, ...] = (),
 ) -> dict[str, str]:
-    selected = select(files, config, project, demo=demo, fetch=fetch, trusted_base=trusted_base)
+    selected = select(
+        files, config, project, demo=demo, fetch=fetch, trusted_base=trusted_base, chosen=chosen
+    )
     directory = workspace / ".claude-flyte/standards"
     directory.mkdir(parents=True, exist_ok=True)
     for old in directory.rglob("*"):

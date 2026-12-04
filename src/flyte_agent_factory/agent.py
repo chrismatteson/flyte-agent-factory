@@ -81,6 +81,8 @@ from flyte_agent_factory import (
     _session_log,
     _session_setup,
     _standards,
+    _standards_bundle,
+    _standards_select,
     _state,
     _state_pod,
     _subagent_run,
@@ -355,6 +357,8 @@ subagent_env = flyte.TaskEnvironment(
     # to the image this can be restored; per-invocation paths below already
     # assume a shared process, so nothing else changes.
 )
+# A `flyte run` of this file builds the environments here, with no deploy child to add the bundle.
+_standards_bundle.add_to_environments(env, subagent_env, setup_env)
 
 
 @env.task(report=True, retries=20)
@@ -451,6 +455,7 @@ async def project(
     _session_config._project_repo = repo
     _session_config._project_brief = brief
     _session_config._demo_kind = _standards.demo_kind(brief, demo_package)
+    _session_config._standards_names = _standards_select.parse_standards_line(brief)
 
     timeline.header("project", project_name)
     timeline.header("run", run_name)

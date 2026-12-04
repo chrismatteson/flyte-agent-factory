@@ -488,6 +488,7 @@ def _standards_diagnostics() -> dict[str, bool | str | None]:
             config,
             _project_dir(),
             demo=_demo_kind,
+            chosen=_standards_names,
             fetch=False,
             trusted_base=_vendored_base(),
         )
@@ -512,6 +513,7 @@ def _applicable_standards() -> dict[str, str]:
         config,
         _captured_standards(),
         demo=_demo_kind,
+        chosen=_standards_names,
         fetch=False,
         trusted_base=_vendored_base(),
     )
@@ -536,6 +538,7 @@ def _describe_human_facing_files() -> str:
             config,
             _project_dir(),
             demo=_demo_kind,
+            chosen=_standards_names,
             fetch=False,
             trusted_base=_vendored_base(),
         )
@@ -562,6 +565,8 @@ def _vendored_base() -> str:
 
 
 _demo_kind = ""
+# The brief's `Standards:` line: which tagged standards files this project takes (`_standards_select`).
+_standards_names: tuple[str, ...] = ()
 
 
 def _project_dir() -> Path:

@@ -43,6 +43,9 @@ Every skip below existed before the bump: the five affected test files and the C
 - `tests/test_profile.py::test_the_union_work_profile_still_describes_what_is_deployed`: union-work.toml is private and not present.
 - `tests/test_profile.py::test_union_work_slots_reach_the_factory_repo_with_its_own_key`: union-work.toml is private and not present.
 - `tests/test_profile.py::test_union_work_deploys_itself`: union-work.toml is private and not present.
+
+The upstream union-work profile tests are out of date against the current work profile; 3 of the 4 fail when it is present, on the upstream import and on this branch. Fixing them is upstream work outside this brief.
+
 - `tests/test_personal_browser.py::test_unauthenticated_websocket_upgrade_to_view_is_refused`: needs an nginx binary (set NGINX_BIN).
 - `tests/test_ci_lanes.py::test_terminating_the_checks_script_stops_its_launcher[NOTSET-child]`: got empty parameter set for (script).
 - `tests/test_ci_lanes.py::test_terminating_the_checks_script_stops_its_launcher[NOTSET-here]`: got empty parameter set for (script).
@@ -96,3 +99,5 @@ See `factory-improvement/REPORT.md` for the transplant and its Git-copy safeguar
 - A stalled filesystem operation can delay checkpoint cancellation and retries: cleanup now waits behind the copy worker, which checks its stop flag only between filesystem calls (`_state.py`, `_stage` and `_save`), although the checkpoint timeout is documented as bounding copying. Investigate an isolated copy process or detached, ordered cleanup with resource limits; test a worker held beyond the deadline and eventual cleanup.
 - A valid non-UTF-8 Git filename can fail checkpoint filtering: `_save` decodes NUL-delimited `git ls-files` output as UTF-8. Use filesystem decoding with surrogate escapes and test tracked and ignored byte filenames.
 - An empty `COORDINATOR_ENGINE` can discard a nonempty deprecated `AUTHOR_ENGINE`: `_profile._policy` uses `setdefault` after removing the alias. Treat an empty coordinator value as unset and test both keys together.
+
+For the deploy-check-timeout hand-off: `_run_child` also wraps `child_env` `ValueError` as a redacted `DeployError`; preserve that behavior when changing the deploy child path. The 0600 bundle files and indirect C30 assertion remain unchanged.

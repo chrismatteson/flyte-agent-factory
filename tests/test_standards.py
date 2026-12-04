@@ -128,7 +128,7 @@ def test_profile_roundtrip(tmp_path):
     profile = _profile.parse(text, str(tmp_path / "profile.toml"))
     deployed = _profile.parse(profile.deployment_text(), _profile.TOML_ENV)
     assert deployed.standards == profile.standards
-    assert _standards.decode(deployed.standards_payload)["engineering.md"] == FILES["engineering.md"]
+    assert deployed.captured_standards()["engineering.md"] == FILES["engineering.md"]
     assert deployed.deployment_text() == profile.deployment_text()
 
 
@@ -153,7 +153,7 @@ def test_full_ux_standard_fits_deployment_profile(tmp_path):
     )
     assert child.stdout == deployment
     deployed = _profile.parse(deployment, _profile.TOML_ENV)
-    files = _standards.decode(deployed.standards_payload)
+    files = deployed.captured_standards()
     assert files["ux.md"] == (standards / "ux.md").read_text()
     assert {name for name in files if name.startswith("checks/")} == {
         str(path.relative_to(standards)) for path in (standards / "checks").rglob("*") if path.is_file()
@@ -221,7 +221,7 @@ def test_include_and_explicit_languages(tmp_path):
 
 
 def test_oversized_bundle():
-    with pytest.raises(ValueError, match="512 KB"):
+    with pytest.raises(ValueError, match="over the 8,388,608-byte limit"):
         _standards.encode({"large.md": "x" * (_standards.MAX_FILES + 1)})
 
 

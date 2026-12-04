@@ -31,7 +31,8 @@ path suffix, and with `dir` unset uses that root's `standards/` in a session's g
 would. A hand-loaded engine profile at `tree/profiles/<name>.toml` identifies `tree` as its root.
 When neither layout identifies a root, only the profile directory is known; no filesystem search guesses one.
 An engine profile with unset `dir` has no implicit standards. Direction defaults and explicit files are captured
-before the fetched checkout is removed, and the bundle travels with the serialized profile.
+before the fetched checkout is removed, and the bundle travels as a file in the code bundle (see "How the
+bundle reaches a pod").
 
 The factory never writes your standards: a project's change to `standards/` is a scope violation, whatever its
 brief allows.
@@ -65,7 +66,9 @@ A base file whose rules are only for what people see or read says so, before its
 applies: human-facing
 ```
 
-The key is case-insensitive, like `detect:`, and the line is not part of any rule. The rules of such a file, and
+The key is case-insensitive, like `detect:`, and the line is not part of any rule. It may list several
+comma-separated tags (`applies: human-facing, terraform`); `human-facing` is the one the factory itself acts on,
+the others only name the file for a brief's `Standards:` line (below). The rules of such a file, and
 those of `brand.md` (which needs no line), are *human-facing*: `Rule.human_facing`. The factory's prompts then
 say, naming the selected files, that their rules apply only to human-facing deliverables (UI, reports, CLI
 output read by people, docs sites, demos, slides), and that they are judged with evidence: screenshots at the
@@ -74,6 +77,82 @@ craft reviewer get that sentence; when no selected file is human-facing, nothing
 
 With `[standards] languages = "auto"` (the default) a pack applies when any project file matches; a list of
 pack names applies exactly those.
+
+## Choosing standards for one project
+
+A project's brief may narrow which tagged files apply, with a line that starts `Standards:` (the key is
+case-insensitive, like `Demo kind:`):
+
+```
+Standards: base
+Standards: human-facing, terraform
+```
+
+A file with an `applies:` line is *tagged*; `brand.md` is implicitly tagged `human-facing`. A tagged file stays
+if one of its tags, or its file name without `.md` (`ux`), is listed. `base` names no file, so `Standards: base`
+leaves only the untagged files. Untagged files (`engineering.md`, `security.md`), language packs, configs and
+the files the rules run always apply: a brief cannot drop them. With no `Standards:` line every captured file
+applies; an empty `Standards:` line behaves as no line. The brief narrows what the profile captured (`[standards] include`); it cannot add a file the
+profile did not capture.
+
+The selection is made once, in `_standards.select`, so the files materialized into `.claude-flyte/standards/`,
+the rules the reviewers, the contract writer and the gates read, and the human-facing sentence all see the same
+set. A name that is no tag of any captured file, no file name and not `base` is an error that lists the valid
+names: the session fails at start and the standards diagnostics report it, rather than silently dropping a rule.
+Language packs are chosen automatically from the project's languages, not by this line. A `Standards:` line
+inside a fenced code block (``` or ~~~) is an example and is ignored, and `ux.md` names the same file as `ux`.
+
+## How the bundle reaches a pod
+
+The captured files can be several hundred KB, and a pod's environment cannot carry them: Linux caps one
+environment string at 128 KiB, and the profile text travels in one (`AGENT_FACTORY_PROFILE_TOML`). So the
+profile text carries only `standards_digest = "sha256:<hex>"` (generated at deploy; never write it yourself),
+and the bundle (the files as JSON, zlib-compressed, base64) is a file named by that digest. The deployed
+bundle holds the profile's whole captured set and every pod receives all of it; the brief's `Standards:` line
+then narrows it per project, at session start (above):
+
+- At deploy, each deploy child's tree gets `src/flyte_agent_factory/_standards_bundles/<hex>.bundle`, which is
+  added to the `include` of the environments the child deploys, so Flyte ships it in the code bundle beside the
+  code. This works on Union and on an OSS backend alike. It is removed when the child finishes, whether it
+  succeeded or not; the directory is git-ignored.
+- A pod reads the file from beside the imported package, checks its sha256 against the digest and decodes it.
+  A missing or mismatched file is an error that names the digest and says to redeploy, never an empty set.
+- On the deploying machine every process that captures standards also saves the bundle (parsing a profile
+  writes nothing) in `flyte-agent-factory-standards/` under `$XDG_CACHE_HOME` (else `~/.cache`). If neither is
+  available, it uses `flyte-agent-factory-standards-<uid>/` directly under the temp directory, verified as owned
+  by the current user with mode 0700. This is how deploy subprocesses and `ops/deploy_as_key.py` find it without
+  a code bundle.
+- Parsing a profile checks only that the digest is well formed, so processes that never read standards (the
+  browser app) need no file. A profile from a previous release, with the whole bundle in a `standards_payload`
+  line, still parses (without writing any file); its standards are used and deployed as a digest.
+- **Older engines.** A deploy of an older engine tree (a bench baseline, or the deployer deploying or rolling back
+  to an older commit) runs that tree's code, which has no `_standards_bundle.py` and rejects the digest line. For
+  such a tree the profile text is converted back to the legacy `standards_payload = "..."` line, read from the
+  bundle in the cache or beside the code. That tree's own limits (96,000 characters encoded and 512,000
+  bytes uncompressed) apply only to them: a larger set fails before the child runs, with a `DeployError` saying
+  that the older engine carries standards in the environment and cannot take a set this large.
+- **`flyte run` from a checkout** (`flyte run --root-dir src src/flyte_agent_factory/agent.py ...`) has no
+  deploy child to stage the file, so importing `agent.py` (and the bench flow) stages it. However the profile is
+  chosen (`AGENT_FACTORY_PROFILE`, `profiles/.default`, or text), the import stages the bundle the
+  environments' profile text names: it copies it from the local cache into
+  `src/flyte_agent_factory/_standards_bundles/` beside the code, checks it against the digest and rewrites it
+  if it differs. A profile read from a file is captured at that import and saved to the cache first; a profile
+  with no standards ships the empty bundle. The file stays (the directory is git-ignored) and is safe to
+  delete; the next import copies it again. The deploy check's imports stage nothing. Where the bundle is
+  cached nowhere (a pod without it), the import adds nothing and never fails; the deploy children instead
+  refuse to deploy without a bundle, so a missing one fails at deploy, not at pod start. When the import
+  cannot stage a bundle it has (a damaged cache file, or a checkout that is not writable), it prints a
+  `[standards]` line to stderr naming the digest, the path and the cause, and runs started from that process
+  fail at session start until the local cause is fixed.
+
+The one size limit: the selected files may total 8 MiB uncompressed (`_standards.MAX_FILES`). Every pod
+decompresses the bundle at start and downloads it inside its code bundle, so the limit bounds both. A larger set
+is refused when it is captured, before any deploy, with the size, the limit and what to do (remove files from
+the standards directory or narrow `[standards] include`). The error names the five largest files by JSON-encoded
+size. All language packs and support files travel together, even when `languages` is narrowed; remove or reduce
+unneeded language packs or support files to shrink the bundle. The limit measures the JSON representation,
+including escaped text and filenames, not the compressed file. The workspace's own `standards/` in
+a pod, when it has one, still takes precedence over the bundle.
 
 ## A rule
 
@@ -505,7 +584,9 @@ brand is applied in `_standards.select`, so it holds for `materialize`, the gate
 PYTHONPATH=src uv run python -m flyte_agent_factory._gates standards <dir> --standards <your standards dir>
 ```
 
-runs every mechanically checked `MUST` rule over `<dir>` as the DONE gate would, and prints each result.
+runs every mechanically checked `MUST` rule over `<dir>` as the DONE gate would, and prints each result. This
+entry point has no brief, so it checks the full captured set: a superset of any one project's `Standards:`
+selection.
 
 ## The worked example
 
