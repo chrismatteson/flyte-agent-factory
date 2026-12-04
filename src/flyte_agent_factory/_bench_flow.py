@@ -66,6 +66,7 @@ if TYPE_CHECKING:
         _pull_requests,
         _resources,
         _router,
+        _standards_bundle,
         _tick_guard,
         _union_identity,
     )
@@ -94,6 +95,7 @@ else:
         _pull_requests,
         _resources,
         _router,
+        _standards_bundle,
         _tick_guard,
         _union_identity,
     )
@@ -140,6 +142,8 @@ env = flyte.TaskEnvironment(
     env_vars={"FLYTE_MCP_PROJECT": PROJECT, "FLYTE_MCP_DOMAIN": DOMAIN, **_profile.pod_env(), **_QUEUE_ENV},
     depends_on=[_bench_check.env],
 )
+# A `flyte run` of this file builds the environment here, with no deploy child to add the bundle.
+_standards_bundle.add_to_environments(env)
 
 
 class HarnessError(RuntimeError):

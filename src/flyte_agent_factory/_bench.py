@@ -190,7 +190,12 @@ def bench_profile(profile: _profile.Profile, sha: str, source: Source | None = N
     data["cap"] = bench.token_concurrency
     parsed = _profile.parse(toml.dumps(data), f"bench profile for {sha[:7]}")
     # The standards are production's, as captured when this pod was deployed.
-    return replace(parsed, standards_payload=profile.standards_payload, source_dir=profile.source_dir)
+    return replace(
+        parsed,
+        standards_digest=profile.standards_digest,
+        standards_payload=profile.standards_payload,
+        source_dir=profile.source_dir,
+    )
 
 
 def case_name(bench_run: str, task: str, arm: str, repeat: int) -> str:

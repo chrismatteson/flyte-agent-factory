@@ -54,7 +54,6 @@ if TYPE_CHECKING:
         _profile_oss,
         _pull_requests,
         _resources,
-        _standards,
         _state_store,
         _tick_guard,
         _union_identity,
@@ -74,7 +73,6 @@ else:
         _profile_oss,
         _pull_requests,
         _resources,
-        _standards,
         _state_store,
         _tick_guard,
         _union_identity,
@@ -881,7 +879,7 @@ def _adopt(
     shipped: _profile.Profile, direction: _profile.Direction, repo: str, sha: str, moved_from: str = ""
 ) -> _ResolvedDirection:
     _say(f"profile: {direction.profile} from {repo} at {sha}")
-    captured = _standards.decode(shipped.standards_payload)
+    captured = shipped.captured_standards()
     if captured:
         _say(f"direction standards captured: {len(captured)} files from {repo}, {direction.profile} at {sha}")
     return _ResolvedDirection(shipped, direction, repo, sha, moved_from)

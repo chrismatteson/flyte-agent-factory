@@ -30,3 +30,7 @@ profiles/.default
 # The run context the supervisor writes for child actions (checks.sh links the workspace root's here),
 # or a link to it in a project folder; never committed.
 .flyte
+
+# The standards bundle staged beside the code (`_standards_bundle.stage_bundles`, `include`): removed when a
+# deploy child ends, kept (safe to delete) after a `flyte run` from the checkout.
+src/flyte_agent_factory/_standards_bundles/

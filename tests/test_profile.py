@@ -1607,7 +1607,7 @@ def test_a_profile_in_a_separate_checkout_ships_this_checkouts_standards(tmp_pat
     engine = tmp_path / "engine"
     shutil.copytree(_workspace.TEMPLATE / "standards", engine / "standards")
     profile = _profile.load_from_direction(direction, "mine.toml")
-    assert _standards.decode(profile.deployment_text().splitlines()[0].split('"')[1]) == {}
+    assert _profile.parse(profile.deployment_text()).captured_standards() == {}
     assert "no standards configured" in capsys.readouterr().err
 
 
@@ -1624,7 +1624,7 @@ def test_a_direction_repos_standards_are_the_ones_deployed(tmp_path):
     project.mkdir()
     (project / "app.txt").write_text("badword\n")
     profile = _profile.load_from_direction(direction, "mine.toml")
-    files = _standards.decode(profile.deployment_text().splitlines()[0].split('"')[1])
+    files = _profile.parse(profile.deployment_text()).captured_standards()
     results = {r.rule: r for r in _gates.standards_results(project, files, configs=tmp_path)}
     assert results["WORKSPACE-1"].status is _gate_base.Status.FAIL
     assert "app.txt:1" in results["WORKSPACE-1"].output
@@ -1817,7 +1817,7 @@ def test_fetched_direction_path_capture_survives_checkout(tmp_path, directory):
     profile = _profile.load_from_direction(tree, "profiles/name.toml")
     shutil.rmtree(tree)
     deployed = _profile.parse(profile.deployment_text(), _profile.TOML_ENV)
-    assert _standards.decode(deployed.standards_payload)["engineering.md"] == "direction rules\n"
+    assert deployed.captured_standards()["engineering.md"] == "direction rules\n"
     assert deployed.deployment_text() == profile.deployment_text()
 
 
@@ -1832,7 +1832,7 @@ def test_fetched_direction_path_prefers_profile_sibling_and_brand(tmp_path):
         (parent / "standards/security.md").write_text(content)
         (parent / "brand.md").write_text(content)
     profile = _profile.load_from_direction(tree, "profiles/name.toml")
-    files = _standards.decode(profile.standards_payload)
+    files = profile.captured_standards()
     assert files["engineering.md"] == "profile"
     assert files["brand.md"] == "profile"
 
@@ -1851,12 +1851,10 @@ def test_hand_loaded_direction_path_uses_matching_profile_suffix(tmp_path):
     (tree / "standards/security.md").write_text("security")
     profile = _profile.load(str(path))
     deployed = _profile.parse(profile.deployment_text(), _profile.TOML_ENV)
-    assert _standards.decode(deployed.standards_payload)["engineering.md"] == "hand deploy rules"
+    assert deployed.captured_standards()["engineering.md"] == "hand deploy rules"
     other = tree / "unrelated.toml"
     other.write_text(text)
-    assert (
-        _standards.decode(_profile.parse(_profile.load(str(other)).deployment_text()).standards_payload) == {}
-    )
+    assert _profile.parse(_profile.load(str(other)).deployment_text()).captured_standards() == {}
 
 
 def test_engine_path_has_no_default_and_keeps_captured_payload(tmp_path):
@@ -1866,11 +1864,11 @@ def test_engine_path_has_no_default_and_keeps_captured_payload(tmp_path):
     shutil.copytree(_workspace.TEMPLATE / "standards", tmp_path / "standards")
     profile = _profile.load_from_tree(tmp_path, "name")
     assert profile is not None
-    assert _standards.decode(profile.standards_payload) == {}
+    assert profile.captured_standards() == {}
     payload = _standards.encode({"engineering.md": "already captured"})
     text = f'standards_payload = "{payload}"\n' + WORK.read_text()
     fetched = _profile.shipped(text, "name at abc123", tmp_path)
-    assert fetched.standards_payload == payload
+    assert fetched.captured_standards() == {"engineering.md": "already captured"}
 
 
 @pytest.mark.parametrize("directory", ["standards", "../standards"])
@@ -1898,7 +1896,7 @@ def test_fetched_direction_path_parser_stays_strict_and_does_not_infer_origin(tm
     path.write_text(text)
     shutil.copytree(_workspace.TEMPLATE / "standards", tree / "standards")
     parsed = _profile.parse(text, str(path))
-    assert _standards.decode(_profile.parse(parsed.deployment_text()).standards_payload) == {}
+    assert _profile.parse(parsed.deployment_text()).captured_standards() == {}
     with pytest.raises(_profile.ProfileError, match="unknown"):
         _profile.shipped("future_key = true\n" + text, "example at abc123", tree)
 
@@ -1956,7 +1954,7 @@ def test_fetched_engine_path_child_captures_explicit_dir(fetched_engine_profile,
     profile = _deploy_child.load(path.read_text(), label, tree)
     shutil.rmtree(tree)
     deployed = _profile.parse(profile.deployment_text(), _profile.TOML_ENV)
-    files = _standards.decode(deployed.standards_payload)
+    files = deployed.captured_standards()
     assert files["engineering.md"] == "selected rules\n"
     assert files["security.md"] == "selected security\n"
     assert profile.source_dir == path.parent
@@ -1990,7 +1988,7 @@ def test_fetched_engine_path_child_keeps_captured_payload(fetched_engine_profile
     payload = _standards.encode({"engineering.md": "already captured"})
     path.write_text(f'standards_payload = "{payload}"\n' + text + '\n[standards]\ndir = "missing"\n')
     profile = _deploy_child.load(path.read_text(), f"profiles/{path.name} at abc123", tree)
-    assert profile.standards_payload == payload
+    assert profile.captured_standards() == {"engineering.md": "already captured"}
 
 
 @pytest.mark.parametrize("location", ["local", "root", "parent", "unset"])
@@ -2017,7 +2015,7 @@ def test_hand_loaded_engine_path_resolves_standards(tmp_path, monkeypatch, locat
     assert profile.source_root == tree
     shutil.rmtree(tree)
     deployed = _profile.parse(text, _profile.TOML_ENV)
-    files = _standards.decode(deployed.standards_payload)
+    files = deployed.captured_standards()
     if location == "unset":
         assert files == {}
     else:
@@ -2057,4 +2055,4 @@ def test_hand_loaded_engine_path_does_not_override_direction_suffix(tmp_path):
     shutil.copytree(_workspace.TEMPLATE / "standards", tree / "standards")
     profile = _profile.load(str(path))
     assert profile.source_root is None
-    assert _standards.decode(_profile.parse(profile.deployment_text()).standards_payload) == {}
+    assert _profile.parse(profile.deployment_text()).captured_standards() == {}

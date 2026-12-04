@@ -42,10 +42,10 @@ from typing import TYPE_CHECKING
 
 # Keep runtime imports usable when deployment tools load this file by path.
 if TYPE_CHECKING:
-    from . import _profile, _standards, _union_identity
+    from . import _profile, _standards, _standards_bundle, _union_identity
     from ._errors import REMOTE_ERRORS
 else:
-    from flyte_agent_factory import _profile, _standards, _union_identity
+    from flyte_agent_factory import _profile, _standards, _standards_bundle, _union_identity
     from flyte_agent_factory._errors import REMOTE_ERRORS
 
 if TYPE_CHECKING:
@@ -187,6 +187,14 @@ DEPLOYER_ENV = "AGENT_FACTORY_DEPLOYER_ENV"
 _TAKE_DEPLOYER_ENV = f"""
 import json
 from flyte_agent_factory import _profile, _profile_oss
+try:
+    from flyte_agent_factory._standards_bundle import add_to_environments
+except ModuleNotFoundError as exc:
+    # An older engine tree (a bench baseline, a rollback): it carries standards in the environment.
+    if exc.name != "flyte_agent_factory._standards_bundle":
+        raise
+    def add_to_environments(*envs, **kwargs):
+        pass
 _profile.set_deployer_env(json.loads(os.environ.pop("{DEPLOYER_ENV}", "{{}}")))
 """
 
@@ -226,6 +234,7 @@ envs = (agent.env, agent.subagent_env, agent.setup_env)
 if {e.name for e in envs} != set(sys.argv[5].split(",")):
     raise SystemExit(f"the slot recipe gave {[e.name for e in envs]}, not {sys.argv[5]}")
 check_unprivileged(*envs)
+add_to_environments(*envs, strict=True)
 deployments = flyte.deploy(*envs, dry_run=dry)
 for d in deployments:
     print(d.summary_repr() if hasattr(d, "summary_repr") else d)
@@ -268,6 +277,7 @@ from flyte._deploy import plan_deploy
 for plan in plan_deploy(*envs):
     check_environments(*plan.envs.values())
 check_unprivileged(*envs)
+add_to_environments(*envs, strict=True)
 # The deployer, and with it the `deploy-on-merge` trigger, goes last: once it is live, a factory that does
 # not come up makes the new deployer retry the same failure on every tick. Nothing else may pull it in
 # (`depends_on`), or the first deploy would ship it before the wait below.
@@ -575,12 +585,20 @@ def _run_child(
     the deployed environments get of `_profile.DEPLOYER_ONLY_ENV`; only the deployer's path passes it.
     """
     # The tree has no `profiles/` of its own (real profiles are untracked), so the child gets the text.
-    env = _profile.child_env(profile, env)
+    try:
+        env = _profile.child_env(profile, env, src)
+    except ValueError as exc:
+        raise DeployError(redact(str(exc))) from None
     env["PYTHONPATH"] = str(src)
     env.pop(DEPLOYER_ENV, None)
+    env.pop(_standards_bundle.NO_STAGING_ENV, None)  # a deploy child builds the code bundle
     if deployer_env:
         env[DEPLOYER_ENV] = json.dumps(dict(deployer_env))
     tail: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
+    # The profile text carries only the standards' digest; the bundle is a file in the code bundle. An older
+    # tree reads the legacy line `child_env` gave it: no digest line, and no use for the file.
+    digest = _standards_bundle.find_digest_line(env[_profile.TOML_ENV])
+    staged = _standards_bundle.stage_bundles(src, [digest])
     read_fd, write_fd = os.pipe()
 
     def pump() -> None:
@@ -593,13 +611,16 @@ def _run_child(
     pump_thread = threading.Thread(target=pump, name="deploy-child-stderr", daemon=True)
     pump_thread.start()
     try:
-        code = subprocess.run(
-            [sys.executable, "-c", script, str(src), "1" if dry_run else "0", *args],
-            check=False,
-            env=env,
-            cwd=src,
-            stderr=write_fd,
-        ).returncode
+        with staged:
+            code = subprocess.run(
+                [sys.executable, "-c", script, str(src), "1" if dry_run else "0", *args],
+                check=False,
+                env=env,
+                cwd=src,
+                stderr=write_fd,
+            ).returncode
+    except ValueError as exc:
+        raise DeployError(redact(str(exc))) from None
     finally:
         # The pump reads to end of file once every holder of the pipe has closed it: a grandchild that
         # inherited stderr extends the wait, which DEPLOY_TIMEOUT bounds.
@@ -641,6 +662,13 @@ def _run_in_tree(
         if k not in (_profile.PROFILE_ENV, _profile.TOML_ENV, GITHUB_KEY_ENV)
     }
     env["PYTHONPATH"] = str(src)  # only the tree: never this process's copy
+    try:
+        # An older tree reads the legacy payload line; a newer one's has no copy of the bundle the text
+        # names (it is in this process's code bundle), so it goes in the cache the tree's children read.
+        text = _standards_bundle.convert_text_for_tree(text, src)
+        _standards_bundle.share(text)
+    except ValueError as exc:
+        raise DeployError(redact(str(exc))) from None
     with subprocess.Popen(
         [sys.executable, "-m", "flyte_agent_factory._deploy_child", *args],
         stdin=subprocess.PIPE,

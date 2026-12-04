@@ -107,11 +107,32 @@ Path(os.environ["TF_PLUGIN_CACHE_DIR"]).mkdir(parents=True, exist_ok=True)
 # The bridge likewise: unset it defaults to $HOME/.claude-flyte/bridge, the live supervisor's, where a
 # test's `Delegations` would fail every live delegation request on construction.
 os.environ["AGENT_FACTORY_BRIDGE_DIR"] = str(TEST_BASE / "bridge")
+# Standards bundles are saved in a digest-addressed cache under the user's cache directory
+# (`_standards_bundle.save`); tests must not fill the real one.
+os.environ["AGENT_FACTORY_STANDARDS_CACHE"] = str(TEST_BASE / "cache")
+# Nothing in the test run builds a code bundle, so importing the code stages no bundle (the literal name of
+# `_standards_bundle.NO_STAGING_ENV`: this file must work where that module is absent).
+os.environ["AGENT_FACTORY_STANDARDS_NO_STAGING"] = "1"
 
 # Only now, with the environment above in place: these modules read the profile and the slot variables at
 # import. Absent (the standards gate's base tree predates the package), each test module reports its own
 # ModuleNotFoundError at collection instead of this file failing first.
 try:
+    # Importing `agent` stages the profile's bundle from the cache beside the code
+    # (`_standards_bundle.include`); a test run must not leave it in the checkout. Other trees (a test's
+    # own copy) keep their own directory. An engine without the module (the gates' start tree) has none.
+    try:
+        from flyte_agent_factory import _standards_bundle
+    except ImportError as absent:
+        if absent.name not in {"flyte_agent_factory", "flyte_agent_factory._standards_bundle"}:
+            raise
+    else:
+        _engine_src = Path(_standards_bundle.__file__).resolve().parents[1]
+        _staging_dir = _standards_bundle.find_staging_dir
+        _standards_bundle.find_staging_dir = lambda src: (
+            TEST_BASE / "staged" if Path(src).resolve() == _engine_src else _staging_dir(src)
+        )
+
     from flyte_agent_factory import (
         _checkpoint,
         _contract,

@@ -30,10 +30,10 @@ from typing import TYPE_CHECKING, cast
 
 # Keep runtime imports usable when deployment tools load this file by path.
 if TYPE_CHECKING:
-    from . import _deploy, _profile, _union_identity
+    from . import _deploy, _profile, _standards_bundle, _union_identity
     from ._errors import REMOTE_ERRORS
 else:
-    from flyte_agent_factory import _deploy, _profile, _union_identity
+    from flyte_agent_factory import _deploy, _profile, _standards_bundle, _union_identity
     from flyte_agent_factory._errors import REMOTE_ERRORS
 
 
@@ -107,7 +107,8 @@ _IMPORT_TIMEOUT = 90
 
 def _import_envs(name: str, script: str, src: Path, env: dict[str, str]) -> dict[str, list[str]]:
     """Run an import script; each environment it defines, with the secrets it mounts."""
-    env = {**env, "PYTHONPATH": str(src)}
+    # These imports build no code bundle: they must not stage the bundle into the tree.
+    env = {**env, "PYTHONPATH": str(src), _standards_bundle.NO_STAGING_ENV: "1"}
     try:
         done = subprocess.run(
             [sys.executable, "-c", script],

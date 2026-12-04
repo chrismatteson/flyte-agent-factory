@@ -14,6 +14,7 @@ from flyte_agent_factory import (
     _profile,
     _session_config,
     _standards,
+    _standards_bundle,
     _timeline,
 )
 from tests import _standards as template
@@ -107,7 +108,7 @@ def load_uncaptured_engine_profile(tmp_path, monkeypatch):
     path.write_text(text + '\n[standards]\ndir = "standards"\nlanguages = []\n')
     profile = _profile.load(str(path))
     assert profile.source_root == tmp_path / "engine"
-    assert not profile.standards_payload
+    assert not profile.standards_digest
     monkeypatch.setattr(_session_config, "_PROFILE", profile)
     for name in ("installed", "cwd"):
         directory = tmp_path / name / "standards"
@@ -141,7 +142,7 @@ def test_uncaptured_engine_profile_standards_reach_runtime_gates(tmp_path, monke
             (directory / name).write_text(text)
 
     shipped = _profile.parse(profile.deployment_text(), "serialized")
-    assert _standards.decode(shipped.standards_payload) == files
+    assert shipped.captured_standards() == files
     assert _session_config._standards_diagnostics() == {"configured": True}
     assert not (_session_config.WORKSPACE / ".claude-flyte/standards").exists()
     assert _session_config._applicable_standards() == files
@@ -177,13 +178,13 @@ def test_uncaptured_direction_profile_runtime_matches_its_deployment(tmp_path, m
     for name, body in files.items():
         (tree / "standards" / name).write_text(body)
     profile = _profile.load(str(path))
-    assert profile.source_root == tree and not profile.standards_payload and not profile.standards.dir
+    assert profile.source_root == tree and not profile.standards_digest and not profile.standards.dir
     monkeypatch.setattr(_session_config, "_PROFILE", profile)
     monkeypatch.chdir(tmp_path)
 
     assert profile.captured_standards() == files
     shipped = _profile.parse(profile.deployment_text(), "serialized")
-    assert _standards.decode(shipped.standards_payload) == files
+    assert shipped.captured_standards() == files
     assert _session_config._standards_diagnostics() == {"configured": True}
     assert _session_config._applicable_standards() == files
 
@@ -220,7 +221,7 @@ def test_snapshot_standards_diagnostics_use_effective_workspace_before_gates(
 
     workspace_with(tmp_path, monkeypatch, workspace_rules)
     profile = _profile.load("tests/profiles/work.toml")
-    profile = replace(profile, standards_payload=_standards.encode({}))
+    profile = replace(profile, standards_digest=_standards_bundle.save(_standards.encode({})))
     monkeypatch.setattr(_session_config, "_PROFILE", profile)
     timeline = _timeline._Timeline()
     configured = workspace_rules is not None
@@ -241,7 +242,9 @@ def test_standards_warning_uses_materialized_selection(tmp_path, monkeypatch, ca
 
     workspace_with(tmp_path, monkeypatch, None)
     profile = _profile.load("tests/profiles/work.toml")
-    profile = replace(profile, standards_payload=_standards.encode({"unselected.md": "# unused\n"}))
+    profile = replace(
+        profile, standards_digest=_standards_bundle.save(_standards.encode({"unselected.md": "# unused\n"}))
+    )
     monkeypatch.setattr(_session_config, "_PROFILE", profile)
     assert _session_config._applicable_standards() == {}
     assert "no standards configured" in capsys.readouterr().err
@@ -320,7 +323,7 @@ def test_standards_diagnostics_honor_workspace_precedence_over_populated_bundle(
                 path.unlink()
     profile = replace(
         _profile.load("tests/profiles/work.toml"),
-        standards_payload=_standards.encode({"engineering.md": "# captured rules\n"}),
+        standards_digest=_standards_bundle.save(_standards.encode({"engineering.md": "# captured rules\n"})),
     )
     if workspace_rules == "":
         profile = replace(profile, standards=replace(profile.standards, include=(), languages=()))

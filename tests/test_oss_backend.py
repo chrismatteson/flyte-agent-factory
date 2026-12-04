@@ -669,3 +669,30 @@ def test_the_deploy_tells_how_to_connect_to_the_mcp_app_for_its_auth():
     child = _deploy.FACTORY_CHILD
     assert '_profile_oss.mcp_auth(_profile.require()) == "proxy"' in child
     assert "authenticating proxy" in child and "Bearer <Union API key" in child
+
+
+def test_an_oss_profile_with_standards_carries_a_digest_and_its_deploy_child_stages_the_bundle(tmp_path):
+    standards = tmp_path / "standards"
+    standards.mkdir()
+    for name in ("engineering", "security"):
+        (standards / f"{name}.md").write_text("# rules\n")
+    text = EXAMPLE_OSS.read_text().replace('# dir = "../private-standards"', f'dir = "{standards}"')
+    profile = _profile.parse(text, str(EXAMPLE_OSS))
+    assert profile.backend.kind == "oss"
+    deployment = profile.deployment_text()
+    assert deployment.startswith(f'standards_digest = "{profile.resolve_bundle_digest()}"\n')
+    assert _profile.parse(deployment, _profile.TOML_ENV).captured_standards() == {
+        "engineering.md": "# rules\n",
+        "security.md": "# rules\n",
+    }
+    src = tmp_path / "src"
+    (src / "flyte_agent_factory").mkdir(parents=True)
+    (src / "flyte_agent_factory" / "_standards_bundle.py").write_text("")  # a tree that has the module
+    seen = tmp_path / "seen"
+    script = (
+        "import pathlib\n"
+        "found = list(pathlib.Path('flyte_agent_factory/_standards_bundles').glob('*.bundle'))\n"
+        f"pathlib.Path({str(seen)!r}).write_text(','.join(p.name for p in found))\n"
+    )
+    assert _deploy._run_child(profile, script, src, dict(os.environ), dry_run=True) == 0
+    assert seen.read_text() == profile.resolve_bundle_digest().removeprefix("sha256:") + ".bundle"
