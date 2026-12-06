@@ -261,3 +261,30 @@ Why: Suite time is paid on every pre-review and CI run, and a test that fails at
 Check: For each new or raised timeout, new slow-lane test or test that failed without a code change: is its measured duration recorded, does it pass repeatedly in the slow-lane configuration, and would a cheaper test cover the same behaviour?
 
 Enforced: judgement
+
+## ENG-026 SHOULD
+Size the tests to the change. Each test checks a distinct behaviour or risk; cases that differ only in inputs are one table-driven test, and the same behaviour is asserted in one place, not again at every layer. A diff whose test lines far outnumber its code lines states why in the report (new surface, many reviewed cases); otherwise it is consolidated before review. Consolidation never drops a behaviour that is asserted today.
+
+Why: Reviewers read every test line; bloated suites hide which cases matter, slow every run and read as generated filler.
+
+Check: Compare added test and code lines. Are there near-duplicate tests that one table case would cover, or one behaviour asserted in several files? Does the report justify a high ratio?
+
+Enforced: judgement
+
+## ENG-027 MUST
+When the change can run against a real system the project can reach (a live service, a deployment of it stood up in the session, the real CLI or browser), verify the acceptance behaviour there, not only in mocked tests, and record the commands, results and evidence. Before reporting a live check NOT RUN, look for a way to run it; NOT RUN then names what was tried, what is missing and what would make it runnable.
+
+Why: Mocked tests prove the code matches the author's model of the system, not the system; authorization, data isolation and integration bugs live in that gap, and a change reported as tested when only mocks ran cannot be trusted.
+
+Check: Does the report show live evidence for each acceptance behaviour that a reachable system could exercise? Does every NOT RUN say what was tried and what is missing?
+
+Enforced: judgement
+
+## ENG-028 SHOULD
+Write code a reviewer can trust at a glance. Keep one source of truth for a rule (an allowlist and the code it guards must not be able to drift apart silently; a test ties them together), give each entry of a security allowlist its reason or a pointer to where it was reviewed, prefer plain logic to clever expressions (or explain the trick in a comment), and do not branch where a default argument or a single call does the same thing.
+
+Why: Review effort goes to code that looks surprising; small obscurities and duplicated rules are where reviewers lose trust and where later edits break the guarantee.
+
+Check: For each allowlist, deny-list or duplicated rule: is there one source of truth or a test that binds the copies, and is each entry justified? Are there expressions that need a second read without a comment, or redundant branches?
+
+Enforced: judgement
