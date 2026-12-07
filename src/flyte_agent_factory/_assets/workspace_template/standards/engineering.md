@@ -272,7 +272,7 @@ Check: Compare added test and code lines. Are there near-duplicate tests that on
 Enforced: judgement
 
 ## ENG-027 MUST
-When the change can run against a real system the project can reach (a live service, a deployment of it stood up in the session, the real CLI or browser), verify the acceptance behaviour there, not only in mocked tests, and record the commands, results and evidence. Before reporting a live check NOT RUN, look for a way to run it; NOT RUN then names what was tried, what is missing and what would make it runnable.
+When the change can run against a real system the project can reach (a live service, a deployment of it stood up in the session, the real CLI or browser), verify the acceptance behaviour there, not only in mocked tests, and record the commands, results and evidence. Before reporting a live check NOT RUN, look for a way to run it; NOT RUN then names what was tried, what is missing and what would make it runnable. Verify it the way it will actually be used: as the affected user or caller (their permissions, not an admin's), from a cold start (no warmed caches or prior state), and on each backend or configuration production runs; a missing backend that can be started locally (a container) is stood up, not skipped. A NOT RUN on the change's core claim means the work is not done: escalate it instead of reporting DONE.
 
 Why: Mocked tests prove the code matches the author's model of the system, not the system; authorization, data isolation and integration bugs live in that gap, and a change reported as tested when only mocks ran cannot be trusted.
 
@@ -286,5 +286,23 @@ Write code a reviewer can trust at a glance. Keep one source of truth for a rule
 Why: Review effort goes to code that looks surprising; small obscurities and duplicated rules are where reviewers lose trust and where later edits break the guarantee.
 
 Check: For each allowlist, deny-list or duplicated rule: is there one source of truth or a test that binds the copies, and is each entry justified? Are there expressions that need a second read without a comment, or redundant branches?
+
+Enforced: judgement
+
+## ENG-029 MUST
+Derive scope from the outcome, not from the code. State the outcome the change exists for in the requester's words, then find the change surface by tracing what the affected user or caller actually does (every request, path and dependency involved), and change that. Each difference between the traced surface and the delivered change is a recorded decision: widen only when the problem is clearly wider and the wider change has material benefit, or is as easy with the same benefit and no downside, and include what the extra surface costs to verify; narrow only with the reason.
+
+Why: Starting from the code invites scope drift in both directions: enabling everything that technically can be enabled, and missing a dependency the user's path needs (one authorization change enabled 35 dashboard panels where the page used six, and missed the name lookups one of them depended on).
+
+Check: Does the report state the outcome and the traced surface (what the user's path calls)? Does every part of the diff map to that surface or to a recorded widening decision with its benefit and verification cost? Is anything on the traced path left unchanged without a reason?
+
+Enforced: judgement
+
+## ENG-030 MUST
+One change, one purpose. A change the stated outcome does not need goes in a separate change, or is left out. Before altering shared behaviour (error handling, retries, authentication, caching), pin the current behaviour with a test, then change only what the outcome requires.
+
+Why: Ride-along improvements are reviewed least and break things the author did not set out to touch (a retry tweak inside an authorization change regressed 401 handling).
+
+Check: Does every hunk serve the stated outcome? For any change to shared behaviour, is there a test that pinned the old behaviour first, and does it still pass where behaviour was meant to stay the same?
 
 Enforced: judgement
