@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +27,7 @@ from flyte_agent_factory import (
     agent,
 )
 from flyte_agent_factory._delegation import Delegations
+from tests._results import pin_slot
 
 NOW = 1_800_000_000.0
 LATER = NOW + 6 * 3600
@@ -688,7 +688,7 @@ async def test_a_direct_subagent_is_routed_and_logged(wired, monkeypatch, tmp_pa
     monkeypatch.setattr(_session_setup, "_install_bridge_commands", lambda: None)
     monkeypatch.setattr(_session_setup, "_exclude_harness", lambda work: None)
     monkeypatch.setattr(_subagent_run, "_read_direct_meters", direct_meters)
-    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": str(tmp_path / "slot"))
+    pin_slot(monkeypatch, tmp_path / "slot")
     monkeypatch.setenv(_session_config.CODEX_TOKEN_ENV_VAR, "{}")
     (tmp_path / "slot").mkdir()
     summary, _ = await agent.subagent.func(brief="b", engine="", role="dev")
@@ -718,7 +718,7 @@ async def test_an_explicit_engine_on_a_direct_subagent_is_a_pin_and_is_logged_as
         return {}
 
     monkeypatch.setattr(_subagent_run, "_read_direct_meters", no_meters)
-    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": str(tmp_path / "slot"))
+    pin_slot(monkeypatch, tmp_path / "slot")
     monkeypatch.setenv(_session_config.CODEX_TOKEN_ENV_VAR, "{}")
     (tmp_path / "slot").mkdir()
     await agent.subagent.func(brief="b", engine="codex")
@@ -749,7 +749,7 @@ async def test_codex_only_direct_child_with_unknown_meters_succeeds(wired, monke
         monkeypatch.delenv(var, raising=False)  # the pod holds a Codex token only
     monkeypatch.setattr(_meter, "read_codex", unreadable_meter)
     monkeypatch.setattr(flyte.report.log, "aio", report)
-    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": str(tmp_path / "slot"))
+    pin_slot(monkeypatch, tmp_path / "slot")
     monkeypatch.setenv(_session_config.CODEX_TOKEN_ENV_VAR, "{}")
     (tmp_path / "slot").mkdir()
     summary, _ = await agent.subagent.func(brief="b", role="dev")
@@ -915,7 +915,7 @@ async def test_author_child_report_is_ingested_once_without_exposing_the_trailer
     monkeypatch.setattr(_subagent_run, "_read_direct_meters", meters)
     monkeypatch.setattr(_session_setup, "_install_bridge_commands", lambda: None)
     monkeypatch.setattr(_session_setup, "_exclude_harness", lambda work: None)
-    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": str(tmp_path / "slot"))
+    pin_slot(monkeypatch, tmp_path / "slot")
     monkeypatch.setenv(_session_config.CODEX_TOKEN_ENV_VAR, "{}")
     (tmp_path / "slot").mkdir()
     text, _ = await agent.subagent.func(brief="b", role="dev")
@@ -1058,7 +1058,7 @@ def direct_cli(wired, monkeypatch, tmp_path):
     monkeypatch.setattr(_session_setup, "_exclude_harness", lambda work: None)
     monkeypatch.setattr(_session_setup, "_seed_team", lambda work: {"dev", "qa"})
     monkeypatch.setattr(flyte.report.log, "aio", report)
-    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": str(tmp_path / "slot"))
+    pin_slot(monkeypatch, tmp_path / "slot")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     return SimpleNamespace(calls=calls, refusals=refusals, reports=reports)
 

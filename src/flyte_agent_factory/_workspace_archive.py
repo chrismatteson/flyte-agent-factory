@@ -9,10 +9,11 @@ factory's recreate path and the sub-agent snapshots (`_checkpoint`).
 from __future__ import annotations
 
 import asyncio
+import shutil
 import tarfile
 import tempfile
-from collections.abc import Callable
-from pathlib import Path
+from collections.abc import Callable, Iterable
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -24,6 +25,35 @@ LEGACY_WORKSPACE_ARCHIVE = "claude-flyte-workspace.tar"
 
 Filter = Callable[[tarfile.TarInfo], tarfile.TarInfo | None]
 
+#: Trees a result does not need to carry: reinstalled or rebuilt from the sources beside them. Together
+#: ~78% of the objects a file-by-file sub-agent result wrote, and ~60% of its bytes (unionai-oss#150).
+#: Generic names a project may track -- `dist`, `build`, `target` -- are deliberately absent: a caller
+#: diffs the returned tree, so dropping a tracked directory would read as a deletion of every file in it.
+#: They are also negligible: 0.02% of the objects measured.
+REGENERABLE = frozenset(
+    {
+        ".venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        ".expo",
+        ".next",
+        ".turbo",
+    }
+)
+
+
+def skip_dirs(names: Iterable[str]) -> Filter:
+    """Return a `pack` filter that drops every member inside any directory named in `names`."""
+    unwanted = frozenset(names)
+
+    def member_filter(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+        return None if unwanted.intersection(PurePosixPath(member.name).parts) else member
+
+    return member_filter
+
 
 def pack(workspace: Path, target: Path, member_filter: Filter | None = None) -> None:
     """Write `workspace` into `target / WORKSPACE_ARCHIVE`, modes included."""
@@ -32,13 +62,20 @@ def pack(workspace: Path, target: Path, member_filter: Filter | None = None) -> 
         archive.add(workspace, arcname=".", filter=member_filter)
 
 
-async def upload(workspace: Path, member_filter: Filter | None = None) -> Dir:
-    """One native `Dir` upload holding the workspace as a single tar."""
+async def upload(workspace: Path, member_filter: Filter | None = None, alongside: Path | None = None) -> Dir:
+    """One native `Dir` upload holding the workspace as a single tar.
+
+    `alongside` is copied in beside the tar as plain files, for a part of the tree a caller reads on its
+    own without the rest: `_seal_role.fetch_bundle` walks the returned `Dir` for `.seal-record/` and
+    downloads those files one by one, which a tar would make it pull the whole work tree to reach.
+    """
     from flyte.io import Dir
 
     with tempfile.TemporaryDirectory() as staging:
         staged = Path(staging)
         await asyncio.to_thread(pack, workspace, staged, member_filter)
+        if alongside is not None and alongside.is_dir():
+            await asyncio.to_thread(shutil.copytree, alongside, staged / alongside.name, dirs_exist_ok=True)
         return await Dir.from_local(str(staged))
 
 

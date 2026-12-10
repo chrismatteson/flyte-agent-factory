@@ -33,6 +33,7 @@ from flyte_agent_factory import (
     _unprivileged,
     agent,
 )
+from tests._results import pin_slot
 from tests._seal_fakes import JAIL_CACHE_VARS, SPEC, assert_inside_the_jail, install_fake_claude, read_jsonl
 
 needs_netns = pytest.mark.usefixtures("seal_namespaces")
@@ -201,11 +202,22 @@ def engine_env(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "token")
 
+    uploaded: list[Path] = []
+
     async def from_local(path):
-        return SimpleNamespace(path=path)
+        # As object storage takes it: a sub-agent result stages its tar in a temporary directory, which
+        # goes away once the upload returns, so the bytes are copied here the way a real upload keeps them.
+        kept = tmp_path / f"uploaded-{len(uploaded)}"
+        uploaded.append(kept)
+        shutil.copytree(path, kept, symlinks=True)
+        return SimpleNamespace(path=str(kept))
 
     async def report(text, **kwargs):
         return None
+
+    # The sub-agent's scratch, so a test can find the jail's config dir without reaching through the
+    # result: `output.path` is a remote URI in production, and its `.parent` means nothing there.
+    pin_slot(monkeypatch, tmp_path / "slot")
 
     monkeypatch.setattr(_session_setup, "_install_bridge_commands", lambda: None)
     monkeypatch.setattr(_session_setup, "_exclude_harness", lambda work: None)
@@ -258,7 +270,8 @@ async def test_the_guard_settings_keep_the_harness_deny_rules(sealed_process, en
     _, output = await agent.subagent.func(
         brief="b", engine="claude", routed=True, seal=SPEC.to_json(), seal_role=role_id
     )
-    settings = next(Path(output.path).parent.glob("claude/settings.json"))
+    assert output.path  # the result was uploaded; the jail's config dir is not part of it
+    settings = next((tmp_path / "slot").glob("claude/settings.json"))
     deny = json.loads(settings.read_text())["permissions"]["deny"]
     assert "Bash(flyte run:*)" in deny and "WebSearch" in deny
     assert json.loads(settings.read_text())["hooks"]["PreToolUse"]

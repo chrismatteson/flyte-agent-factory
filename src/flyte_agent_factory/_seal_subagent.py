@@ -14,8 +14,13 @@ from typing import Any
 
 from flyte.io import Dir
 
-from . import _auth, _seal_guard, _seal_record, _seal_role, _session_config
+from . import _auth, _seal_guard, _seal_record, _seal_role, _session_config, _workspace_archive
 from ._seal_spec import SealSpec
+
+#: The work tree goes back as one tar, minus what is reinstalled: a result shipped file by file wrote one
+#: object per file, and the write operations dominated the bucket's bill (unionai-oss#150). `.seal-record/`
+#: is excluded here and shipped beside the tar, so `fetch_bundle` can still read it on its own.
+_RESULT_SKIP = _workspace_archive.skip_dirs({*_workspace_archive.REGENERABLE, _seal_record.BUNDLE_DIR})
 
 
 def check_call(seal: str) -> SealSpec | None:
@@ -89,6 +94,11 @@ class SubagentSeal:
         `whole` also bundles the manifest, so `.seal-record/` is a record root the audit reads as it is: for a
         call nobody merges into a project's record (the plain arm). A sub-agent's caller merges the roles into
         its own manifest instead.
+
+        `whole` also keeps the file-by-file upload: the plain arm's `Dir` is a documented output that its
+        caller downloads and reads as a work dir (docs/sealed-runs.md, "A plain (baseline) arm, sealed"), so
+        it is not ours to repack. It is a baseline arm run occasionally, not the per-result path whose write
+        operations this archive is here to cut.
         """
         self.close()
         for role_id in self._ids:
@@ -96,7 +106,10 @@ class SubagentSeal:
         if whole:
             bundled = self._work / _seal_record.BUNDLE_DIR
             shutil.copy2(self._record / "manifest.json", bundled / "manifest.json")
-        return await Dir.from_local(str(self._work))
+            return await Dir.from_local(str(self._work))
+        return await _workspace_archive.upload(
+            self._work, _RESULT_SKIP, alongside=self._work / _seal_record.BUNDLE_DIR
+        )
 
 
 def claude_settings(role: _seal_role.SealedRole) -> dict[str, Any]:
@@ -111,5 +124,5 @@ def claude_settings(role: _seal_role.SealedRole) -> dict[str, Any]:
 
 
 async def result_dir(sealed: SubagentSeal | None, work: Path) -> Dir:
-    """`Dir.from_local(work)`, with the record bundled in first when the call is sealed."""
-    return await (sealed.result_dir() if sealed else Dir.from_local(str(work)))
+    """`work` as one archive, with the record bundled in first when the call is sealed."""
+    return await (sealed.result_dir() if sealed else _workspace_archive.upload(work, _RESULT_SKIP))

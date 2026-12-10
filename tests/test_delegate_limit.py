@@ -7,7 +7,6 @@ import json
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -32,6 +31,7 @@ from flyte_agent_factory import (
 )
 from flyte_agent_factory._delegation import Delegations
 from flyte_agent_factory._router import RouterDeferred
+from tests._results import collected_result, pin_slot
 
 _KEYS = (
     "AGENT_FACTORY_COORDINATOR_ENGINE",
@@ -367,7 +367,10 @@ def limited_claude(tmp_path, monkeypatch, worker_tree):
             shutil.copytree(worker_tree.work, path, dirs_exist_ok=True)
 
     async def from_local(path):
-        return SimpleNamespace(path=path)
+        # As object storage takes it: the staging directory is copied, and goes away after the upload.
+        kept = tmp_path / "uploaded"
+        shutil.copytree(path, kept, dirs_exist_ok=True)
+        return SimpleNamespace(path=str(kept))
 
     async def report(text, **kwargs):
         return None
@@ -382,13 +385,13 @@ def limited_claude(tmp_path, monkeypatch, worker_tree):
     monkeypatch.setattr(_session_setup, "AGENT_ROLES_DIR", str(tmp_path))
     monkeypatch.setattr(Dir, "from_local", from_local)
     monkeypatch.setattr(flyte.report.log, "aio", report)
-    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": str(tmp_path / "slot"))
+    pin_slot(monkeypatch, tmp_path / "slot")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     (tmp_path / "slot").mkdir()
     return SimpleNamespace(calls=calls, workdir=Stored(), reset=reset)
 
 
-async def test_usage_limit_with_work_hands_back_partial(limited_claude, worker_tree):
+async def test_usage_limit_with_work_hands_back_partial(limited_claude, worker_tree, tmp_path):
     """A routed worker refused mid-task returns its patch and a plan, and still reports the limit."""
     summary, output = await agent.subagent.func(
         brief="b",
@@ -403,7 +406,7 @@ async def test_usage_limit_with_work_hands_back_partial(limited_claude, worker_t
     assert "before finishing" in clean and "Remaining work:" in clean
     # The caller (`_call_reviewer`) notes a refusal it ingests just as one it catches.
     assert record == {"refusals": {"claude": limited_claude.reset}}
-    work = Path(output.path)
+    work = collected_result(output, tmp_path / "collected")
     patch = (work / "factory.partial.patch").read_bytes()
     assert b"new.py" in patch and b"+after" in patch
     assert "the worker gave no plan" in (work / "plan.md").read_text()

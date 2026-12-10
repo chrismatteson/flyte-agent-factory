@@ -7,7 +7,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -30,6 +29,7 @@ from flyte_agent_factory import (
     agent,
 )
 from flyte_agent_factory._delegation import Delegations
+from tests._results import collected_result, pin_slot
 
 
 def git(root: Path, *args: str) -> str:
@@ -193,7 +193,10 @@ def fake_claude(tmp_path, monkeypatch, worker_tree):
             shutil.copytree(worker_tree.work, path, dirs_exist_ok=True)
 
     async def from_local(path):
-        return SimpleNamespace(path=path)
+        # As object storage takes it: the staging directory is copied, and goes away after the upload.
+        kept = tmp_path / "uploaded"
+        shutil.copytree(path, kept, dirs_exist_ok=True)
+        return SimpleNamespace(path=str(kept))
 
     async def report(text, **kwargs):
         return None
@@ -206,13 +209,13 @@ def fake_claude(tmp_path, monkeypatch, worker_tree):
     monkeypatch.setattr(_session_setup, "AGENT_ROLES_DIR", str(tmp_path))
     monkeypatch.setattr(Dir, "from_local", from_local)
     monkeypatch.setattr(flyte.report.log, "aio", report)
-    monkeypatch.setattr(tempfile, "mkdtemp", lambda prefix="": str(tmp_path / "slot"))
+    pin_slot(monkeypatch, tmp_path / "slot")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     (tmp_path / "slot").mkdir()
     return SimpleNamespace(calls=calls, workdir=Stored())
 
 
-async def test_a_claude_worker_at_the_turn_limit_returns_its_partial_work(fake_claude, worker_tree):
+async def test_a_claude_worker_at_the_turn_limit_returns_its_partial_work(fake_claude, worker_tree, tmp_path):
     """A `claude` worker that stops at the turn limit returns its partial work."""
     summary, output = await agent.subagent.func(
         brief="b",
@@ -224,7 +227,7 @@ async def test_a_claude_worker_at_the_turn_limit_returns_its_partial_work(fake_c
         partial_base=worker_tree.base,
     )
     assert summary.startswith("PARTIAL: the worker hit its 7-turn limit") and "the remaining step" in summary
-    work = Path(output.path)
+    work = collected_result(output, tmp_path / "collected")
     assert b"new.py" in (work / "factory.partial.patch").read_bytes()
     assert (work / "plan.md").read_text() == "1. the remaining step\n"
     first, followup = [json.loads(line) for line in fake_claude.calls.read_text().splitlines()]

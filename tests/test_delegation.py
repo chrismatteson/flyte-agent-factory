@@ -823,9 +823,13 @@ async def test_subagent_snapshot_preserves_executable_modes(repo, tmp_path, monk
     )
     assert summary == "finished"
     result = tmp_path / "result"
-    await output.download(str(result))
+    # As the caller collects it: the result is one archive, so the modes survive a `StoredDir` that
+    # drops every one of them.
+    await _checkpoint._download_workspace(output, result)
     patch = (result / "factory.patch").read_bytes()
     assert b"old mode 100755\nnew mode 100644" in patch
+    if kind == "delegate":
+        assert (result / "repo.tar.gz").is_file(), "the result lost the worker's own snapshot"
     assert git(repo, "rev-parse", "HEAD") == head
     assert git(repo, "status", "--porcelain") == before
     if kind == "delegate":

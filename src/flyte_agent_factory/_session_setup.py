@@ -47,6 +47,7 @@ from flyte_agent_factory import (
     _union_identity,
     _usage,
     _workspace,
+    _workspace_archive,
 )
 from flyte_agent_factory._auth import write_settings
 from flyte_agent_factory._bridge import (
@@ -798,7 +799,7 @@ def _delegate_worker(timeline: _timeline._Timeline) -> Worker:
             max_turns=_DELEGATE_MAX_TURNS,
             partial_base=partial_base,
         )
-        await output.download(str(target / "result"))
+        await _workspace_archive.download(output, target / "result")
         return summary
 
     return delegate_worker
@@ -836,7 +837,7 @@ def _delegate_reattach(timeline: _timeline._Timeline) -> Reattach:
             error = details.error_message or "no error recorded"
             raise RuntimeError(f"worker action {name} ended {details.phase.value}: {error}")
         summary, output = await details.outputs.aio()
-        await output.download(str(target / "result"))
+        await _workspace_archive.download(output, target / "result")
         if _session_config._seal is not None:
             # The worker's record was not merged when it was collected here, after a restart.
             await _reviewer.merge_record(output, _session_config.SEAL_RECORD)
