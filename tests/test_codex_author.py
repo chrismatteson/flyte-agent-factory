@@ -131,6 +131,7 @@ def pumped(tmp_path, monkeypatch, bridge_root):
     git(work, "commit", "-m", "init")
     git(work, "push", "-u", "origin", "HEAD:main")
 
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "codex-test-session")
     monkeypatch.setattr(_session_config, "POLL_EVERY_S", 0.05)
     monkeypatch.setattr(_session_config, "STATE_ROOT", tmp_path / "state")
     monkeypatch.setattr(_usage, "_author_engine", "codex")

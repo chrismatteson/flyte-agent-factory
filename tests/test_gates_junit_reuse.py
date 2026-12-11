@@ -180,3 +180,40 @@ def test_the_fail_to_pass_rule_fails_with_the_same_reason_instead_of_running_tes
 
     assert code == 1 and output.startswith("not rerun: checks.sh timed out on this tree")
     assert not started
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_fail_to_pass_keeps_safe_fallback_and_reuses_passing_changed_tests(
+    tmp_path, project, monkeypatch, uncertain
+):
+    (project / "tests").mkdir()
+    (project / "tests/test_new.py").write_text("def test_new():\n    assert True\n")
+    start = tmp_path / "start"
+    start.mkdir()
+    calls = []
+    original_run = _gate_base._run
+
+    def run(command, cwd, **kwargs):
+        if "pytest" in command:
+            calls.append((command, cwd))
+            return (0, "passed") if cwd == project else (1, "failed on base")
+        return original_run(command, cwd, **kwargs)
+
+    cases = [_gate_tests.JunitCase("tests.test_new", "test_new", True)] if uncertain else None
+    work = _gate_tests.GateWork(
+        _head=_gate_tests.HeadRun(76 if uncertain else 1, "shared run", cases, uncertain=uncertain),
+        _head_done=True,
+    )
+    monkeypatch.setattr(_gate_base, "_run", run)
+
+    code, output = _gate_tests.fail_to_pass(
+        project, ".", "", ["tests/test_new.py"], "", "", "", start=start, layout="root", work=work
+    )
+
+    if uncertain:
+        assert code == 1 and output == "shared run"
+        assert not calls
+    else:
+        assert code == 0 and "head tests pass; base tests fail" in output
+        assert [cwd for _, cwd in calls] == [project, start]
+    assert all(command[-1] == "tests/test_new.py" for command, _ in calls)

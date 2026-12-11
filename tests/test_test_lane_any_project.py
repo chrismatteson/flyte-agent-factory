@@ -11,6 +11,7 @@ import flyte.errors
 import pytest
 
 from flyte_agent_factory import (
+    _capacity,
     _gate_base,
     _gate_tests,
     _session_config,
@@ -42,7 +43,7 @@ async def test_a_root_layout_repo_and_a_workspace_project_get_the_same_lane(tmp_
         junit = tmp_path / name / "junit"
         junit.mkdir()
         problem = await _supervise_support._run_declared_checks(
-            workspace, _timeline._Timeline(), junit, script=rel
+            workspace, _timeline._Timeline(), junit, script=rel, request_id="test-request"
         )
         assert problem == ""
         line = (workspace / "seen.txt").read_text().strip()
@@ -128,20 +129,37 @@ def test_the_flag_without_a_command_is_a_usage_error():
 # cannot set up a project. The launcher must carry the run's own image, whatever the project is.
 
 
-def test_the_launcher_carries_the_runs_image_to_the_child(tmp_path):
+def _fake_remote(tmp_path: Path) -> dict[str, str]:
+    # Install the fake before the launcher's interpreter imports the lane module.
+    (tmp_path / "sitecustomize.py").write_text(
+        "import os\n"
+        "from pathlib import Path\n"
+        "from flyte_agent_factory import _slow_lane\n"
+        "_slow_lane._attach = lambda: None\n"
+        "def remote(junit, args, submit, result, command):\n"
+        "    Path(os.environ['REMOTE_RECORD']).write_text(\n"
+        "        os.environ['FLYTE_INTERNAL_IMAGE'] + '|' + ' '.join(command))\n"
+        "    return 0\n"
+        "_slow_lane._run_remote = remote\n"
+    )
+    return {
+        **_bare_env(tmp_path),
+        "PYTHONPATH": os.pathsep.join((str(tmp_path), str(Path(__file__).resolve().parents[1] / "src"))),
+        "REMOTE_RECORD": str(tmp_path / "remote"),
+    }
+
+
+def test_the_launcher_carries_the_runs_image_to_the_child(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLYTE_INTERNAL_EXECUTION_ID", "run-1")
     lane = _gate_tests.write_lane_launcher(tmp_path / "lane", image="registry.example/agent:run-image")
-    env = {**_bare_env(tmp_path), "FLYTE_INTERNAL_IMAGE": "registry.example/plain:flyte"}
-    # No run to attach to, so the command runs here and shows the environment the launcher gave it.
+    ran = tmp_path / "ran"
+    env = {**_fake_remote(tmp_path), "FLYTE_INTERNAL_IMAGE": "registry.example/plain:flyte"}
     proc = subprocess.run(
-        [str(lane), "--", "bash", "-c", 'echo "image=$FLYTE_INTERNAL_IMAGE slow=$AGENT_FACTORY_SLOW_LANE"'],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
+        [str(lane), "--", "touch", str(ran)], cwd=tmp_path, env=env, capture_output=True, text=True
     )
     assert proc.returncode == 0, proc.stderr
-    assert "image=registry.example/agent:run-image slow=child" in proc.stdout
-    # Only the image name is written: nothing of the supervisor's environment.
+    assert (tmp_path / "remote").read_text() == f"registry.example/agent:run-image|touch {ran}"
+    assert not ran.exists()
     assert "sk-" not in lane.read_text()
 
 
@@ -215,6 +233,42 @@ def test_in_a_run_without_its_image_the_launcher_runs_nothing_here(tmp_path, mon
     assert "is not run in a child action, nor here" in proc.stderr
 
 
+def test_missing_image_records_infrastructure_for_the_enclosing_checks(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLYTE_INTERNAL_EXECUTION_ID", "run-1")
+    lane = _gate_tests.write_lane_launcher(tmp_path / "lane")
+    junit = tmp_path / "fast.xml"
+    ran = tmp_path / "ran"
+    for _ in range(2):
+        proc = subprocess.run(
+            [str(lane), "--no-local", "--junit", str(junit), "--", "touch", str(ran)],
+            cwd=tmp_path,
+            env=_bare_env(tmp_path),
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 75 and not ran.exists()
+    assert "infrastructure" in _capacity.describe_uncertain_checks(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_missing_image_after_retries_is_an_infrastructure_check_outcome(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLYTE_INTERNAL_EXECUTION_ID", "run-1")
+    monkeypatch.setattr(_gate_tests, "_run_image", lambda project, env: "")
+    checks = tmp_path / "checks.sh"
+    marker = tmp_path / "ran"
+    checks.write_text(
+        'for attempt in 1 2; do "$AGENT_FACTORY_TEST_LANE" --no-local '
+        f'--junit "$AGENT_FACTORY_PYTEST_JUNIT_DIR/fast.xml" -- touch {marker}; done\nexit 1\n'
+    )
+    junit = tmp_path / "junit"
+    junit.mkdir()
+    result = await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, script="checks.sh", request_id="test-request"
+    )
+    assert isinstance(result, _capacity.ChecksUncertain)
+    assert "infrastructure" in result and not marker.exists()
+
+
 @pytest.mark.asyncio
 async def test_the_pre_review_looks_up_the_runs_image_once_for_any_project(tmp_path, monkeypatch):
     looked_up: list[tuple[Path, dict[str, str]]] = []
@@ -232,7 +286,9 @@ async def test_the_pre_review_looks_up_the_runs_image_once_for_any_project(tmp_p
     junit = tmp_path / "junit"
     junit.mkdir()
     assert (
-        await _supervise_support._run_declared_checks(workspace, _timeline._Timeline(), junit, script=rel)
+        await _supervise_support._run_declared_checks(
+            workspace, _timeline._Timeline(), junit, script=rel, request_id="test-request"
+        )
         == ""
     )
     assert [project for project, _ in looked_up] == [workspace]

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,6 +22,7 @@ from flyte_agent_factory import (
     _gates,
     _lane_shards,
     _session_config,
+    _slow_lane,
     _supervise_support,
     _timeline,
 )
@@ -33,6 +35,19 @@ PYTEST_RULE = {
     "python.md": "## TESTS-1 MUST\nEnforced: tool python -m pytest\nTimeout: 120\n",
     "engineering.md": "## TESTED-1 MUST\nEnforced: check factory:fail-to-pass\n",
 }
+
+
+def _budget_clock(now):
+    # Hold the setup interval fixed, then let the cleanup deadline advance normally.
+    calls = 0
+    started = time.monotonic()
+
+    def monotonic():
+        nonlocal calls
+        calls += 1
+        return now[0] if calls <= 2 else now[0] + time.monotonic() - started
+
+    return SimpleNamespace(monotonic=monotonic, time=time.time)
 
 
 def git(path: Path, *args: str) -> str:
@@ -509,7 +524,9 @@ async def test_the_pre_review_sends_the_slow_lane_to_a_child_action(tmp_path):
     checks.write_text(f'echo "$AGENT_FACTORY_SLOW_LANE $AGENT_FACTORY_PYTEST_JUNIT_DIR" > {seen}')
     junit = tmp_path / "junit"
     junit.mkdir()
-    await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
     assert seen.read_text() == f"child {junit}\n"
 
 
@@ -522,7 +539,9 @@ async def test_the_pre_review_hands_checks_sh_an_interpreter_that_attaches_child
     checks.write_text(f'echo "$AGENT_FACTORY_SLOW_LANE_PYTHON" > {seen}')
     junit = tmp_path / "junit"
     junit.mkdir()
-    await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
     assert seen.read_text() == f"{sys.executable}\n"
 
 
@@ -568,6 +587,11 @@ def test_a_round_that_leaves_the_test_harness_alone_may_reuse_checks_results(tmp
         "pyproject.toml",
         "pytest.ini",
         "src/flyte_agent_factory/_slow_lane.py",
+        "src/flyte_agent_factory/_lane_permit.py",
+        "src/flyte_agent_factory/_policy.py",
+        "src/flyte_agent_factory/_roles.py",
+        "src/flyte_agent_factory/_standards_bundle.py",
+        "src/flyte_agent_factory/_standards_select.py",
         "src/flyte_agent_factory/__init__.py",
         "src/flyte_agent_factory/child.py",
         "sitecustomize.py",
@@ -644,6 +668,7 @@ def test_the_slot_ships_every_package_module_the_slow_lane_launcher_imports():
     eager = _modules_imported_by("-c", "import flyte_agent_factory.agent")
     shipped = {f"flyte_agent_factory.{Path(name).stem}" for name in agent.env.include}
     assert {"flyte_agent_factory._lane_shards", "flyte_agent_factory._slow_lane"} <= shipped
+    assert {"flyte_agent_factory._state_bucket", "flyte_agent_factory._state_volume"} <= shipped
     assert "flyte_agent_factory._tick_guard" in shipped  # the scheduled ticks' guard, reached lazily
     assert launcher - eager - shipped == set()
 
@@ -719,7 +744,17 @@ def test_checks_sh_runs_the_slow_lane_here_when_asked_and_keeps_the_ask_from_the
 
 
 def _checks_sh_with_a_launcher_that_cannot_send_the_lane(tmp_path: Path, **env_vars: str):
-    """Run checks.sh with a launcher that exits 75 when told not to run here; return the run and calls."""
+    """Run checks.sh with a launcher that exits 75 for the fast lane on every attempt."""
+    return _run_checks_sh_with_a_launcher(tmp_path, False, env_vars)
+
+
+def _run_checks_sh_with_a_launcher_that_sends_the_lane_on_retry(tmp_path: Path, **env_vars: str):
+    """Run checks.sh with a launcher that exits 75 for the fast lane once, then reports a remote pass."""
+    return _run_checks_sh_with_a_launcher(tmp_path, True, env_vars)
+
+
+def _run_checks_sh_with_a_launcher(tmp_path: Path, succeeds_on_retry: bool, env_vars: dict[str, str]):
+    """Run checks.sh with a fake launcher and a `uv` that only logs, both writing to one call log."""
     repo = Path(__file__).resolve().parents[1]
     log = tmp_path / "uv.log"
     uv = tmp_path / "bin" / "uv"
@@ -729,7 +764,23 @@ def _checks_sh_with_a_launcher_that_cannot_send_the_lane(tmp_path: Path, **env_v
     junit = tmp_path / "junit"
     junit.mkdir()
     lane = tmp_path / "test-lane"
-    lane.write_text(f'#!/bin/bash\necho "lane $*" >> {log}\n[[ " $* " != *" --no-local "* ]] || exit 75\n')
+    if succeeds_on_retry:
+        marker = shlex.quote(str(tmp_path / "fast-attempted"))
+        lane.write_text(
+            f'#!/bin/bash\necho "lane $*" >> {shlex.quote(str(log))}\n'
+            f'if [[ " $* " == *" --no-local "* ]] && [[ ! -e {marker} ]]; then\n'
+            f"  touch {marker}\n  exit 75\nfi\n"
+            "while [[ $# -gt 0 ]]; do\n"
+            "  if [[ $1 == --junit ]]; then\n"
+            '    echo \'<testsuite tests="1"/>\' > "$2"\n'
+            '    echo \'{"completed": true, "code": 0}\' > "$2.result"\n'
+            "    shift 2\n  else\n    shift\n  fi\ndone\n"
+            'echo "=== lane verdict: remote success ==="\n'
+        )
+    else:
+        lane.write_text(
+            f'#!/bin/bash\necho "lane $*" >> {log}\n[[ " $* " != *" --no-local "* ]] || exit 75\n'
+        )
     lane.chmod(0o755)
     env = {
         **{
@@ -763,6 +814,17 @@ def test_checks_sh_does_not_run_the_fast_lane_here_in_a_run_when_the_launcher_co
     assert [c for c in calls if c.startswith("lane ") and "-m not slow" in c] == [fast, fast]
     assert not [c for c in calls if "-m not slow" in c and "-m pytest" in c], "the fast lane ran here"
     assert "fast lane: not run here either" in run.stderr and "running here" not in run.stderr
+
+
+def _assert_fast_lane_recovers_remotely(run, calls, junit):
+    assert run.returncode == 0, run.stderr
+    fast = f"lane --on-demand --no-local --junit {junit}/fast.xml -m not slow"
+    assert [c for c in calls if c.startswith("lane ") and "-m not slow" in c] == [fast, fast]
+    assert "fast lane: not sent to a child action on attempt 1" in run.stderr
+    assert "=== lane verdict: remote success ===" in run.stdout
+    assert (junit / "fast.xml").read_text() == '<testsuite tests="1"/>\n'
+    assert json.loads((junit / "fast.xml.result").read_text()) == {"completed": True, "code": 0}
+    assert not [c for c in calls if "-m pytest" in c]
 
 
 def test_checks_sh_runs_the_fast_lane_here_in_a_run_when_opted_in(tmp_path):
@@ -819,6 +881,35 @@ def test_checks_sh_runs_the_fast_lane_here_after_two_rounds_without_a_run_to_att
     here = [c for c in calls if "-m pytest" in c]
     assert len(here) == 1 and f"-m not slow --junitxml {junit}/fast.xml" in here[0], here
     assert "fast lane: running here, the launcher could not send it to a child action" in run.stderr
+
+
+def test_checks_sh_fails_when_fast_lane_remote_retries_are_exhausted(tmp_path):
+    """In a run, two attempts that sent nothing (exit 75) fail the checks; the lane is not run on this pod."""
+    run, calls, junit = _checks_sh_with_a_launcher_that_cannot_send_the_lane(
+        tmp_path, FLYTE_INTERNAL_EXECUTION_ID="run-1"
+    )
+    fast = f"lane --on-demand --no-local --junit {junit}/fast.xml -m not slow"
+    assert [c for c in calls if c.startswith("lane ") and "-m not slow" in c] == [fast, fast]
+    assert run.returncode == 1
+    assert "fast lane: not run here either: in a run" in run.stderr
+    assert "AGENT_FACTORY_LANE_RUN_HERE=1 runs it here" in run.stderr and "running here" not in run.stderr
+    assert not [c for c in calls if "-m not slow" in c and "-m pytest" in c], "the fast lane ran here"
+    assert not (junit / "fast.xml").exists()
+
+
+def test_checks_sh_fast_lane_recovers_on_the_second_remote_attempt_in_a_run_when_opted_in(tmp_path):
+    run, calls, junit = _run_checks_sh_with_a_launcher_that_sends_the_lane_on_retry(
+        tmp_path,
+        FLYTE_INTERNAL_EXECUTION_ID="run-1",
+        **{_gate_tests.RUN_HERE_ENV: "1"},
+    )
+    _assert_fast_lane_recovers_remotely(run, calls, junit)
+
+
+def test_checks_sh_fast_lane_recovers_on_the_second_remote_attempt_without_a_run(tmp_path):
+    """A transient failure outside a run recovers on the second remote attempt, before any local run."""
+    run, calls, junit = _run_checks_sh_with_a_launcher_that_sends_the_lane_on_retry(tmp_path)
+    _assert_fast_lane_recovers_remotely(run, calls, junit)
 
 
 def test_checks_sh_fails_when_the_fast_lane_fails_in_its_child_action(tmp_path):
@@ -916,6 +1007,7 @@ class LaneProcesses(list[dict[str, Any]]):
     """Each process the gate starts for the head run, as a dict; a launcher exits `launcher_code`."""
 
     launcher_code = 0
+    required_s = 0
     not_run_output = "slow lane: no spot capacity within 0:02:00\n"
     #: What the run-image lookup prints and exits with; its calls are kept apart from the lanes'.
     image_lookup: tuple[int, str] = (0, "DEBUG controller noise\nimage=registry.example/agent:run-image\n")
@@ -934,9 +1026,14 @@ def lane_processes(monkeypatch: pytest.MonkeyPatch) -> LaneProcesses:
         if "-c" in args:
             calls.lookups.append({"args": args, "cwd": cwd, "env": kw.get("env") or {}})
             return calls.image_lookup
-        calls.append({"args": args, "cwd": cwd, "env": kw.get("env") or {}})
+        calls.append({"args": args, "cwd": cwd, "env": kw.get("env") or {}, "timeout": kw.get("timeout")})
         if "flyte_agent_factory._slow_lane" in args:
             junit = args[args.index("--junit") + 1]
+            if calls.required_s and (
+                int(kw["env"]["AGENT_FACTORY_LANE_BUDGET_S"]) <= calls.required_s
+                or kw["timeout"] <= calls.required_s
+            ):
+                return 124, "simulated serial shards exceeded their deadline"
             if calls.launcher_code == _SLOW_NOT_RUN:
                 return _SLOW_NOT_RUN, calls.not_run_output
             code = calls.launcher_code
@@ -950,6 +1047,7 @@ def lane_processes(monkeypatch: pytest.MonkeyPatch) -> LaneProcesses:
     monkeypatch.setattr(_gate_base, "_run", fake)
     # Inside a run, which the image lookup needs; a fresh cache, so each test sees its own lookup.
     monkeypatch.setenv("FLYTE_INTERNAL_EXECUTION_ID", "run-under-test")
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "test-request")
     monkeypatch.setattr(_gate_tests, "_RUN_IMAGES", {})
     return calls
 
@@ -962,7 +1060,9 @@ def test_child_lanes_send_both_lanes_through_the_deployed_launcher(tmp_path, lan
 
     project = _child_lane_project(tmp_path)
 
-    run = _gate_tests._run_head_pytest(project, child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert run is not None and run.cases is not None and {c.name for c in run.cases} == {"fast", "slow"}
     assert len(lane_processes) == 2
@@ -983,7 +1083,9 @@ def test_a_lane_the_launcher_did_not_run_fails_without_running_here_and_says_why
     project = _child_lane_project(tmp_path)
     lane_processes.launcher_code = _SLOW_NOT_RUN
 
-    run = _gate_tests._run_head_pytest(project, child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     # Changed requirement (#209): a run is attached, so a lane the launcher could not run is not run here.
     assert run is not None and run.code == _SLOW_NOT_RUN and run.cases is None and not run.capacity
@@ -1002,7 +1104,9 @@ def test_the_reason_is_the_launchers_own_line_not_the_controller_log_ahead_of_it
         "slow lane: --no-local, so it was not run here (exit 75)\n"
     )
 
-    run = _gate_tests._run_head_pytest(project, child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert run is not None and _local_pytests(lane_processes) == []
     assert run.output.count("child lane not run (slow lane: running locally, cannot attach") == 2
@@ -1023,7 +1127,9 @@ def test_child_lanes_run_on_the_runs_own_image_looked_up_once(tmp_path, lane_pro
     """In the supervisor `FLYTE_INTERNAL_IMAGE` names the plain Flyte image, where most of a suite errors."""
     project = _child_lane_project(tmp_path)
 
-    _gate_tests._run_head_pytest(project, child_lanes=True)
+    _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert len(lane_processes.lookups) == 1
     lookup = lane_processes.lookups[0]
@@ -1037,7 +1143,9 @@ def test_in_a_run_without_its_image_neither_lane_runs_here_and_the_run_says_why(
     project = _child_lane_project(tmp_path)
     lane_processes.image_lookup = (1, "FileNotFoundError: No run context file found\n")
 
-    run = _gate_tests._run_head_pytest(project, child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     # A run is attached: running the suite on this pod is what overran its limits (#209).
     assert run is not None and run.code == _gate_tests._LANE_NOT_RUN and run.cases is None
@@ -1049,7 +1157,9 @@ def test_outside_a_run_both_lanes_run_here_and_say_why(tmp_path, monkeypatch, la
     project = _child_lane_project(tmp_path)
     monkeypatch.delenv("FLYTE_INTERNAL_EXECUTION_ID", raising=False)
 
-    run = _gate_tests._run_head_pytest(project, child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert run is not None and run.code == 0
     assert lane_processes and all("flyte_agent_factory._slow_lane" not in c["args"] for c in lane_processes)
@@ -1061,7 +1171,9 @@ def test_a_launcher_that_reports_pytests_own_result_is_used_as_is(tmp_path, lane
     project = _child_lane_project(tmp_path)
     lane_processes.launcher_code = 1
 
-    run = _gate_tests._run_head_pytest(project, child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert run is not None and run.code == 1
     assert all("flyte_agent_factory._slow_lane" in c["args"] for c in lane_processes)
@@ -1073,7 +1185,9 @@ def test_without_child_lanes_or_their_preconditions_the_lanes_run_here(tmp_path,
         tmp_path, lock=missing != "lock", tests=missing != "tests", slow=missing != "slow"
     )
 
-    _gate_tests._run_head_pytest(project, child_lanes=True)
+    _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert lane_processes and all("flyte_agent_factory._slow_lane" not in c["args"] for c in lane_processes)
 
@@ -1094,7 +1208,7 @@ def test_head_pytest_passes_child_lanes_on(tmp_path, monkeypatch):
         lambda project, child_lanes=False, work=None: seen.append(child_lanes),
     )
 
-    _gate_tests.GateWork(share_pytest=True, child_lanes=True).head_pytest(tmp_path)
+    _gate_tests.GateWork(share_pytest=True, child_lanes=True, request_id="test-request").head_pytest(tmp_path)
 
     assert seen == [True]
 
@@ -1130,16 +1244,18 @@ def test_launcher_infrastructure_failure_fails_the_lane_without_running_it_here(
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     # Changed requirement (#209): with a run attached no lane runs on the session pod, whatever happened.
     assert result is not None and result.cases is None and not result.capacity
-    assert result.code == (code if code not in range(6) else 1)
+    assert result.code == 70 and result.uncertain
     assert _local_pytests(lane_processes) == []
-    assert result.output.count("child lane not run (") == 2
-    assert result.output.count("; not run here either") == 2 and "ran here" not in result.output
+    assert result.output.count("child lane uncertain; not run here either") == 2
+    assert "ran here" not in result.output
     assert output.strip().splitlines()[-1] in result.output
-    # Never PASS and never "no capacity" (127 keeps its own status: the launcher could not start).
+    # Never PASS or report capacity without a valid outcome.
     assert _gate_tests.judge_shared_run(result, result.code).fails
 
 
@@ -1152,12 +1268,15 @@ def test_a_failed_upload_fails_the_lane_without_running_it_here(tmp_path, monkey
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and result.code == 74 and result.cases is None and not result.capacity
+    assert result is not None and result.code == 70 and result.cases is None and not result.capacity
     assert _local_pytests(lane_processes) == []
-    assert "(exit 74: slow lane: upload failed: connection reset" in result.output
-    assert result.output.count("; not run here either") == 2
+    assert result.uncertain and "slow lane: upload failed: connection reset" in result.output
+    assert result.output.count("child lane uncertain; not run here either") == 2
+    assert "exit 74: slow lane: upload failed: connection reset; missing pytest completion" in result.output
 
 
 def test_a_launcher_that_exits_1_without_a_completion_file_fails_the_lane_without_running_it_here(
@@ -1171,25 +1290,37 @@ def test_a_launcher_that_exits_1_without_a_completion_file_fails_the_lane_withou
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and result.code == 1 and result.cases is None and not result.capacity
+    assert (
+        result is not None
+        and result.code == 70
+        and result.uncertain
+        and result.cases is None
+        and not result.capacity
+    )
     assert _local_pytests(lane_processes) == []
-    assert "missing pytest completion" in result.output and "not run here either" in result.output
+    assert "child lane uncertain" in result.output and "missing pytest completion" in result.output
+    assert "not run here either" in result.output
 
 
-def test_launcher_os_error_fails_the_lane_without_running_it_here(tmp_path, monkeypatch, lane_processes):
+def test_launcher_start_failure_fails_the_lane_without_running_it_here(tmp_path, monkeypatch, lane_processes):
     fake_run = _gate_base._run
 
     def run(args, cwd, **kw):
         if "flyte_agent_factory._slow_lane" in args:
-            raise PermissionError("launcher cannot execute")
+            raise _gate_base.StartFailure("launcher cannot execute")
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and result.code == 127 and result.cases is None
+    # Popen failed, so no launcher and no child: the launcher's own code, not uncertain, and not run here.
+    assert result is not None and result.code == 127 and result.cases is None and not result.uncertain
     assert _local_pytests(lane_processes) == []
     assert "launcher cannot execute" in result.output and "not run here either" in result.output
 
@@ -1207,9 +1338,11 @@ def test_launcher_without_pytest_evidence_fails_the_lane_without_running_it_here
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and result.code == 1 and result.cases is None
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
     assert _local_pytests(lane_processes) == []
     assert "not run here either" in result.output
 
@@ -1232,7 +1365,9 @@ def test_child_pytest_results_and_junit_are_preserved(tmp_path, monkeypatch, lan
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == code
     assert result.cases is not None and len(result.cases) == 2
@@ -1251,7 +1386,9 @@ def test_a_failed_launchers_partial_report_is_not_evidence(tmp_path, monkeypatch
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == 70 and result.cases is None
     assert _local_pytests(lane_processes) == []
@@ -1271,7 +1408,9 @@ def test_child_lane_with_no_selected_tests_preserves_empty_junit(tmp_path, monke
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == 5 and result.cases == []
     assert not lane_processes
@@ -1295,7 +1434,9 @@ def test_completed_child_without_junit_keeps_pytest_code(
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == code and result.cases is None
     assert not lane_processes
@@ -1332,11 +1473,14 @@ def test_invalid_child_completion_fails_the_lane_even_with_junit(
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and result.code == 1 and result.cases is None
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
     assert _local_pytests(lane_processes) == []
-    assert "invalid pytest completion" in result.output and "not run here either" in result.output
+    assert "child lane uncertain" in result.output and "invalid pytest completion" in result.output
+    assert "not run here either" in result.output
 
 
 @pytest.mark.parametrize(
@@ -1353,7 +1497,9 @@ def test_completed_child_code5_aggregation(tmp_path, monkeypatch, lane_processes
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == expected and result.cases is None
     assert not lane_processes
@@ -1385,7 +1531,9 @@ def test_real_pytest_failure_without_junit_is_not_rerun(tmp_path, monkeypatch, l
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == 1 and result.cases is None
     assert "1 failed" in result.output and "ran here" not in result.output
@@ -1401,7 +1549,7 @@ _CAPACITY_REASON = "no capacity: 2 of 5 shards (2 CPUs) not placed within 2m spo
 
 @pytest.fixture
 def no_capacity_lanes(monkeypatch: pytest.MonkeyPatch, lane_processes: LaneProcesses) -> LaneProcesses:
-    """Launchers exit 69 with a `.capacity` reason and no result; `lane_processes.full` names the lanes."""
+    """Launchers report capacity outcomes; `lane_processes.full` names the lanes."""
     lane_processes.full = {"not slow", "slow"}
     fake = _gate_base._run
 
@@ -1410,8 +1558,11 @@ def no_capacity_lanes(monkeypatch: pytest.MonkeyPatch, lane_processes: LaneProce
             lane = args[args.index("-m", 4) + 1] if "-m" in args[4:] else "slow"
             if lane in lane_processes.full:
                 lane_processes.append({"args": args, "cwd": cwd, "env": kw.get("env") or {}})
-                junit = args[args.index("--junit") + 1]
-                Path(junit + ".capacity").write_text(_CAPACITY_REASON + "\n")
+                Path(args[args.index("--result") + 1]).write_text(
+                    json.dumps(
+                        {"completed": False, "outcome": "capacity", "code": 69, "reason": _CAPACITY_REASON}
+                    )
+                )
                 return _LANE_NO_CAPACITY, "slow lane: gave up\n"
         return fake(args, cwd, **kw)
 
@@ -1424,7 +1575,9 @@ def _local_pytests(calls: LaneProcesses) -> list[dict[str, Any]]:
 
 
 def test_a_lane_without_capacity_is_not_run_here(tmp_path, no_capacity_lanes):
-    run = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert run is not None and _local_pytests(no_capacity_lanes) == []
     assert len(no_capacity_lanes) == 2
@@ -1435,7 +1588,9 @@ def test_a_lane_without_capacity_is_not_run_here(tmp_path, no_capacity_lanes):
 def test_only_the_lane_without_capacity_is_missing_from_the_run(tmp_path, no_capacity_lanes):
     no_capacity_lanes.full = {"slow"}
 
-    run = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert run is not None and _local_pytests(no_capacity_lanes) == []
     assert _CAPACITY_REASON in run.capacity and run.code == 0
@@ -1445,46 +1600,74 @@ def test_a_real_failure_in_the_other_lane_is_still_a_failure(tmp_path, no_capaci
     no_capacity_lanes.full = {"slow"}
     no_capacity_lanes.launcher_code = 1
 
-    run = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert run is not None and run.code == 1 and run.capacity
     assert _gate_tests.judge_shared_run(run, run.code) is _gate_base.Status.FAIL
 
 
-def test_exit_69_without_a_reason_file_is_still_no_capacity(tmp_path, monkeypatch, lane_processes):
+def test_exit_69_without_a_result_is_uncertain(tmp_path, monkeypatch, lane_processes):
     fake = _gate_base._run
 
     def run(args, cwd, **kw):
         if "flyte_agent_factory._slow_lane" in args:
-            return _LANE_NO_CAPACITY, ""
+            return 70, "launcher failed"
         return fake(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and "exited 69" in result.capacity and _local_pytests(lane_processes) == []
+    assert result is not None and result.code == 70 and result.uncertain and not result.capacity
+    assert _local_pytests(lane_processes) == []
 
 
-def test_a_reason_file_without_a_result_is_no_capacity_whatever_the_exit(
-    tmp_path, monkeypatch, lane_processes
-):
+def test_a_reason_file_without_a_result_is_uncertain(tmp_path, monkeypatch, lane_processes):
     fake = _gate_base._run
 
     def run(args, cwd, **kw):
         if "flyte_agent_factory._slow_lane" in args:
-            Path(args[args.index("--junit") + 1] + ".capacity").write_text("no capacity: none\n")
-            return 1, "killed\n"
+            Path(args[args.index("--junit") + 1] + ".capacity").write_text("")
+            return 70, "launcher failed\n"
         return fake(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and "no capacity: none" in result.capacity
+    assert result is not None and result.code == 70 and result.uncertain and not result.capacity
+    assert _local_pytests(lane_processes) == []
+
+
+@pytest.mark.parametrize("reason", [None, "", "   "])
+def test_capacity_record_without_reason_is_uncertain(tmp_path, monkeypatch, lane_processes, reason):
+    fake = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            Path(args[args.index("--result") + 1]).write_text(
+                json.dumps({"completed": False, "outcome": "capacity", "code": 69, "reason": reason})
+            )
+            return 69, "launcher reported capacity without a reason"
+        return fake(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.uncertain and not result.capacity
     assert _local_pytests(lane_processes) == []
 
 
 def test_the_launcher_gets_a_wall_budget_below_the_test_timeout(tmp_path, lane_processes):
-    _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     budgets = {c["env"]["AGENT_FACTORY_LANE_BUDGET_S"] for c in lane_processes}
     assert budgets == {str(_gate_base.TEST_TIMEOUT - 100)} and _gate_base.TEST_TIMEOUT == 1200
@@ -1570,7 +1753,7 @@ def test_pr_005_and_eng_004_report_no_capacity_and_it_blocks(workspace, pytest_r
 
 
 def test_gate_work_exposes_the_capacity_of_its_head_run(tmp_path, lane_processes, monkeypatch):
-    work = _gate_tests.GateWork(share_pytest=True, child_lanes=True)
+    work = _gate_tests.GateWork(share_pytest=True, child_lanes=True, request_id="test-request")
     monkeypatch.setattr(
         _gate_tests,
         "_run_head_pytest",
@@ -1595,7 +1778,9 @@ def test_a_lane_whose_change_ran_out_is_a_failure_and_is_not_run_here(tmp_path, 
         return fake(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == 1 and not result.capacity
     assert f"child lane failed: {reason}; not run here either" in result.output
@@ -1618,7 +1803,9 @@ def test_a_lane_whose_change_ran_out_of_memory_is_a_failure_and_is_not_run_here(
         return fake(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == 1 and not result.capacity
     assert f"child lane failed: {reason}; not run here either" in result.output
@@ -1644,7 +1831,9 @@ async def test_a_lane_that_ran_out_beside_a_capacity_file_makes_the_checks_a_fai
         f"echo '{record}' > \"$AGENT_FACTORY_PYTEST_JUNIT_DIR/slow.xml.result\"; exit 1\n",
     )
 
-    problem = await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    problem = await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
 
     assert not isinstance(problem, _capacity.ChecksNoCapacity) and "failed with exit code 1" in problem
 
@@ -1658,7 +1847,9 @@ async def test_a_lane_that_completed_with_failures_but_no_junit_makes_the_checks
         "exit 1\n",
     )
 
-    problem = await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    problem = await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
 
     assert not isinstance(problem, _capacity.ChecksNoCapacity) and "failed with exit code 1" in problem
 
@@ -1673,7 +1864,9 @@ async def test_a_passing_lane_beside_a_lane_with_no_capacity_is_still_capacity(t
         f"echo '{passed}' > \"$AGENT_FACTORY_PYTEST_JUNIT_DIR/fast.xml.result\"; exit 1\n",
     )
 
-    problem = await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    problem = await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
 
     assert isinstance(problem, _capacity.ChecksNoCapacity)
     assert problem.capacity == f"slow lane: {_CAPACITY_REASON}"
@@ -1688,7 +1881,9 @@ async def test_a_failing_checks_script_that_left_a_capacity_file_is_no_capacity(
         f'echo "{_CAPACITY_REASON}" > "$AGENT_FACTORY_PYTEST_JUNIT_DIR/slow.xml.capacity"; exit 1\n'
     )
 
-    problem = await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    problem = await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
     capacity = getattr(problem, "capacity", "")
 
     assert capacity == f"slow lane: {_CAPACITY_REASON}"
@@ -1707,7 +1902,9 @@ async def test_a_lane_that_ran_and_failed_beside_a_capacity_file_is_an_ordinary_
         f"echo '{failing}' > \"$AGENT_FACTORY_PYTEST_JUNIT_DIR/fast.xml\"; exit 1\n"
     )
 
-    problem = await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    problem = await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
 
     assert getattr(problem, "capacity", "") == "" and "failed with exit code 1" in problem
 
@@ -1719,7 +1916,9 @@ async def test_a_failing_checks_script_without_a_capacity_file_is_an_ordinary_fa
     junit.mkdir()
     checks.write_text("exit 1\n")
 
-    problem = await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    problem = await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
     capacity = getattr(problem, "capacity", "")
 
     assert capacity == "" and "failed with exit code 1" in problem and "no capacity" not in problem
@@ -1735,15 +1934,26 @@ async def test_a_timed_out_checks_script_with_a_capacity_file_is_no_capacity(tmp
         'echo "no capacity: late" > "$AGENT_FACTORY_PYTEST_JUNIT_DIR/fast.xml.capacity"; sleep 30\n'
     )
 
-    problem = await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    problem = await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
     capacity = getattr(problem, "capacity", "")
 
     assert capacity == "fast lane: no capacity: late" and "timed out" in problem
 
 
-async def test_checks_sh_gets_the_lane_budget_and_the_xdist_worker_count(tmp_path, monkeypatch):
+@pytest.mark.parametrize("elapsed", [0, 5])
+async def test_checks_sh_gets_the_lane_budget_and_the_xdist_worker_count(tmp_path, monkeypatch, elapsed):
     monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
     monkeypatch.setattr(_gate_base, "read_cpu_allowance", lambda: 4)
+    now = [100.0]
+    monkeypatch.setattr(_supervise_support, "time", _budget_clock(now))
+
+    def lookup(*args):
+        now[0] += elapsed
+        return None
+
+    monkeypatch.setattr(_gate_tests, "_run_image", lookup)
     checks = tmp_path / _session_config._checks_rel(_session_config._project_name)
     checks.parent.mkdir(parents=True, exist_ok=True)
     seen = tmp_path / "seen.txt"
@@ -1751,9 +1961,37 @@ async def test_checks_sh_gets_the_lane_budget_and_the_xdist_worker_count(tmp_pat
     junit = tmp_path / "junit"
     junit.mkdir()
 
-    await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
 
-    assert seen.read_text() == f"{_supervise_support._CHECKS_TIMEOUT_S - 120} 4\n"
+    assert seen.read_text() == f"{_supervise_support._CHECKS_TIMEOUT_S - 120 - elapsed} 4\n"
+
+
+@pytest.mark.parametrize("elapsed", [0.01, 5.2, 779.5])
+async def test_checks_lane_budget_accounts_for_fractional_setup_time(tmp_path, monkeypatch, elapsed):
+    now = [100.0]
+    monkeypatch.setattr(_supervise_support, "time", _budget_clock(now))
+
+    def lookup(*args):
+        now[0] += elapsed
+        return None
+
+    monkeypatch.setattr(_gate_tests, "_run_image", lookup)
+    checks = tmp_path / _session_config._checks_rel(_session_config._project_name)
+    checks.parent.mkdir(parents=True, exist_ok=True)
+    seen = tmp_path / "budget"
+    checks.write_text(f'echo "$AGENT_FACTORY_LANE_BUDGET_S" > {seen}')
+    junit = tmp_path / "junit"
+    junit.mkdir()
+
+    await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
+
+    budget = int(seen.read_text())
+    remaining = _supervise_support._CHECKS_TIMEOUT_S - elapsed
+    assert remaining - 120 <= budget < remaining - 119
 
 
 def test_the_pre_review_row_mentions_no_capacity():
@@ -1767,12 +2005,23 @@ def test_a_capacity_reason_names_its_lane_and_says_no_capacity_once(tmp_path, mo
 
     def run(args, cwd, **kw):
         if "flyte_agent_factory._slow_lane" in args and "not slow" in args:
-            Path(args[args.index("--junit") + 1] + ".capacity").write_text("no capacity: 1 of 1 shards\n")
+            Path(args[args.index("--result") + 1]).write_text(
+                json.dumps(
+                    {
+                        "completed": False,
+                        "outcome": "capacity",
+                        "code": 69,
+                        "reason": "no capacity: 1 of 1 shards",
+                    }
+                )
+            )
             return 69, ""
         return fake(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.capacity == "fast lane: no capacity: 1 of 1 shards"
     assert _capacity.explain(result.capacity).count("no capacity") == 1
@@ -1796,7 +2045,9 @@ def test_a_lane_whose_children_could_not_set_up_fails_says_so_and_is_not_run_her
         return fake(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code != 0 and not result.capacity
     assert _local_pytests(lane_processes) == []
@@ -1816,9 +2067,15 @@ def test_the_reason_a_lane_ran_here_is_not_the_launchers_plan(tmp_path, monkeypa
         return fake(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and "exit 74: slow lane: the tree could not be uploaded" in result.output
+    assert result is not None and "slow lane: the tree could not be uploaded" in result.output
+    assert (
+        "exit 74: slow lane: the tree could not be uploaded (timeout); missing pytest completion"
+        in result.output
+    )
 
 
 async def test_checks_sh_lanes_get_the_runs_own_image(tmp_path, monkeypatch):
@@ -1833,7 +2090,9 @@ async def test_checks_sh_lanes_get_the_runs_own_image(tmp_path, monkeypatch):
     junit = tmp_path / "junit"
     junit.mkdir()
 
-    await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
 
     # The lanes get it through the launcher (#202), which the child is started from.
     assert seen.read_text().strip() == str(junit / "lane" / "test-lane")
@@ -1851,7 +2110,9 @@ async def test_checks_sh_lanes_do_not_run_here_when_the_runs_image_cannot_be_loo
     junit = tmp_path / "junit"
     junit.mkdir()
 
-    await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
 
     # No child is offered the plain image (its setup fails there), and a run is attached: the lane is not
     # run here either (#209), and says so.
@@ -1860,31 +2121,62 @@ async def test_checks_sh_lanes_do_not_run_here_when_the_runs_image_cannot_be_loo
     assert "could not be looked up, so this lane is not run in a child action, nor here" in said
 
 
-# Opting back into running a lane here (`RUN_HERE_ENV`): what every lane the launcher could not run did before
-# a run's lanes stopped falling back to its pod. The default, tested above, runs none of them here.
+# Opting into local execution permits fallback only when no child could have been launched.
 @pytest.fixture
 def run_here(monkeypatch):
     monkeypatch.setenv(_gate_tests.RUN_HERE_ENV, "1")
 
 
-def test_a_lane_the_launcher_did_not_run_runs_here_and_says_why(run_here, tmp_path, lane_processes):
+def test_unreported_lane_does_not_run_here_even_when_opted_in(
+    run_here, tmp_path, monkeypatch, lane_processes
+):
+    """An attempt that may have submitted (exit 1, no record) is not cleared by a later exit 75.
+
+    Owner direction 2026-12-06: fail-closed where a child may still be running: the first attempt ran, so a
+    child may exist, even though the second sent nothing.
+    """
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            if calls[lane] == 1:
+                return 1, "launcher stopped after submitting\n"
+            return _SLOW_NOT_RUN, "slow lane: no spot capacity\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+    assert result.output.count("child lane uncertain; not run here either") == 2
+    assert "ran here" not in result.output
+
+
+def test_exit_75_on_both_attempts_runs_the_lane_here_when_opted_in(run_here, tmp_path, lane_processes):
+    """Exit 75 with no record or capacity reason is `_slow_lane.main` before any upload or submit."""
     project = _child_lane_project(tmp_path)
     lane_processes.launcher_code = _SLOW_NOT_RUN
-
-    run = _gate_tests._run_head_pytest(project, child_lanes=True)
-
+    run = _gate_tests._run_head_pytest(project, child_lanes=True, work=_gate_tests.GateWork(request_id="r"))
     assert run is not None and run.code == 0 and run.cases is not None and len(run.cases) == 2
-    local = [c["args"] for c in lane_processes if "flyte_agent_factory._slow_lane" not in c["args"]]
-    assert len(local) == 2 and all(a[1:3] == ["-m", "pytest"] for a in local)
-    assert run.output.count("child lane not run (") == 2 and "no spot capacity" in run.output
+    assert not run.uncertain and run.output.count("ran here") == 2
 
 
 def test_without_the_runs_image_both_lanes_run_here_and_say_why(run_here, tmp_path, lane_processes):
     project = _child_lane_project(tmp_path)
     lane_processes.image_lookup = (1, "FileNotFoundError: No run context file found\n")
 
-    run = _gate_tests._run_head_pytest(project, child_lanes=True)
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
+    # No image means no launcher was offered a child: opted in, the lanes run here and say why.
     assert run is not None and run.code == 0
     assert lane_processes and all("flyte_agent_factory._slow_lane" not in c["args"] for c in lane_processes)
     assert "child lanes not used (the run's image could not be looked up)" in run.output
@@ -1903,7 +2195,7 @@ def test_without_the_runs_image_both_lanes_run_here_and_say_why(run_here, tmp_pa
         (0, "launcher exited without reporting\n"),
     ],
 )
-def test_launcher_infrastructure_failure_runs_local_pytest(
+def test_unreported_launcher_failure_does_not_run_here_even_when_opted_in(
     run_here, tmp_path, monkeypatch, lane_processes, code, output
 ):
     fake_run = _gate_base._run
@@ -1914,33 +2206,45 @@ def test_launcher_infrastructure_failure_runs_local_pytest(
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and result.code == 0
-    assert result.cases is not None and {case.name for case in result.cases} == {"fast", "slow"}
-    assert len(lane_processes) == 2
-    assert result.output.count("child lane not run (") == 2
+    assert result is not None and result.code == 70
+    assert result.uncertain and result.cases is None
+    assert _local_pytests(lane_processes) == []
+    assert result.output.count("child lane uncertain; not run here either") == 2
     assert output.strip().splitlines()[-1] in result.output
 
 
-def test_launcher_os_error_runs_local_pytest(run_here, tmp_path, monkeypatch, lane_processes):
+def test_launcher_os_error_runs_local_pytest_start_failure(run_here, tmp_path, monkeypatch, lane_processes):
+    """A launcher that cannot even start launched no child, so the opted-in lane runs here."""
     fake_run = _gate_base._run
+    started = []
 
     def run(args, cwd, **kw):
         if "flyte_agent_factory._slow_lane" in args:
-            raise PermissionError("launcher cannot execute")
+            started.append(args[args.index("-m", 4) + 1])
+            raise _gate_base.StartFailure("launcher cannot execute")
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == 0 and result.cases is not None
     assert len(lane_processes) == 2
+    assert not result.uncertain
+    # Each lane tried its launcher twice before it fell back.
+    assert sorted(started) == ["not slow"] * 2 + ["slow"] * 2
     assert "launcher cannot execute" in result.output
 
 
 @pytest.mark.parametrize("report", ["", "<broken", "<testsuites/>"])
-def test_launcher_without_pytest_evidence_runs_here(run_here, tmp_path, monkeypatch, lane_processes, report):
+def test_missing_pytest_evidence_does_not_run_here_even_when_opted_in(
+    run_here, tmp_path, monkeypatch, lane_processes, report
+):
     fake_run = _gate_base._run
 
     def run(args, cwd, **kw):
@@ -1950,15 +2254,16 @@ def test_launcher_without_pytest_evidence_runs_here(run_here, tmp_path, monkeypa
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and result.code == 0
-    assert result.cases is not None and {case.name for case in result.cases} == {"fast", "slow"}
-    assert len(lane_processes) == 2
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert _local_pytests(lane_processes) == []
 
 
 @pytest.mark.parametrize("code", [0, 1, 5])
-def test_local_fallback_uses_only_its_own_result_and_report(
+def test_local_fallback_uses_only_its_own_result_and_report_start_failure(
     run_here, tmp_path, monkeypatch, lane_processes, code
 ):
     fake_run = _gate_base._run
@@ -1966,13 +2271,15 @@ def test_local_fallback_uses_only_its_own_result_and_report(
     def run(args, cwd, **kw):
         if "flyte_agent_factory._slow_lane" in args:
             _junit_for(args[args.index("--junit") + 1], "stale child")
-            return 70, "launcher infrastructure failed\n"
+            raise _gate_base.StartFailure("launcher infrastructure failed")
         if "pytest" in args:
             return code, "local pytest output\n"
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
     assert result is not None and result.code == code
     assert result.cases is None
@@ -1996,7 +2303,7 @@ def test_local_fallback_uses_only_its_own_result_and_report(
         '{"completed": true, "code": -1}',
     ],
 )
-def test_invalid_child_completion_falls_back_even_with_junit(
+def test_invalid_child_completion_does_not_fall_back_even_when_opted_in(
     run_here, tmp_path, monkeypatch, lane_processes, record
 ):
     fake_run = _gate_base._run
@@ -2009,12 +2316,13 @@ def test_invalid_child_completion_falls_back_even_with_junit(
         return fake_run(args, cwd, **kw)
 
     monkeypatch.setattr(_gate_base, "_run", run)
-    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
 
-    assert result is not None and result.code == 0
-    assert result.cases is not None and {c.name for c in result.cases} == {"fast", "slow"}
-    assert len(lane_processes) == 2
-    assert "invalid pytest completion" in result.output
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert _local_pytests(lane_processes) == []
+    assert "child lane uncertain" in result.output and "invalid pytest completion" in result.output
 
 
 async def test_checks_sh_keeps_its_image_when_the_runs_cannot_be_looked_up(tmp_path, monkeypatch, run_here):
@@ -2028,7 +2336,9 @@ async def test_checks_sh_keeps_its_image_when_the_runs_cannot_be_looked_up(tmp_p
     junit = tmp_path / "junit"
     junit.mkdir()
 
-    await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
 
     # No child is offered the plain image (its setup fails there); the lane runs here, and says so.
     said = seen.read_text()
@@ -2038,7 +2348,7 @@ async def test_checks_sh_keeps_its_image_when_the_runs_cannot_be_looked_up(tmp_p
 
 def test_the_runs_image_is_looked_up_once_for_checks_and_gate(tmp_path, lane_processes):
     project = _child_lane_project(tmp_path)
-    work = _gate_tests.GateWork(share_pytest=True, child_lanes=True)
+    work = _gate_tests.GateWork(share_pytest=True, child_lanes=True, request_id="test-request")
 
     assert work.run_image(project, {}) == "registry.example/agent:run-image"
     work.head_pytest(project)
@@ -2047,3 +2357,1285 @@ def test_the_runs_image_is_looked_up_once_for_checks_and_gate(tmp_path, lane_pro
     assert [c["env"]["FLYTE_INTERNAL_IMAGE"] for c in lane_processes] == [
         "registry.example/agent:run-image"
     ] * 2
+
+
+def test_capped_child_lanes_have_time_for_serial_shards(tmp_path, monkeypatch, lane_processes):
+    monkeypatch.setenv("AGENT_FACTORY_LANE_CONCURRENCY", "1")
+    project = _child_lane_project(tmp_path)
+    (project / "tests/test_one.py").write_text("def test_one(): pass\n")
+    (project / "tests/lane_durations.json").write_text(
+        json.dumps({"not slow": {"tests/test_one.py": 1800}, "slow": {"tests/test_one.py": 1200}})
+    )
+    lane_processes.required_s = 3000
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert run is not None and run.code == 0
+    for call in lane_processes:
+        budget = int(call["env"]["AGENT_FACTORY_LANE_BUDGET_S"])
+        # The fake backend completes 3000 seconds of serial work without waiting on wall time.
+        assert 3000 < budget < call["timeout"]
+
+
+async def test_capped_pre_review_scales_parent_and_launcher_together(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_LANE_CONCURRENCY", "1")
+    monkeypatch.setattr(_supervise_support, "time", _budget_clock([100.0]))
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_one.py").write_text("def test_one(): pass\n")
+    (tests / "lane_durations.json").write_text(
+        json.dumps({"not slow": {"tests/test_one.py": 1800}, "slow": {"tests/test_one.py": 1200}})
+    )
+    checks = tmp_path / "checks.sh"
+    checks.write_text('echo "$AGENT_FACTORY_LANE_BUDGET_S" > budget\n')
+    junit = tmp_path / "junit"
+    junit.mkdir()
+    timeline = _timeline._Timeline()
+    assert (
+        await _supervise_support._run_declared_checks(
+            tmp_path, timeline, junit, script="checks.sh", request_id="test-request"
+        )
+        == ""
+    )
+    budget = int((tmp_path / "budget").read_text())
+    assert budget >= 3000
+    assert timeline._activity is not None
+    assert f"{budget + 120}s limit" in timeline._activity
+
+
+def test_launcher_that_cannot_start_can_run_locally(run_here, tmp_path, lane_processes, monkeypatch):
+    """Opted in, a lane whose launcher never started runs here once its one retry has also not started."""
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            assert kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"] == "test-request"
+            raise _gate_base.StartFailure("launcher cannot start")
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert result is not None and result.code == 0 and result.cases is not None
+    assert {case.name for case in result.cases} == {"fast", "slow"}
+    assert not result.capacity and not result.uncertain
+    assert len(_local_pytests(lane_processes)) == 2
+    assert calls == {"not slow": 2, "slow": 2}
+    assert "ran here" in result.output
+
+
+def test_launcher_record_write_failure_never_runs_tests_locally(tmp_path, lane_processes, monkeypatch):
+    project = _child_lane_project(tmp_path)
+    (project / "tests/test_new.py").write_text("def test_new():\n    assert True\n")
+    monkeypatch.setenv(_gate_tests.RUN_HERE_ENV, "1")
+    fake_run = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            return 1, "RuntimeError: record write failed; child may still run\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    work = _gate_tests.GateWork(share_pytest=True, child_lanes=True, request_id="test-request")
+    code, output = _gate_tests.fail_to_pass(
+        project, ".", "", ["tests/test_new.py"], "", "", "", start=project, layout="root", work=work
+    )
+    assert code == 1
+    assert "child lane uncertain" in output and "record write failed" in output
+    assert _local_pytests(lane_processes) == []
+
+
+def test_uncertain_launcher_never_runs_here_even_without_result(tmp_path, lane_processes, monkeypatch):
+    project = _child_lane_project(tmp_path)
+    lane_processes.launcher_code = 76
+    monkeypatch.setenv(_gate_tests.RUN_HERE_ENV, "1")
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert run is not None and run.code == 70 and not run.capacity
+    assert _local_pytests(lane_processes) == []
+    assert _gate_tests.judge_shared_run(run, run.code) is _gate_base.Status.FAIL
+
+
+@pytest.mark.parametrize("code", [-9, -15, 137, 143])
+@pytest.mark.parametrize("record", [None, "{", '{"completed": true, "code": 70}'])
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_signalled_launcher_without_valid_completion_never_runs_here(
+    tmp_path, monkeypatch, lane_processes, code, record, opt_in
+):
+    if opt_in:
+        monkeypatch.setenv(_gate_tests.RUN_HERE_ENV, "1")
+    else:
+        monkeypatch.delenv(_gate_tests.RUN_HERE_ENV, raising=False)
+    fake_run = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            if record is not None:
+                Path(args[args.index("--result") + 1]).write_text(record)
+            Path(args[args.index("--junit") + 1] + ".capacity").write_text("stale capacity")
+            return code, "launcher interrupted\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and not result.capacity
+    assert _gate_tests.judge_shared_run(result, result.code) is _gate_base.Status.FAIL
+    assert _local_pytests(lane_processes) == []
+    assert "not run here" in result.output and "launcher interrupted" in result.output
+
+
+def test_signalled_lane_fails_when_other_lane_completes(run_here, tmp_path, monkeypatch, lane_processes):
+    fake_run = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            if "not slow" in args:
+                return -9, "launcher killed\n"
+            Path(args[args.index("--result") + 1]).write_text('{"completed": true, "code": 0}')
+            return 0, "completed\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and not result.capacity
+    assert _local_pytests(lane_processes) == []
+    assert _gate_tests.judge_shared_run(result, result.code) is _gate_base.Status.FAIL
+
+
+@pytest.mark.parametrize("capacity_reason", [False, True])
+def test_timed_out_launcher_never_runs_here(run_here, tmp_path, monkeypatch, lane_processes, capacity_reason):
+    fake_run = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            if capacity_reason:
+                Path(args[args.index("--junit") + 1] + ".capacity").write_text("no spot capacity")
+            return 124, "command timed out after 1200 seconds\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.uncertain and not result.capacity
+    assert _local_pytests(lane_processes) == []
+    assert "command timed out after 1200 seconds" in result.output
+    assert "not run here" in result.output
+
+
+@pytest.mark.parametrize("launcher_code", [-9, 124, 76, 143])
+@pytest.mark.parametrize("cases", [None, "other", "failed"])
+def test_fail_to_pass_does_not_rerun_uncertain_changed_tests(
+    tmp_path, monkeypatch, lane_processes, launcher_code, cases
+):
+    project = _child_lane_project(tmp_path)
+    (project / "tests/test_new.py").write_text("def test_new():\n    assert True\n")
+    fake_run = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            if cases is not None:
+                classname = "other" if cases == "other" else "tests.test_new"
+                failure = '<failure message="failed"/>' if cases == "failed" else ""
+                Path(args[args.index("--junit") + 1]).write_text(
+                    f'<testsuite><testcase classname="{classname}" name="test_new">{failure}'
+                    "</testcase></testsuite>"
+                )
+            return launcher_code, "launcher interrupted\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    work = _gate_tests.GateWork(share_pytest=True, child_lanes=True, request_id="test-request")
+    code, output = _gate_tests.fail_to_pass(
+        project, ".", "", ["tests/test_new.py"], "", "", "", start=project, layout="root", work=work
+    )
+
+    assert code == 1
+    assert "child lane uncertain" in output and "launcher interrupted" in output
+    assert _local_pytests(lane_processes) == []
+
+
+@pytest.mark.parametrize("launcher_code", [0, 76])
+@pytest.mark.parametrize("opt_in", [False, True])
+def test_fail_to_pass_does_not_rerun_recorded_uncertain_lane(
+    tmp_path, monkeypatch, lane_processes, launcher_code, opt_in
+):
+    project = _child_lane_project(tmp_path)
+    (project / "tests/test_new.py").write_text("def test_new():\n    assert True\n")
+    if opt_in:
+        monkeypatch.setenv(_gate_tests.RUN_HERE_ENV, "1")
+    else:
+        monkeypatch.delenv(_gate_tests.RUN_HERE_ENV, raising=False)
+    fake_run = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            result = Path(args[args.index("--result") + 1])
+            _slow_lane._settle_lane(
+                [_slow_lane.ShardEnd(1, problem="uncertain", tail="child may still be running")],
+                [["tests/test_new.py"]],
+                None,
+                result,
+                _slow_lane.Knobs(2, 1, 300, 1100),
+            )
+            return launcher_code, "launcher output\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    work = _gate_tests.GateWork(share_pytest=True, child_lanes=True, request_id="test-request")
+    code, output = _gate_tests.fail_to_pass(
+        project, ".", "", ["tests/test_new.py"], "", "", "", start=project, layout="root", work=work
+    )
+
+    assert code == 1
+    assert "child may still be running" in output
+    assert _local_pytests(lane_processes) == []
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"completed": False, "outcome": outcome, "code": code}
+        for outcome in ("uncertain", "ran out", "out of memory", "setup", "upload", "capacity")
+        for code in (None, True, 0, 5, 69, 99)
+        if not (outcome == "capacity" and code == 69 and type(code) is int)
+    ]
+    + [
+        {"completed": False, "outcome": outcome}
+        for outcome in ("uncertain", "ran out", "out of memory", "setup", "upload", "capacity")
+    ],
+)
+def test_invalid_noncompletion_beside_passing_lane_fails_closed(
+    tmp_path, monkeypatch, lane_processes, record
+):
+    monkeypatch.setenv(_gate_tests.RUN_HERE_ENV, "1")
+    fake = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args and args[-1] == "slow":
+            Path(args[args.index("--result") + 1]).write_text(json.dumps(record))
+            _junit_for(args[args.index("--junit") + 1], "untrusted")
+            return 0, "malformed result"
+        return fake(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert result is not None and result.code != 0 and result.uncertain and result.cases is None
+    assert _local_pytests(lane_processes) == []
+    assert _gate_tests.judge_shared_run(result, result.code) is _gate_base.Status.FAIL
+
+
+def test_post_start_oserror_is_uncertain_beside_passing_lane(tmp_path, monkeypatch, lane_processes):
+    monkeypatch.setenv(_gate_tests.RUN_HERE_ENV, "1")
+    fake = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args and args[-1] == "slow":
+            _junit_for(args[args.index("--junit") + 1], "untrusted")
+            raise OSError("output read failed after start")
+        return fake(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert result is not None and result.code != 0 and result.uncertain and result.cases is None
+    assert _local_pytests(lane_processes) == []
+    assert "output read failed after start" in result.output
+
+
+def test_run_distinguishes_popen_start_failure(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("Popen failed")
+
+    monkeypatch.setattr(subprocess, "Popen", fail)
+    with pytest.raises(_gate_base.StartFailure, match="Popen failed"):
+        _gate_base._run(["launcher"], tmp_path, raise_on_start_error=True)
+    assert _gate_base._run(["launcher"], tmp_path)[0] == 126
+
+
+def test_launcher_os_error_fails_the_lane_without_running_it_here(tmp_path, monkeypatch, lane_processes):
+    fake_run = _gate_base._run
+    launcher_calls = []
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            launcher_calls.append(args[args.index("-m", 4) + 1])
+            raise PermissionError("launcher cannot execute")
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 127 and result.cases is None
+    assert not result.uncertain and not result.capacity
+    assert _local_pytests(lane_processes) == []
+    assert "launcher cannot execute" in result.output and "not run here either" in result.output
+    assert sorted(launcher_calls) == ["not slow"] * 2 + ["slow"] * 2
+
+
+def test_a_lane_the_launcher_did_not_run_runs_here_and_says_why(run_here, tmp_path, lane_processes):
+    project = _child_lane_project(tmp_path)
+    lane_processes.launcher_code = _SLOW_NOT_RUN
+
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert run is not None and run.code == 0 and run.cases is not None and len(run.cases) == 2
+    local = [c["args"] for c in lane_processes if "flyte_agent_factory._slow_lane" not in c["args"]]
+    assert len(local) == 2 and all(a[1:3] == ["-m", "pytest"] for a in local)
+    assert run.output.count("child lane not run (") == 2 and "no spot capacity" in run.output
+
+
+@pytest.mark.parametrize(
+    ("code", "output"),
+    [
+        (1, "No module named flyte_agent_factory._slow_lane\n"),
+        (1, "Traceback (most recent call last):\nModuleNotFoundError: No module named 'dependency'\n"),
+        (1, "No module named pytest\n"),
+        (127, "launcher not found\n"),
+        (124, "command timed out after 1200 seconds\n"),
+        (-9, "launcher killed\n"),
+        (70, "launcher setup failed\n"),
+        (0, "launcher exited without reporting\n"),
+    ],
+)
+def test_launcher_infrastructure_failure_runs_local_pytest(
+    run_here, tmp_path, monkeypatch, lane_processes, code, output
+):
+    """Owner direction 2026-12-06: fail-closed where a child may still be running.
+
+    This launcher ran, so a child may exist.
+    """
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            return code, output
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert not result.capacity
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+    assert result.output.count("child lane uncertain; not run here either") == 2
+    assert "ran here" not in result.output
+    assert output.strip().splitlines()[-1] in result.output
+
+
+def test_launcher_os_error_runs_local_pytest(run_here, tmp_path, monkeypatch, lane_processes):
+    fake_run = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            raise PermissionError("launcher cannot execute")
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 0 and result.cases is not None
+    assert len(lane_processes) == 2
+    assert "launcher cannot execute" in result.output
+
+
+@pytest.mark.parametrize("report", ["", "<broken", "<testsuites/>"])
+def test_launcher_without_pytest_evidence_runs_here(run_here, tmp_path, monkeypatch, lane_processes, report):
+    """Owner direction 2026-12-06: fail-closed where a child may still be running.
+
+    This launcher ran, so a child may exist.
+    """
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            Path(args[args.index("--junit") + 1]).write_text(report)
+            return 1, "launcher failed before pytest\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert not result.capacity
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+    assert "missing pytest completion" in result.output
+
+
+@pytest.mark.parametrize("code", [0, 1, 5])
+def test_local_fallback_uses_only_its_own_result_and_report(
+    run_here, tmp_path, monkeypatch, lane_processes, code
+):
+    """Owner direction 2026-12-06: fail-closed where a child may still be running.
+
+    This launcher ran, so a child may exist.
+    """
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            _junit_for(args[args.index("--junit") + 1], "stale child")
+            return 70, "launcher infrastructure failed\n"
+        if "pytest" in args:
+            return code, "local pytest output\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    # The stale child's report is not taken as this run's, and no local pytest stands in for it.
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+    assert "local pytest output" not in result.output and "launcher infrastructure failed" in result.output
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "",
+        "{",
+        "[]",
+        "null",
+        "{}",
+        '{"completed": false, "code": 1}',
+        '{"completed": true}',
+        '{"completed": true, "code": true}',
+        '{"completed": true, "code": "1"}',
+        '{"completed": true, "code": 70}',
+        '{"completed": 1, "code": 1}',
+        '{"completed": true, "code": -1}',
+    ],
+)
+def test_invalid_child_completion_falls_back_even_with_junit(
+    run_here, tmp_path, monkeypatch, lane_processes, record
+):
+    """Owner direction 2026-12-06: fail-closed where a child may still be running.
+
+    This launcher ran, so a child may exist.
+    """
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            Path(args[args.index("--result") + 1]).write_text(record)
+            _junit_for(args[args.index("--junit") + 1], "untrusted")
+            return 1, "launcher stopped\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+    assert "child lane uncertain" in result.output and "invalid pytest completion" in result.output
+
+
+def test_a_lane_not_sent_on_the_first_attempt_recovers_remotely_without_running_here(
+    run_here, tmp_path, lane_processes
+):
+    """Exit 75 on the first attempt only: the second remote attempt passes, and nothing runs here."""
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            assert kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"] == "test-request"
+            if calls[lane] == 1:
+                return _SLOW_NOT_RUN, "slow lane: no spot capacity\n"
+        return fake_run(args, cwd, **kw)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(_gate_base, "_run", run)
+        result = _gate_tests._run_head_pytest(
+            _child_lane_project(tmp_path),
+            child_lanes=True,
+            work=_gate_tests.GateWork(request_id="test-request"),
+        )
+
+    assert result is not None and result.code == 0 and result.cases is not None
+    assert {case.name for case in result.cases} == {"fast", "slow"}
+    assert not result.capacity and not result.uncertain
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+
+
+@pytest.mark.parametrize(
+    ("code", "output"),
+    [
+        (1, "No module named flyte_agent_factory._slow_lane\n"),
+        (1, "Traceback (most recent call last):\nModuleNotFoundError: No module named 'dependency'\n"),
+        (1, "No module named pytest\n"),
+        (127, "launcher not found\n"),
+        (124, "command timed out after 1200 seconds\n"),
+        (-9, "launcher killed\n"),
+        (70, "launcher setup failed\n"),
+        (0, "launcher exited without reporting\n"),
+    ],
+)
+def test_launcher_infrastructure_failure_recovers_on_the_second_remote_attempt(
+    run_here, tmp_path, monkeypatch, lane_processes, code, output
+):
+    """A launcher failure on the first attempt only: the second remote attempt recovers; nothing runs here."""
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            assert kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"] == "test-request"
+            if calls[lane] == 1:
+                return code, output
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert result is not None and result.code == 0 and result.cases is not None
+    assert {case.name for case in result.cases} == {"fast", "slow"}
+    assert not result.capacity and not result.uncertain
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+
+
+def test_launcher_os_error_after_start_recovers_on_the_second_remote_attempt(
+    run_here, tmp_path, monkeypatch, lane_processes
+):
+    """A launcher failure on the first attempt only: the second remote attempt recovers; nothing runs here."""
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            assert kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"] == "test-request"
+            if calls[lane] == 1:
+                raise PermissionError("launcher cannot execute")
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert result is not None and result.code == 0 and result.cases is not None
+    assert {case.name for case in result.cases} == {"fast", "slow"}
+    assert not result.capacity and not result.uncertain
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+
+
+@pytest.mark.parametrize("report", ["", "<broken", "<testsuites/>"])
+def test_launcher_without_pytest_evidence_recovers_on_the_second_remote_attempt(
+    run_here, tmp_path, monkeypatch, lane_processes, report
+):
+    """A launcher failure on the first attempt only: the second remote attempt recovers; nothing runs here."""
+    fake_run = _gate_base._run
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            assert kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"] == "test-request"
+            if calls[lane] == 1:
+                Path(args[args.index("--junit") + 1]).write_text(report)
+                return 1, "launcher failed before pytest\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert result is not None and result.code == 0 and result.cases is not None
+    assert {case.name for case in result.cases} == {"fast", "slow"}
+    assert not result.capacity and not result.uncertain
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+
+
+@pytest.mark.parametrize("code", [0, 1, 5])
+def test_stale_child_report_is_dropped_when_the_second_remote_attempt_recovers(
+    run_here, tmp_path, monkeypatch, lane_processes, code
+):
+    """A launcher failure on the first attempt only: the second remote attempt recovers; nothing runs here."""
+    fake_run = _gate_base._run
+    lane_processes.launcher_code = code
+    calls: dict[str, int] = {}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane] = calls.get(lane, 0) + 1
+            assert kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"] == "test-request"
+            if calls[lane] == 1:
+                _junit_for(args[args.index("--junit") + 1], "stale child")
+                return 70, f"launcher infrastructure failed; local code {code}\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert result is not None and result.code == code and result.cases is not None
+    assert {case.name for case in result.cases} == {"fast", "slow"}
+    assert not result.capacity and not result.uncertain
+    assert _local_pytests(lane_processes) == []
+    assert calls == {"not slow": 2, "slow": 2}
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "",
+        "{",
+        "[]",
+        "null",
+        "{}",
+        '{"completed": false, "code": 1}',
+        '{"completed": true}',
+        '{"completed": true, "code": true}',
+        '{"completed": true, "code": "1"}',
+        '{"completed": true, "code": 70}',
+        '{"completed": 1, "code": 1}',
+        '{"completed": true, "code": -1}',
+    ],
+)
+def test_invalid_child_completion_recovers_on_the_second_remote_attempt(
+    run_here, tmp_path, monkeypatch, lane_processes, record
+):
+    """An invalid completion record recovers by a remote relaunch of the same durable request (which
+    reattaches to or reads its shards by name), not by a local run, and still ends in a pass."""
+    fake_run = _gate_base._run
+
+    launcher_calls = []
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            launcher_calls.append((lane, kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"]))
+            if sum(1 for called, _ in launcher_calls if called == lane) == 1:
+                Path(args[args.index("--result") + 1]).write_text(record)
+                _junit_for(args[args.index("--junit") + 1], "untrusted")
+                return 1, "launcher stopped\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 0 and result.cases is not None
+    assert {case.name for case in result.cases} == {"fast", "slow"}
+    assert "untrusted" not in {case.name for case in result.cases}
+    assert not result.capacity and not result.uncertain
+    assert _local_pytests(lane_processes) == []
+    assert sorted(launcher_calls) == [("not slow", "test-request")] * 2 + [("slow", "test-request")] * 2
+    assert "invalid pytest completion" in result.output
+
+
+@pytest.fixture
+def lane_processes_original(monkeypatch: pytest.MonkeyPatch) -> LaneProcesses:
+    """Fake `_gate_base._run`: launchers and local pytests both write the lane's junit, unless not run."""
+    calls = LaneProcesses()
+    calls.lookups = []
+
+    def fake(args: list[str], cwd: Path, **kw: Any) -> tuple[int, str]:
+        if "-c" in args:
+            calls.lookups.append({"args": args, "cwd": cwd, "env": kw.get("env") or {}})
+            return calls.image_lookup
+        calls.append({"args": args, "cwd": cwd, "env": kw.get("env") or {}})
+        if "flyte_agent_factory._slow_lane" in args:
+            junit = args[args.index("--junit") + 1]
+            if calls.launcher_code == _SLOW_NOT_RUN:
+                return _SLOW_NOT_RUN, calls.not_run_output
+            code = calls.launcher_code
+            Path(args[args.index("--result") + 1]).write_text(json.dumps({"completed": True, "code": code}))
+        else:
+            junit = next(a.split("=", 1)[1] for a in args if a.startswith("--junitxml="))
+            code = 0
+        _junit_for(junit, "slow" if "slow" in args else "fast")
+        return code, "ok\n"
+
+    monkeypatch.setattr(_gate_base, "_run", fake)
+    # Inside a run, which the image lookup needs; a fresh cache, so each test sees its own lookup.
+    monkeypatch.setenv("FLYTE_INTERNAL_EXECUTION_ID", "run-under-test")
+    monkeypatch.setattr(_gate_tests, "_RUN_IMAGES", {})
+    return calls
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "factory-improvement/checks.sh",
+        "tests/conftest.py",
+        "pyproject.toml",
+        "pytest.ini",
+        "src/flyte_agent_factory/_slow_lane.py",
+        "src/flyte_agent_factory/__init__.py",
+        "src/flyte_agent_factory/child.py",
+        "sitecustomize.py",
+        "tests/usercustomize.py",
+        "pytest.py",
+        "lib/py.py",
+        "vendor/_pytest/python.py",
+        "pytest/__init__.py",
+        "site/evil.pth",
+        "uv.lock",
+    ],
+)
+def test_a_round_that_changes_the_test_harness_cannot_reuse_checks_results_original(tmp_path, path):
+    """The session writes checks.sh and conftest.py, so a junit they left is evidence only when unchanged."""
+    repo, base = _harness_repo(tmp_path)
+    _project_commit(repo, path, "changed\n")
+    assert _gates.changed_test_harness(repo, "p", base) == [path]
+
+
+def test_a_lane_the_launcher_did_not_run_fails_without_running_here_and_says_why_original(
+    tmp_path, lane_processes_original
+):
+    project = _child_lane_project(tmp_path)
+    lane_processes_original.launcher_code = _SLOW_NOT_RUN
+
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    # Exit 75 twice, with no record or capacity reason: nothing was sent, so this is not uncertain.
+    assert run is not None and run.code == _SLOW_NOT_RUN and not run.uncertain and run.cases is None
+    assert not run.capacity
+    assert _local_pytests(lane_processes_original) == []
+    assert _gate_tests.judge_shared_run(run, run.code, classify_uncertain=True) is _gate_base.Status.FAIL
+    assert len(lane_processes_original) == 4
+    assert all(
+        call["env"]["AGENT_FACTORY_LANE_REQUEST_ID"] == "test-request" for call in lane_processes_original
+    )
+    assert "no spot capacity" in run.output and "not run here either" in run.output
+
+
+def test_the_reason_is_the_launchers_own_line_not_the_controller_log_ahead_of_it_original(
+    tmp_path, lane_processes_original
+):
+    project = _child_lane_project(tmp_path)
+    lane_processes_original.launcher_code = _SLOW_NOT_RUN
+    lane_processes_original.not_run_output = (
+        "2026-11-07T03:47:54Z DEBUG flyte_controller_base::informer: processing\n"
+        "slow lane: running locally, cannot attach to a Flyte run (no run context)\n"
+        "slow lane: --no-local, so it was not run here (exit 75)\n"
+    )
+
+    run = _gate_tests._run_head_pytest(
+        project, child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert run is not None and run.code == _SLOW_NOT_RUN and not run.uncertain and run.cases is None
+    assert _local_pytests(lane_processes_original) == []
+    reasons = [line for line in run.output.splitlines() if line.startswith("child lane not run")]
+    assert (
+        reasons
+        == [
+            "child lane not run (slow lane: running locally, cannot attach to a Flyte run (no run context)); "
+            "not run here either"
+        ]
+        * 2
+    )
+    assert lane_processes_original.not_run_output in run.output
+
+
+@pytest.mark.parametrize(
+    ("code", "output"),
+    [
+        (1, "No module named flyte_agent_factory._slow_lane\n"),
+        (1, "Traceback (most recent call last):\nModuleNotFoundError: No module named 'dependency'\n"),
+        (1, "No module named pytest\n"),
+        (127, "launcher not found\n"),
+        (124, "command timed out after 1200 seconds\n"),
+        (-9, "launcher killed\n"),
+        (70, "launcher setup failed\n"),
+        (0, "launcher exited without reporting\n"),
+    ],
+)
+def test_launcher_infrastructure_failure_fails_the_lane_without_running_it_here_original(
+    tmp_path, monkeypatch, lane_processes_original, code, output
+):
+    fake_run = _gate_base._run
+
+    launcher_calls = []
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            launcher_calls.append((args[args.index("-m", 4) + 1], kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"]))
+            return code, output
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    # Changed requirement (#209): with a run attached no lane runs on the session pod, whatever happened.
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert not result.capacity
+    assert _local_pytests(lane_processes_original) == []
+    assert (
+        _gate_tests.judge_shared_run(result, result.code, classify_uncertain=True)
+        is _gate_base.Status.HARNESS_FAULT
+    )
+    assert sorted(launcher_calls) == [("not slow", "test-request")] * 2 + [("slow", "test-request")] * 2
+    assert output.strip().splitlines()[-1] in result.output and "not run here either" in result.output
+
+
+def test_a_failed_upload_fails_the_lane_without_running_it_here_original(
+    tmp_path, monkeypatch, lane_processes_original
+):
+    fake_run = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            return 74, "slow lane: upload failed: connection reset\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.cases is None and not result.capacity
+    assert _local_pytests(lane_processes_original) == []
+    assert "(exit 74: slow lane: upload failed: connection reset" in result.output
+    assert result.output.count("; not run here either") == 2
+
+
+def test_a_launcher_that_exits_1_without_a_completion_file_fails_the_lane_without_running_it_here_original(
+    tmp_path, monkeypatch, lane_processes_original
+):
+    fake_run = _gate_base._run
+
+    launcher_calls = []
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            launcher_calls.append((args[args.index("-m", 4) + 1], kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"]))
+            return 1, "launcher failed\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert not result.capacity
+    assert _local_pytests(lane_processes_original) == []
+    assert (
+        _gate_tests.judge_shared_run(result, result.code, classify_uncertain=True)
+        is _gate_base.Status.HARNESS_FAULT
+    )
+    assert sorted(launcher_calls) == [("not slow", "test-request")] * 2 + [("slow", "test-request")] * 2
+    assert "missing pytest completion" in result.output and "not run here either" in result.output
+
+
+@pytest.mark.parametrize("report", ["", "<broken", "<testsuites/>"])
+def test_launcher_without_pytest_evidence_fails_the_lane_without_running_it_here_original(
+    tmp_path, monkeypatch, lane_processes_original, report
+):
+    fake_run = _gate_base._run
+
+    launcher_calls = []
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            launcher_calls.append((args[args.index("-m", 4) + 1], kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"]))
+            Path(args[args.index("--junit") + 1]).write_text(report)
+            return 1, "launcher failed before pytest\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert not result.capacity
+    assert _local_pytests(lane_processes_original) == []
+    assert (
+        _gate_tests.judge_shared_run(result, result.code, classify_uncertain=True)
+        is _gate_base.Status.HARNESS_FAULT
+    )
+    assert sorted(launcher_calls) == [("not slow", "test-request")] * 2 + [("slow", "test-request")] * 2
+    assert "launcher failed before pytest" in result.output and "not run here either" in result.output
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        "",
+        "{",
+        "[]",
+        "null",
+        "{}",
+        '{"completed": false, "code": 1}',
+        '{"completed": true}',
+        '{"completed": true, "code": true}',
+        '{"completed": true, "code": "1"}',
+        '{"completed": true, "code": 70}',
+        '{"completed": 1, "code": 1}',
+        '{"completed": true, "code": -1}',
+    ],
+)
+def test_invalid_child_completion_fails_the_lane_even_with_junit_original(
+    tmp_path, monkeypatch, lane_processes_original, record
+):
+    fake_run = _gate_base._run
+
+    launcher_calls = []
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            launcher_calls.append((args[args.index("-m", 4) + 1], kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"]))
+            Path(args[args.index("--result") + 1]).write_text(record)
+            _junit_for(args[args.index("--junit") + 1], "untrusted")
+            return 1, "launcher stopped\n"
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.code == 70 and result.uncertain and result.cases is None
+    assert not result.capacity
+    assert _local_pytests(lane_processes_original) == []
+    assert (
+        _gate_tests.judge_shared_run(result, result.code, classify_uncertain=True)
+        is _gate_base.Status.HARNESS_FAULT
+    )
+    # One bounded remote relaunch per lane, then an infrastructure outcome: never a pass or a local run.
+    assert sorted(launcher_calls) == [("not slow", "test-request")] * 2 + [("slow", "test-request")] * 2
+    assert "invalid pytest completion" in result.output and "not run here either" in result.output
+
+
+def test_exit_69_without_a_reason_file_is_still_no_capacity(tmp_path, monkeypatch, lane_processes):
+    fake = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            return _LANE_NO_CAPACITY, ""
+        return fake(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+
+    assert result is not None and "exited 69" in result.capacity and _local_pytests(lane_processes) == []
+
+
+def test_a_reason_file_without_a_result_is_no_capacity_whatever_the_exit(
+    tmp_path, monkeypatch, lane_processes
+):
+    fake = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            Path(args[args.index("--junit") + 1] + ".capacity").write_text("no capacity: none\n")
+            return 1, "killed\n"
+        return fake(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(_child_lane_project(tmp_path), child_lanes=True)
+
+    assert result is not None and "no capacity: none" in result.capacity
+    assert _local_pytests(lane_processes) == []
+
+
+async def test_checks_sh_gets_the_lane_budget_and_the_xdist_worker_count_original(tmp_path, monkeypatch):
+    monkeypatch.delenv("PYTEST_XDIST_AUTO_NUM_WORKERS", raising=False)
+    monkeypatch.setattr(_gate_base, "read_cpu_allowance", lambda: 4)
+    checks = tmp_path / _session_config._checks_rel(_session_config._project_name)
+    checks.parent.mkdir(parents=True, exist_ok=True)
+    seen = tmp_path / "seen.txt"
+    checks.write_text(f'echo "$AGENT_FACTORY_LANE_BUDGET_S $PYTEST_XDIST_AUTO_NUM_WORKERS" > {seen}')
+    junit = tmp_path / "junit"
+    junit.mkdir()
+
+    await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
+
+    assert seen.read_text() == f"{_supervise_support._CHECKS_TIMEOUT_S - 120} 4\n"
+
+
+def test_a_capacity_reason_names_its_lane_and_says_no_capacity_once_original(
+    tmp_path, monkeypatch, lane_processes_original
+):
+    fake = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args and "not slow" in args:
+            Path(args[args.index("--junit") + 1] + ".capacity").write_text("no capacity: 1 of 1 shards\n")
+            return 69, ""
+        return fake(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and result.capacity == "fast lane: no capacity: 1 of 1 shards"
+    assert _capacity.explain(result.capacity).count("no capacity") == 1
+
+
+def test_the_reason_a_lane_ran_here_is_not_the_launchers_plan_original(
+    tmp_path, monkeypatch, lane_processes_original
+):
+    fake = _gate_base._run
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            return 74, (
+                "slow lane: 12 test files, about 300s, in 2 shards of 2 CPUs (budget 1100s)\n"
+                "slow lane: the tree could not be uploaded (timeout)\n"
+            )
+        return fake(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert result is not None and "exit 74: slow lane: the tree could not be uploaded" in result.output
+
+
+@pytest.fixture
+def no_capacity_lanes_original(
+    monkeypatch: pytest.MonkeyPatch, lane_processes_original: LaneProcesses
+) -> LaneProcesses:
+    """Launchers exit 69 with a `.capacity` reason and no result; `lane_processes.full` names the lanes."""
+    lane_processes_original.full = {"not slow", "slow"}
+    fake = _gate_base._run
+
+    def run(args: list[str], cwd: Path, **kw: Any) -> tuple[int, str]:
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1] if "-m" in args[4:] else "slow"
+            if lane in lane_processes_original.full:
+                lane_processes_original.append({"args": args, "cwd": cwd, "env": kw.get("env") or {}})
+                junit = args[args.index("--junit") + 1]
+                Path(junit + ".capacity").write_text(_CAPACITY_REASON + "\n")
+                return _LANE_NO_CAPACITY, "slow lane: gave up\n"
+        return fake(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    return lane_processes_original
+
+
+def test_a_lane_without_capacity_is_not_run_here_original(tmp_path, no_capacity_lanes_original):
+    run = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert run is not None and _local_pytests(no_capacity_lanes_original) == []
+    assert len(no_capacity_lanes_original) == 2
+    assert _CAPACITY_REASON in run.capacity and run.cases is None and run.code == 0
+    assert "ran here" not in run.output and "not a failure of the project's change" in run.output
+
+
+def test_only_the_lane_without_capacity_is_missing_from_the_run_original(
+    tmp_path, no_capacity_lanes_original
+):
+    no_capacity_lanes_original.full = {"slow"}
+
+    run = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert run is not None and _local_pytests(no_capacity_lanes_original) == []
+    assert _CAPACITY_REASON in run.capacity and run.code == 0
+
+
+def test_a_real_failure_in_the_other_lane_is_still_a_failure_original(tmp_path, no_capacity_lanes_original):
+    no_capacity_lanes_original.full = {"slow"}
+    no_capacity_lanes_original.launcher_code = 1
+
+    run = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+
+    assert run is not None and run.code == 1 and run.capacity
+    assert _gate_tests.judge_shared_run(run, run.code) is _gate_base.Status.FAIL
+
+
+def test_gate_binds_launcher_completions_to_request_and_head(tmp_path, lane_processes, monkeypatch):
+    project = _child_lane_project(tmp_path)
+    calls = []
+
+    def fake(args, cwd, **kw):
+        if "-c" in args:
+            return lane_processes.image_lookup
+        env = kw["env"]
+        calls.append(env)
+        junit = args[args.index("--junit") + 1]
+        _junit_for(junit, "case")
+        result = Path(args[args.index("--result") + 1])
+        result.write_text(json.dumps({"completed": True, "code": 0, "request_id": "other"}))
+        return 0, "ok"
+
+    monkeypatch.setattr(_gate_base, "_run", fake)
+    work = _gate_tests.GateWork(request_id="request-1", head_sha="a" * 40)
+    result = _gate_tests._run_head_pytest(project, child_lanes=True, work=work)
+    assert result is not None and result.uncertain
+    assert all(env["AGENT_FACTORY_LANE_REQUEST_ID"] == "request-1" for env in calls)
+    assert all(env["AGENT_FACTORY_LANE_HEAD"] == "a" * 40 for env in calls)
+
+
+def test_gate_accepts_completion_for_its_request_and_head(tmp_path, lane_processes, monkeypatch):
+    project = _child_lane_project(tmp_path)
+
+    def fake(args, cwd, **kw):
+        if "-c" in args:
+            return lane_processes.image_lookup
+        env = kw["env"]
+        _junit_for(args[args.index("--junit") + 1], "case")
+        Path(args[args.index("--result") + 1]).write_text(
+            json.dumps(
+                {
+                    "completed": True,
+                    "code": 0,
+                    "request_id": env["AGENT_FACTORY_LANE_REQUEST_ID"],
+                    "head": env["AGENT_FACTORY_LANE_HEAD"],
+                }
+            )
+        )
+        return 0, "ok"
+
+    monkeypatch.setattr(_gate_base, "_run", fake)
+    work = _gate_tests.GateWork(request_id="request-1", head_sha="a" * 40)
+    result = _gate_tests._run_head_pytest(project, child_lanes=True, work=work)
+    assert result is not None and result.code == 0 and not result.uncertain
+
+
+def test_durable_launcher_state_and_configuration_modules_are_test_harness():
+    imported = _modules_imported_by(
+        "-c", "from flyte_agent_factory import _lane_launcher, _profile, _state_bucket, _state_volume"
+    )
+    for module in sorted(imported - {"flyte_agent_factory"}):
+        path = Path("src", *module.split(".")).with_suffix(".py")
+        assert _gates._TEST_HARNESS.search(path.as_posix()), path
+
+
+def test_gate_reuses_request_after_restart_and_rejects_missing_identity(
+    tmp_path, lane_processes, monkeypatch
+):
+    project = _child_lane_project(tmp_path)
+    calls = []
+
+    def fake(args, cwd, **kw):
+        if "-c" in args:
+            return lane_processes.image_lookup
+        calls.append(kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"])
+        _junit_for(args[args.index("--junit") + 1], "case")
+        Path(args[args.index("--result") + 1]).write_text(json.dumps({"completed": True, "code": 0}))
+        return 0, "ok"
+
+    monkeypatch.setattr(_gate_base, "_run", fake)
+    for request_id in ("first", "first", "second"):
+        _gate_tests._run_head_pytest(
+            project, child_lanes=True, work=_gate_tests.GateWork(request_id=request_id)
+        )
+    assert calls[:2] == calls[2:4] == ["first", "first"]
+    assert calls[4:] == ["second", "second"]
+    monkeypatch.delenv("AGENT_FACTORY_LANE_REQUEST_ID")
+    with pytest.raises(ValueError, match="request identity"):
+        _gate_tests._run_head_pytest(project, child_lanes=True)
+    assert len(calls) == 6
+
+
+def test_launcher_start_failure_retries_remote_without_local_fallback(tmp_path, monkeypatch, lane_processes):
+    """A transient process start failure retries each remote lane with the same request."""
+    monkeypatch.setenv(_gate_tests.RUN_HERE_ENV, "1")
+    fake_run = _gate_base._run
+    calls: dict[str, list[str]] = {"slow": [], "not slow": []}
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            lane = args[args.index("-m", 4) + 1]
+            calls[lane].append(kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"])
+            if len(calls[lane]) == 1:
+                raise _gate_base.StartFailure("transient start failure")
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert result is not None and result.code == 0 and result.cases is not None
+    assert calls == {"slow": ["test-request", "test-request"], "not slow": ["test-request", "test-request"]}
+    assert _local_pytests(lane_processes) == []
+
+
+def test_launcher_start_failure_retry_is_bounded(tmp_path, monkeypatch, lane_processes):
+    # Not opted in: a launcher that cannot start fails its lane closed, after one retry each.
+    monkeypatch.delenv(_gate_tests.RUN_HERE_ENV, raising=False)
+    fake_run = _gate_base._run
+    calls: list[str] = []
+
+    def run(args, cwd, **kw):
+        if "flyte_agent_factory._slow_lane" in args:
+            calls.append(kw["env"]["AGENT_FACTORY_LANE_REQUEST_ID"])
+            raise _gate_base.StartFailure("cannot start")
+        return fake_run(args, cwd, **kw)
+
+    monkeypatch.setattr(_gate_base, "_run", run)
+    result = _gate_tests._run_head_pytest(
+        _child_lane_project(tmp_path), child_lanes=True, work=_gate_tests.GateWork(request_id="test-request")
+    )
+    assert result is not None and result.code == 127 and result.cases is None and not result.uncertain
+    assert calls == ["test-request"] * 4
+    assert _local_pytests(lane_processes) == []
+    assert "cannot start" in result.output

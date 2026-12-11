@@ -620,6 +620,7 @@ async def test_a_missing_key_or_a_non_github_repo_leaves_the_project_as_it_was(t
 @pytest.fixture
 def done_project(tmp_path, remote, gh, monkeypatch):
     """A pushed project branch whose checks pass, with `gh` wired in as the App."""
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "pull-request-test-session")
     from tests.test_nudge import _Proc, _Queue
 
     work = clone_to(tmp_path, remote, "work")

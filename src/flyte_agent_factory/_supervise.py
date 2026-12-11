@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import time
 import traceback
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,6 +16,7 @@ from flyte_agent_factory import (
     _checkpoint,
     _contract,
     _demo_checks,
+    _done_journal,
     _inbox,
     _pre_review,
     _review,
@@ -23,25 +25,20 @@ from flyte_agent_factory import (
     _reviewer,
     _seal_session,
     _session_config,
+    _supervise_result,
     _supervise_support,
+    _supervise_wait,
     _timeline,
     _usage,
 )
 from flyte_agent_factory._author_session import AuthorSession
-from flyte_agent_factory._bridge import (
-    Bridge,
-)
+from flyte_agent_factory._bridge import Bridge
 
 # Imported here, not where used: the deploy bundles only modules loaded at import time, and
 # a lazy import left `_delegation` out of the bundle (every project died at startup).
-from flyte_agent_factory._delegation import (
-    Delegations,
-)
+from flyte_agent_factory._delegation import Delegations
 from flyte_agent_factory._process import ClaudeProcess
-
-#: The longest wait between a finished session's capped rounds of resumes. Each round doubles it from
-#: LIMIT_RETRY_S, so an engine that keeps refusing is tried a few times a day, not every 30 minutes.
-_CAP_BACKOFF_MAX_S = 4 * 3600.0
+from flyte_agent_factory._supervise_wait import _CAP_BACKOFF_MAX_S as _CAP_BACKOFF_MAX_S
 
 
 async def _pump(
@@ -56,25 +53,18 @@ async def _pump(
     demo_package: str = "",
     pinned_acceptance: Path | None = None,
     delegations: Delegations | None = None,
+    journal: _done_journal.Journal | None = None,
 ) -> None:
-    """Move notes into the report, and keep an activity line up to date.
-
-    The activity line exists because `RUNNING` says nothing about whether the
-    agent is working or finished an hour ago. Without it the only way to tell
-    was to read the transcript, and a project you cannot read at a glance is a
-    project you cannot decide about.
-    """
+    """Move notes into the report and keep the activity line up to date."""
     timeline.phase("building")
     _inbox._load_directions()
     if workspace is not None:
         # Under STATE_ROOT, which the checkpoint saves: beside the pinned criteria it was lost
         # on every pod restart and re-frozen differently (qa).
         _contract._contract_path = _session_config.STATE_ROOT / "review" / "contract.md"
-    # When the open menu was first seen (None: no menu), and when it was last declined.
+    # Open-menu state and the current streak of declines.
     menu_seen_at: float | None = None
     declined_at: float | None = None
-    # The current streak of declines of one prompt (see `PROMPT_DECLINE_WINDOW_S`): the last
-    # prompt's text, how many, and whether a human has been told about this streak.
     streak_menu: str | None = None
     streak_count = 0
     streak_escalated = False
@@ -118,6 +108,20 @@ async def _pump(
     compact_round = None
     preflight_bounces = 0
     capacity = _capacity.CapacityWait()  # the pre-review's retries after no capacity
+    journal_active: _done_journal.Request | None = None
+    journal_review_owned = False
+    journal_ambiguous = False
+    deferred_done_notes: list[str] = []
+    pending_note_records: list[tuple[str | None, str]] = []
+    journal_unavailable = False
+    journal_lock = asyncio.Lock()
+    journal_version = 0
+    snapshot_version = 0
+    journal_snapshot: asyncio.Task[Any] | None = None
+    snapshot_records: list[tuple[str | None, str]] = []
+    journal_transition: asyncio.Task[Any] | None = None
+    journal_transition_kind = ""
+    review_acceptance = ""
     exhausted_announced = False
     parked_at: float | None = None
     parked_wall = 0.0
@@ -166,6 +170,12 @@ async def _pump(
         """
         return bool(
             qa_task is not None
+            or journal_active is not None
+            or deferred_done_notes
+            or pending_note_records
+            or journal_unavailable
+            or journal_transition is not None
+            or journal_snapshot is not None
             or compact_task is not None
             or review_wait.at is not None
             or in_flight
@@ -175,26 +185,112 @@ async def _pump(
             or (delegations is not None and (delegations.active or delegations.pending))
             or menu_open
             or permission_followup
-            # Past its deadline nobody is deciding it, even if its close failed.
-            or any(
-                not q["timed_out"] and q.get("deadline_at", float("inf")) > time.time()
-                for q_id, q in bridge.questions.items()
-                if q_id != park_notice_id
-            )
+            or _supervise_wait._has_pending_questions(bridge.questions, park_notice_id)
         )
 
     try:
         while not stop.is_set():
             _usage.poll_limit_share()  # another pod's or a person's clear of a limit this pod remembers
             handover_probe.check(proc)
-            notes = bridge.drain_notes()
-            if retry := capacity.retry(
-                notes,
-                time.monotonic(),
-                qa_task is None and not _supervise_support._escalated,
-                _supervise_support._declares_done,
-            ):
-                declared_done, notes = False, retry
+            if journal is None:
+                notes = bridge.drain_notes()
+                if retry := capacity.retry(
+                    notes,
+                    time.monotonic(),
+                    qa_task is None and not _supervise_support._escalated,
+                    _supervise_support._declares_done,
+                ):
+                    declared_done, notes = False, retry
+            else:
+                pending_note_records.extend(bridge.drain_note_records())
+                if journal_transition is not None and journal_transition.done():
+                    result = journal_transition.result()
+                    journal_transition = None
+                    if journal_transition_kind == "start_review":
+                        journal_active = result
+                        journal_review_owned = True
+                        qa_task = asyncio.create_task(
+                            _review._review_round(
+                                cast(Path, workspace), brief, review_acceptance, qa_round, timeline
+                            ),
+                            name=f"qa-{qa_round}",
+                        )
+                        timeline.activity(f"declared done -- QA round {qa_round} reviewing")
+                    elif journal_transition_kind == "retry":
+                        journal_active = result
+                    else:
+                        journal_active = None
+                        journal_review_owned = False
+                notes, pending_note_records = _supervise_wait._partition_notes(
+                    pending_note_records, _supervise_support._declares_done
+                )
+                if journal_snapshot is None and journal_transition is None:
+                    snapshot_records, pending_note_records = pending_note_records, []
+                    snapshot_version = journal_version
+                    journal_snapshot = asyncio.create_task(
+                        _supervise_wait._read_journal_snapshot_locked(
+                            journal_lock, journal, snapshot_records, _supervise_support._declares_done
+                        )
+                    )
+                if (
+                    journal_snapshot is not None
+                    and journal_snapshot.done()
+                    and snapshot_version != journal_version
+                ):
+                    retry_records, unmatched = _supervise_wait._collect_stale_snapshot_records(
+                        journal_snapshot, snapshot_records, _supervise_support._declares_done
+                    )
+                    pending_note_records = retry_records + pending_note_records
+                    deferred_done_notes.extend(unmatched)
+                    journal_snapshot = None
+                if journal_snapshot is not None and journal_snapshot.done():
+                    try:
+                        state, active = journal_snapshot.result()
+                    except Exception as exc:
+                        # Retain notes for retry; store errors may contain credentials.
+                        logging.exception(
+                            "DONE journal snapshot failed: %s", type(exc).__name__, exc_info=False
+                        )
+                        pending_note_records = snapshot_records + pending_note_records
+                        if not journal_unavailable:
+                            timeline.row("🚨", "DONE journal unavailable; retaining notes and retrying")
+                            journal_unavailable = True
+                        await asyncio.sleep(1)
+                    else:
+                        journal_unavailable = False
+                        # Only DONE records with a known identity can be reconciled. Legacy records
+                        # cannot safely be matched by text, even when their text is identical.
+                        deferred_done_notes.extend(
+                            _supervise_wait._find_unmatched_notes(
+                                snapshot_records, state, active, _supervise_support._declares_done
+                            )
+                        )
+                        if not active and qa_task is None and deferred_done_notes:
+                            notes.append(deferred_done_notes.pop(0))
+                        if active and (journal_active is None or journal_active.id != active.id):
+                            capacity.reset()
+                            journal_active = active
+                            capacity.attempts = active.attempts
+                            capacity.note = active.note
+                            journal_review_owned = False
+                            journal_ambiguous = False
+                        if active and active.review_round is not None and not journal_review_owned:
+                            if not journal_ambiguous:
+                                journal_ambiguous = True
+                                qa_round = max(qa_round, active.review_round)
+                                _supervise_support._escalated = True
+                                await _supervise_wait._report_interrupted_review(proc, timeline, active)
+                        elif (
+                            active
+                            and active.review_round is None
+                            and qa_task is None
+                            and not _supervise_support._escalated
+                        ):
+                            if active.due_at is None or time.time() >= active.due_at:
+                                capacity.at = None
+                                declared_done = False
+                                notes.append(active.note)
+                    journal_snapshot = None
             if isinstance(proc, AuthorSession):
                 proc.declared_done = declared_done  # the handoff's briefing says whether the work was done
             hit = getattr(proc, "limit_hit_at", None)
@@ -400,16 +496,8 @@ async def _pump(
                 # Set when the cap's routing call is this attempt's, so the resume below does not repeat it.
                 routed_at_cap = False
                 cap_wait = min(_session_config.LIMIT_RETRY_S * 2**cap_rounds, _CAP_BACKOFF_MAX_S)
-                # The backoff is for a reset nobody knows. One a meter learns during the wait, for an engine
-                # the coordinator may use, ends it a minute after that reset rather than hours later.
                 since_resume = time.monotonic() - last_resume
-                resumed_wall = time.time() - since_resume
-                known_resets: Callable[[], list[float]] | None = (
-                    getattr(proc, "known_resets", None) if capped else None
-                )
-                reset_passed = known_resets is not None and any(
-                    resumed_wall < at <= time.time() - 60 for at in known_resets()
-                )
+                reset_passed = _supervise_wait._reset_passed(proc, capped, since_resume)
                 if capped and (since_resume >= cap_wait or reset_passed):
                     last_resume = time.monotonic()
                     cap_rounds += 1
@@ -589,6 +677,16 @@ async def _pump(
                             await asyncio.to_thread(_seal_session.close_record)
                             timeline.row("🔒", await asyncio.to_thread(_seal_session.audit_record))
                         checked = await _pre_review.begin(workspace, demo_package)
+                        if journal_active is not None:
+                            request = journal_active.id
+                        else:
+                            head = await _supervise_support._head_sha(workspace)
+                            session = os.environ.get("FLYTE_INTERNAL_EXECUTION_ID", "")
+                            session = session or os.environ.get("AGENT_FACTORY_LANE_REQUEST_ID", "")
+                            request = _pre_review.name_review_request(session, head, note, qa_round)
+                        checked.work.request_id = _supervise_support._name_lane_request(
+                            request, capacity.attempts
+                        )
                         capacity.note = note
                         try:
                             await _pre_review.check(checked, workspace, timeline, note)
@@ -603,8 +701,38 @@ async def _pump(
                             proc, timeline, capacity, problems, work, checked.checks_capacity
                         ):
                             declared_done = True  # holding or waiting is not idleness: nothing to nudge
+                            if journal is not None and journal_active is not None:
+                                if capacity.at is not None:
+                                    due_at = time.time() + max(0.0, capacity.at - time.monotonic())
+                                    journal_transition_kind = "retry"
+                                    journal_version += 1
+                                    journal_transition = asyncio.create_task(
+                                        _supervise_wait._apply_journal_transition(
+                                            journal_lock,
+                                            journal.retry,
+                                            journal_active.id,
+                                            capacity.attempts,
+                                            due_at,
+                                        )
+                                    )
+                                else:
+                                    journal_transition_kind = "finish"
+                                    journal_version += 1
+                                    journal_transition = asyncio.create_task(
+                                        _supervise_wait._apply_journal_transition(
+                                            journal_lock, journal.finish, journal_active.id, "failed"
+                                        )
+                                    )
                             continue
                         if problems:
+                            if journal is not None and journal_active is not None:
+                                journal_transition_kind = "finish"
+                                journal_version += 1
+                                journal_transition = asyncio.create_task(
+                                    _supervise_wait._apply_journal_transition(
+                                        journal_lock, journal.finish, journal_active.id, "failed"
+                                    )
+                                )
                             failures = "\n".join(f"{i}. {problem}" for i, problem in enumerate(problems, 1))
                             if preflight_bounces >= _supervise_support._PREFLIGHT_MAX_BOUNCES:
                                 declared_done = True
@@ -633,6 +761,14 @@ async def _pump(
                         and not _supervise_support._escalated
                     ):
                         await _supervise_support._escalate_review_budget(proc, timeline)
+                        if journal is not None and journal_active is not None:
+                            journal_transition_kind = "finish"
+                            journal_version += 1
+                            journal_transition = asyncio.create_task(
+                                _supervise_wait._apply_journal_transition(
+                                    journal_lock, journal.finish, journal_active.id, "failed"
+                                )
+                            )
                         continue
                     # The session does not get to decide it is finished. A review
                     # runs in its own container against the brief, and only its
@@ -671,12 +807,30 @@ async def _pump(
                             if pinned_acceptance
                             else ""
                         )
-                        qa_task = asyncio.create_task(
-                            _review._review_round(workspace, brief, acceptance, qa_round, timeline),
-                            name=f"qa-{qa_round}",
-                        )
-                        timeline.activity(f"declared done -- QA round {qa_round} reviewing")
+                        if journal is not None and journal_active is not None:
+                            journal_transition_kind = "start_review"
+                            review_acceptance = acceptance
+                            journal_version += 1
+                            journal_transition = asyncio.create_task(
+                                _supervise_wait._apply_journal_transition(
+                                    journal_lock, journal.start_review, journal_active.id, qa_round
+                                )
+                            )
+                        else:
+                            qa_task = asyncio.create_task(
+                                _review._review_round(workspace, brief, acceptance, qa_round, timeline),
+                                name=f"qa-{qa_round}",
+                            )
+                            timeline.activity(f"declared done -- QA round {qa_round} reviewing")
                     elif not workspace:
+                        if journal is not None and journal_active is not None:
+                            journal_transition_kind = "finish"
+                            journal_version += 1
+                            journal_transition = asyncio.create_task(
+                                _supervise_wait._apply_journal_transition(
+                                    journal_lock, journal.finish, journal_active.id, "done"
+                                )
+                            )
                         declared_done = True
                         timeline.activity(f"{note.strip()} -- send direction, or `/stop` to finish")
 
@@ -830,33 +984,8 @@ async def _pump(
                     and _session_config._granted_rounds < _session_config._MAX_GRANTED_ROUNDS
                     and not _supervise_support._escalated
                 ):
-                    # The ceiling, but the planner says review is converging: grant the round
-                    # ourselves. A past run escalated at rounds 6 and 7 only for the operator to
-                    # read the narrowing findings and grant exactly this, twice.
-                    _session_config._granted_rounds += 1
-                    await _supervise_support._post_verdict(
-                        cast(Path, workspace),
-                        timeline,
-                        review_sha,
-                        qa_round,
-                        _supervise_support.describe_rejection(qa_round, timeline),
-                    )
-                    timeline.row(
-                        "🔁",
-                        f"round {qa_round} was the ceiling, but the planner says review is converging; "
-                        f"granted round {_session_config._max_rounds()} automatically",
-                    )
-                    timeline.phase("building")
-                    timeline.activity(
-                        f"QA round {qa_round} failed -- back to the session (extra round granted)"
-                    )
-                    await proc.submit(
-                        "Not done yet. Review rejected the work again, but it is converging, so one more "
-                        f"round has been granted (round {_session_config._max_rounds()} is now the last). "
-                        f"Work through the "
-                        "plan below -- root causes first, a test for each fix -- then declare DONE again.\n\n"
-                        f"{findings}",
-                        label=f"Review round {qa_round} rejected your work",
+                    await _supervise_result._grant_converging_round(
+                        proc, timeline, cast(Path, workspace), review_sha, qa_round, findings
                     )
                 elif qa_round >= _session_config._max_rounds() or (
                     qa_round >= _session_config._CONVERGENCE_FROM_ROUND
@@ -913,30 +1042,21 @@ async def _pump(
                         label="Review escalated: not converging",
                     )
                 else:
-                    await _supervise_support._post_verdict(
-                        cast(Path, workspace),
-                        timeline,
-                        review_sha,
-                        qa_round,
-                        _supervise_support.describe_rejection(qa_round, timeline),
-                    )
-                    timeline.phase("building")
-                    timeline.activity(f"QA round {qa_round} failed -- back to the session")
-                    await proc.submit(
-                        "Not done yet. An independent reviewer went through your work against the "
-                        f"brief and rejected it (round {qa_round} of at most "
-                        f"{_session_config._max_rounds()}). Work "
-                        "through the plan below if there is one -- root causes first, a test for each "
-                        "fix -- or if you believe a finding is wrong, say why in your next "
-                        "`flyte-note` rather than ignoring it -- then declare DONE again.\n\n"
-                        f"{findings}",
-                        label=f"Review round {qa_round} rejected your work",
+                    await _supervise_result._reject_review(
+                        proc, timeline, cast(Path, workspace), review_sha, qa_round, findings
                     )
 
+                if journal is not None and journal_active is not None and journal_review_owned:
+                    journal_transition_kind = "finish"
+                    journal_version += 1
+                    journal_transition = asyncio.create_task(
+                        _supervise_wait._apply_journal_transition(
+                            journal_lock, journal.finish, journal_active.id, "done"
+                        )
+                    )
             # Terminal activity is read from `proc.last_output` below. It used to be
             # `len(proc.tail)` changing, but the tail is a bounded deque: once full its
             # length never changes, and every heartbeat read `tail_lines=400`.
-
             requested = bridge.stop_requested()
             if requested is not None:
                 timeline.row("🛑", f"end-project: {requested}")
@@ -944,17 +1064,14 @@ async def _pump(
                 await timeline.flush(force=True)
                 stop.set()
                 return
-
             # Checked here as well as at startup: on a project that runs for
             # weeks the credential can lapse long after the session connected, and
             # silence from a logged-out session looks exactly like idleness.
             _author._assert_logged_in(proc)
-
             warned_disk, warned_memory = _supervise_support._warn_on_low_headroom(
                 timeline, warned_disk, warned_memory
             )
             warned_zombies = _supervise_support._warn_on_zombies(timeline, warned_zombies)
-
             now = time.monotonic()
             out_at = getattr(proc, "last_output", None)
             menu = getattr(proc, "menu", None)
@@ -1301,9 +1418,7 @@ async def _pump(
                         grace,
                     )
 
-            # A parked session holds a slot nobody is using: after the grace period it ends the way
-            # a released one does (final checkpoint, published workspace, slot handed to the next
-            # launch), and launching the same name resumes it from that workspace.
+            # A parked session releases its slot after the grace period; a later launch resumes it.
             if (
                 exhausted_announced
                 and parked_at is not None
@@ -1377,37 +1492,9 @@ async def _pump(
             except asyncio.TimeoutError:
                 continue
     finally:
-        if children_task is not None:
-            children_task.cancel()
-            await asyncio.gather(children_task, return_exceptions=True)
-        if compact_task is not None:
-            compact_task.cancel()
-            await asyncio.gather(compact_task, return_exceptions=True)
-        if qa_task is not None:
-            qa_task.cancel()
-            await asyncio.gather(qa_task, return_exceptions=True)
-        if getattr(proc, "returncode", None) is not None:
-            human_exit = proc.returncode == 0 and _inbox._human_exit(
-                _session_config.CONFIG_DIR,
-                workspace or _session_config.WORKSPACE,
-                list(getattr(proc, "sent_texts", [])),
-                started_at,
-            )
-            ended = "session ended by the human" if human_exit else "the session process exited"
-            if passed_round is not None:
-                ended += f" after passing review in round {passed_round}"
-            elif qa_round:
-                when = "during" if qa_task is not None else "after"
-                ended += f" {when} review round {qa_round}; not passed by review"
-            else:
-                ended += "; never reviewed"
-            if proc.returncode == 0:
-                timeline.session_end = ended
-                if not stop.is_set():
-                    timeline.row("🏁", ended)
-                    timeline.activity(ended)
-                    timeline.session_end_written = True
-            elif not stop.is_set():
-                timeline.row(
-                    "⚠️", f"session process died with code {proc.returncode} during review round {qa_round}"
-                )
+        await _supervise_wait._cancel_tasks(
+            journal_snapshot, journal_transition, children_task, compact_task, qa_task
+        )
+        _supervise_result._record_session_end(
+            proc, timeline, stop, workspace, started_at, passed_round, qa_round, qa_task
+        )

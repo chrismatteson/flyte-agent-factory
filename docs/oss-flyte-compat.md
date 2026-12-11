@@ -172,7 +172,7 @@ are still real Union coupling. SDK `_internal` imports in attachment are a separ
 | `remote.Artifact` catalog | Demo publishing: `_demo_checks._publish_demo_artifact`; voice model lookup: `_demo_checks._fetch_voice_model`, `voice.train`; generated instructions: `_instructions._project_memory` | **no** | SDK `remote/_artifact.py:610`, `remote/_artifact.py:683`, `remote/_artifact.py:799` require ArtifactService. OSS `manager/cmd/components.go:216` and `runs/setup.go:147` mount no ArtifactService; generated artifact protobufs are not a serving implementation. | Use existing task `Dir`/`File` outputs, GitHub demo packages and reports with explicit uploaded URIs. Change the generated discovery instructions; disable optional voice catalog lookup. Demo publication currently catches errors (`_demo_checks._publish_demo_artifact`), so core work can continue, but catalog access will fail. |
 | `remote.upload_dir` / `upload_file` | `_demo_checks._publish_demo_artifact`; `voice.train`; both APIs taught in `_instructions._project_memory`; `_slow_lane._upload_lane` uploads its tree with `upload_file` | **yes** | SDK `remote/_data.py:401` requests a signed upload location; `remote/_data.py:476`, `remote/_data.py:500` expose the two helpers. OSS `dataproxy/service/dataproxy_service.go:65` implements CreateUploadLocation. flyte-gke grants signing permission (`flyte-gke/README.md:187`). | Keep uploads independently of artifact registration. Check backend signed URLs and task access to the resulting GCS URI. |
 | `flyte.Resources` with a request and a limit | `_slow_lane.make_lane_resources`: `cpu=(request, limit)` and `memory=(request, limit)` for each lane child (three quarters of the CPUs as the request, all as the limit) | **partial**: SDK serialization only, not checked against OSS source | SDK `_resources.py:450` defines `Resources`, which takes a `(request, limit)` tuple for `cpu` and `memory`. Whether the OSS executor applies both to the pod was not inspected here. | If limits are ignored, a shard that exceeds its memory is not killed (no `OOMError`) and the lane takes the node's pressure instead; set the request alone and size `AGENT_FACTORY_LANE_CPUS` to the node. |
-| `flyte.Timeout(max_queued_time, max_runtime)` and `MaxQueuedTimeExceededError` / `MaxRuntimeExceededError` | `_slow_lane.make_lane_task` sets both on every attempt, and `_slow_lane._run_shard` reads the two errors: each attempt is bounded, and the two errors tell capacity (queue bound) from the change (runtime bound) | **partial**: SDK only, not checked against OSS source | SDK `_timeout.py:31` defines `Timeout`; `errors.py:236` and `errors.py:246` define the two errors, and `_internal/runtime/convert.py:639` maps the server's `QUEUED_TIMEOUT_EXCEEDED` / `MAX_RUNTIME_EXCEEDED` codes to them. Whether the OSS executor enforces both bounds and reports those codes was not inspected here. | Without the queue bound a lane waits forever for room, and without the runtime bound it runs past the caller's limit; bound them in the launcher with its own timers. |
+| `flyte.Timeout(max_queued_time, max_runtime)` and `MaxQueuedTimeExceededError` / `MaxRuntimeExceededError` | `_slow_lane.make_lane_task` sets both on every attempt, and `_slow_lane._run_shard` reads the two errors: the errors distinguish queue timeout from runtime timeout when the backend reports them | **partial**: SDK only, not checked against OSS source | SDK `_timeout.py:31` defines `Timeout`; `errors.py:236` and `errors.py:246` define the two errors, and `_internal/runtime/convert.py:639` maps the server's `QUEUED_TIMEOUT_EXCEEDED` / `MAX_RUNTIME_EXCEEDED` codes to them. Whether the OSS executor enforces both bounds and reports those codes was not inspected here. | The launcher also bounds observation and cleanup against its deadline. If terminal state cannot be confirmed, it reports an unresolved infrastructure outcome; it cannot guarantee a delayed create will not appear later. |
 | `flyte.errors.OOMError` | `_slow_lane._run_shard`: a shard killed for its memory limit is the change (exit 1, record `out of memory`), never capacity; `LaneEnded.as_watch_error` gives the same for a lost watch | **partial**: SDK only, not checked against OSS source | SDK `errors.py:97` defines it; `_internal/runtime/convert.py:716` raises it for a user error whose code contains `OOM`. Whether OSS reports an OOM kill with such a code was not inspected here. | A kill reported under another code is retried as a child that did not report, then reported as capacity: read the child's termination reason instead. |
 | Child actions via `child.attach()` | `src/flyte_agent_factory/child.py:60`, `src/flyte_agent_factory/child.py:95`, `src/flyte_agent_factory/child.py:107`; the slow lane attaches through `_slow_lane._attach` | **partial**: the endpoint is passed on OSS; child placement under the parent is untested | SDK `_interactive_run_context.py:101` restores the context; `_internal/controllers/__init__.py:194` creates the Rust controller. Factory calls `create_controller("rust")` without endpoint; SDK `_internal/controllers/remote/_r_controller.py:142` explicitly requires an API-key environment when endpoint is absent. OSS does not supply Union API keys. | Done: `_union_identity.controller_kwargs` passes `flyte.init_in_cluster(endpoint=internal_endpoint, insecure=...)` on OSS, and `_profile.pod_env` sets `_U_EP_OVERRIDE`/`_U_INSECURE` on every environment (`_profile_oss.endpoint_env`). Probe child placement and outputs under the same parent run, including retry. |
 | Run reports / `flyte-note` | `src/flyte_agent_factory/_bridge.py:445`; `_session_setup._install_bridge_commands`; status reader: `src/flyte_agent_factory/_loop_flow.py:99` | **yes** | SDK `report/_report.py:174`, `report/_report.py:180` uploads report.html; OSS `executor/pkg/controller/taskaction_controller.go:1213` records its URI; `dataproxy/service/dataproxy_service.go:413` resolves reports for signed reads. | Keep the bridge and dashboard. Validate incremental writes plus operator/MCP report retrieval; signed GCS URLs need backend signing permission. |
@@ -220,6 +220,36 @@ permissions. They exclude waiting for credentials or cluster capacity. Reuse exi
 
 The minimum first migration is roughly **3–6 engineering days**, with optional voice/catalog, full browser integration
 and automatic in-pod rebuilding outside that estimate. This document changes no deployment or running project.
+
+## Test lanes and capacity
+
+For a profile without `[[slots]]`, `[concurrency] max_projects` bounds admitted projects and optional
+`per_engine` limits individual engines. With slots, use `cap` instead. Choose these limits for the capacity
+available to the factory and its projects; they do not cap test-lane shards. Each project's fast and slow
+lanes can submit shards concurrently, bounded per lane by `AGENT_FACTORY_LANE_MAX_SHARDS`. See
+[test lanes](test-lanes.md#knobs) for shard sizing and budgets.
+
+Configure cluster autoscaling for the combined requests of admitted projects and their lanes, including nodes
+large enough to place a shard. OSS enforcement of `max_queued_time` is unverified (see "Not verified"), so the
+launcher enforces its own queue bound on every attempt (`_lane_permit.QUEUE_BOUND` on spot,
+`_lane_permit.ON_DEMAND_QUEUE_BOUND` on demand) and aborts every child it started when it exits, fails or
+receives SIGTERM, queued ones included, so a killed gate does not leave queued shards behind. Autoscaling must
+place a shard within that queue bound. An abort acknowledgement or a missing run does not prove a delayed
+create cannot appear later: the launcher reports such work as uncertain (exit 76) or infrastructure (exit 70),
+the gate reports both as its uncertain result, never as confirmed capacity, and the same request is recovered
+rather than replaced or run locally.
+
+For a small cluster, set `LANE_CONCURRENCY = "1"` under `[policy]` to share a single shard slot between both
+lanes of a checks run. Raise the cap as capacity grows, or omit it for the default fan-out. With a cap, the
+suite deadline is scaled from both lanes' work and may grow beyond its default. The cap is per gate run, not
+cluster-wide: size the cluster for sessions × cap shards, so a node shared by three sessions with cap 1 must
+place up to three shards.
+
+The first shard that finds no capacity ends the run: in both lanes, shards still waiting for a slot are
+refused without being submitted, queued ones are aborted and running ones finish. Across a run a failing test outranks uncertain, which outranks
+no capacity, which outranks a pass. The supervisor's capacity retry runs under a new lane request,
+`<request>-capacity-<n>`; that is safe because no capacity is reported only once every child of the request is
+confirmed terminal. See [test lanes](test-lanes.md#lane-concurrency-cap).
 
 ## Not verified
 

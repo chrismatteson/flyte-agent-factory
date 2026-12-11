@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
+import json
 import shutil
 import tempfile
 import time
@@ -41,6 +43,14 @@ class PreReview:
     checks_capacity: str = ""
 
 
+def name_review_request(session: str, head: str, note: str, review_round: int) -> str:
+    """Name a non-journaled review consistently across retries of the same head and review."""
+    if not session or not head:
+        return ""
+    payload = json.dumps([session, head, note, review_round], ensure_ascii=True).encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
 async def begin(workspace: Path, demo_package: str) -> PreReview:
     """Start the pre-review checks: the demo package and DONE readiness, and the gate's shared work."""
     started = time.monotonic()
@@ -63,6 +73,7 @@ async def begin(workspace: Path, demo_package: str) -> PreReview:
         checks_started=time.time(),
         reuse_refused=", ".join(harness),
         child_lanes=True,
+        classify_uncertain=True,
     )
     return PreReview(work, problems, started=started)
 
@@ -72,18 +83,26 @@ async def check(checked: PreReview, workspace: Path, timeline: _timeline._Timeli
     work = checked.work
     checks_rel = _session_config._checks_rel(_session_config._project_name, _session_config._layout())
     if (workspace / checks_rel).is_file():
-        checks_problem = await _supervise_support._run_declared_checks(workspace, timeline, work.junit_dir)
+        checks_problem = await _supervise_support._run_declared_checks(
+            workspace, timeline, work.junit_dir, request_id=work.request_id
+        )
         # What the run left for the gate: whether it timed out (and why), the image.
         left = timeline.checks or {}
         work.checks_load = left.get("load", "")
         work._image = left.get("image")
         if isinstance(checks_problem, _capacity.ChecksNoCapacity):
             checked.checks_capacity = checks_problem.capacity
+        elif isinstance(checks_problem, _capacity.ChecksUncertain):
+            work.harness_faults.append(str(checks_problem))
         else:
             # A run cut off while its lanes found no room is the cluster's: the gate's own run may find it.
             work.checks_timed_out = left.get("timed_out", "")
         checked.checks_seconds = time.monotonic() - checked.started
-        if checks_problem and not checked.checks_capacity:
+        if (
+            checks_problem
+            and not checked.checks_capacity
+            and not isinstance(checks_problem, _capacity.ChecksUncertain)
+        ):
             checked.problems.append(checks_problem)
             checked.check_failed = True
     else:

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import difflib
 import json
+import math
 import os
 import re
 import shutil
@@ -54,6 +54,8 @@ from flyte_agent_factory._bridge import _write_atomic
 # a lazy import left `_delegation` out of the bundle (every project died at startup).
 from flyte_agent_factory._errors import REMOTE_ERRORS
 from flyte_agent_factory._process import ClaudeProcess
+from flyte_agent_factory._prompt_comparison import _prompt_keys as _prompt_keys
+from flyte_agent_factory._prompt_comparison import _same_prompt as _same_prompt
 
 
 def _tell_human_first(what: str) -> str:
@@ -237,6 +239,7 @@ async def _run_declared_checks(
     junit_dir: Path | None = None,
     *,
     script: str | None = None,
+    request_id: str = "",
 ) -> str:
     """Run the project's `checks.sh`; return what is wrong ("" when it passes).
 
@@ -247,9 +250,19 @@ async def _run_declared_checks(
     working. How it went is left in `timeline.checks` (`load`, `timed_out`, `image`), for the pre-review row
     and the gate.
     """
+    if junit_dir is not None and not request_id:
+        raise ValueError("child lanes require a durable request identity")
     started = time.monotonic()
     timeline.phase("checks")
-    timeline.activity(f"running declared checks ({_CHECKS_TIMEOUT_S}s limit)")
+    project = _gate_base.project_dir(
+        workspace, _session_config._project_name, _session_config._layout(), _session_config._project_folder
+    )
+    timeout_s = (
+        _capacity.scale_suite_timeout(project, os.environ, _CHECKS_TIMEOUT_S, 120)
+        if junit_dir is not None
+        else _CHECKS_TIMEOUT_S
+    )
+    timeline.activity(f"running declared checks ({timeout_s}s limit)")
     tail = bytearray()
     code = 1
     timed_out = False
@@ -283,6 +296,9 @@ async def _run_declared_checks(
     env = _session_setup._session_env(dict(os.environ))
     if junit_dir is not None:
         env[_gate_tests.PYTEST_JUNIT_ENV] = str(junit_dir)
+        # Checks and the gate can run the same lane for one DONE request.
+        env["AGENT_FACTORY_LANE_REQUEST_ID"] = "checks-" + request_id
+        env["AGENT_FACTORY_LANE_HEAD"] = await _head_sha(workspace)
         env[_gate_tests.SLOW_LANE_ENV] = "child"
         # The project's own venv cannot attach to this run, so a checks.sh that launches its lanes from it
         # falls back to this loaded pod; the supervisor's interpreter can (the launcher below uses it too).
@@ -292,8 +308,10 @@ async def _run_declared_checks(
         image = await asyncio.to_thread(_gate_tests._run_image, workspace, _gate_tests._launcher_env())
         env[_gate_tests.TEST_LANE_ENV] = str(_gate_tests.write_lane_launcher(junit_dir / "lane", image))
         # The launcher must report before the limit kills `checks.sh` and everything it started. The limit is
-        # load-adjusted, so it never comes sooner than this wall-clock budget.
-        env[_capacity.LANE_BUDGET_ENV] = str(_CHECKS_TIMEOUT_S - 120)
+        # load-adjusted, so it never comes sooner than this wall-clock budget. Round up to avoid losing a
+        # whole second to fractional setup time; the 120-second cleanup reserve absorbs the rounding.
+        remaining = timeout_s - (time.monotonic() - started)
+        env[_capacity.LANE_BUDGET_ENV] = str(max(1, math.ceil(remaining - 120)))
         env = _gate_base.set_xdist_env(env)
         if image:
             # For a checks.sh that starts its lanes itself rather than through the launcher.
@@ -313,10 +331,21 @@ async def _run_declared_checks(
         tail.extend(str(exc).encode())
         log.write_bytes(tail)
     else:
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        main_thread = threading.current_thread() is threading.main_thread()
+        previous_handler = signal.getsignal(signal.SIGTERM) if main_thread else None
+
+        def stop() -> None:
+            if task is not None and not task.cancelling():
+                task.cancel()
+
+        if main_thread:
+            loop.add_signal_handler(signal.SIGTERM, stop)
         # Drain as it runs: communicate() would retain an unbounded build log.
         reader = asyncio.create_task(capture())
         try:
-            clock = _load_clock.LoadClock(_CHECKS_TIMEOUT_S, proc.pid)
+            clock = _load_clock.LoadClock(max(0, timeout_s - (time.monotonic() - started)), proc.pid)
 
             async def wait_for_exit() -> int:
                 # asyncio's pending wait() can also wait for pipe EOF. Polling
@@ -339,11 +368,20 @@ async def _run_declared_checks(
             timed_out = True
             code = 124
         finally:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.killpg(proc.pid, signal.SIGKILL)
+            _gate_base._signal_group(proc.pid, signal.SIGTERM)
+            deadline = time.monotonic() + _gate_base._TERM_GRACE_S
+            # The shell can exit while a launcher in its group is still cleaning up.
+            try:
+                while _gate_base._group_exists(proc.pid) and time.monotonic() < deadline:
+                    await asyncio.sleep(min(0.05, max(0, deadline - time.monotonic())))
+            finally:
+                _gate_base._signal_group(proc.pid, signal.SIGKILL)
             await finish_reader()
             await proc.wait()
             log.write_bytes(tail)
+            if main_thread:
+                loop.remove_signal_handler(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, previous_handler)
     duration = time.monotonic() - started
     timeline.checks = {"ok": not code, "duration_s": round(duration, 1), "at": time.time()}
     if clock is not None:
@@ -360,54 +398,15 @@ async def _run_declared_checks(
         return ""
     timeout = ""
     if timed_out and clock is not None:
-        timeout = f" (timed out: {_CHECKS_TIMEOUT_S} s limit; {clock.attribution()})"
+        timeout = f" (timed out: {timeout_s} s limit; {clock.attribution()})"
     if junit_dir is not None and (reasons := _capacity.decide_checks_outcome(junit_dir)):
         problem = f"`{script}` failed with exit code {code}{timeout}: {_capacity.explain(reasons)}"
         return _capacity.ChecksNoCapacity(problem, reasons)
+    if junit_dir is not None and (uncertain := _capacity.describe_uncertain_checks(junit_dir)):
+        return _capacity.ChecksUncertain(uncertain)
     infrastructure = _capacity.label_infrastructure_failures(junit_dir) if junit_dir is not None else ""
     label = f" {infrastructure}." if infrastructure else ""
     return f"`{script}` failed with exit code {code}{timeout}.{label} Output tail: {log_rel}"
-
-
-def _prompt_keys(summary: str) -> tuple[str, str]:
-    """Return a permission prompt's command and its rejection reason, normalised for comparison.
-
-    Claude Code draws the command, then a model-written description of it, then (for some
-    commands) the reason it asks. The description is reworded on every retry, so it is left
-    out: it is the capitalised line with no colon, as is the "Bash command" header. Commands
-    starting with environment assignments can also be capitalised, so keep those. A reason
-    is a capitalised line with a colon ("Dangerous rm operation on ...: <target>"), and only
-    the part before the target counts. Everything but letters and digits is dropped, so a
-    redraw whose spaces were squashed out compares equal to a normal one.
-    """
-    commands, reasons = [], []
-    for line in summary.split("\n"):
-        line = line.strip()
-        if not line[:1].isupper() or re.match(r"[A-Za-z_][A-Za-z0-9_]*=", line):
-            commands.append(line)
-        elif ":" in line:
-            reasons.append(line.partition(":")[0])
-
-    def key(parts: list[str]) -> str:
-        return re.sub(r"[^a-z0-9]", "", " ".join(parts).lower())
-
-    return key(commands), key(reasons)
-
-
-def _same_prompt(a: str, b: str) -> bool:
-    """Whether two declined permission prompts are the same one, or a near-identical retry of it.
-
-    The same if the commands match or the rejection reasons do (`rm -rf build/*` and
-    `rm -rf "$OUT"` raise the same one). Fuzzily rather than exactly, because the renderer
-    drops different letters on every redraw of the same menu (qa: six "different" prompts for
-    one retried command). An empty key says nothing, so it matches nothing.
-    """
-
-    def close(x: str, y: str) -> bool:
-        return bool(x and y) and difflib.SequenceMatcher(None, x, y).ratio() >= 0.8
-
-    (command_a, reason_a), (command_b, reason_b) = _prompt_keys(a), _prompt_keys(b)
-    return close(command_a, command_b) or close(reason_a, reason_b)
 
 
 def _flat(summary: str, limit: int = 0) -> str:
@@ -627,6 +626,17 @@ async def _compact_between_rounds(
         except asyncio.TimeoutError:
             pass
     return False
+
+
+def _name_lane_request(request: str, capacity_attempts: int) -> str:
+    """Name a pre-review's lane request: its DONE request, made new by each retry after no capacity.
+
+    The old name would replay the verdict it found, so the retry placed nothing. A new one is safe: no
+    capacity is only reported once every child of the request is confirmed terminal, so none is left to
+    reattach to.
+    An interrupted request (70/76) recovers with the attempt count it had, so it keeps its name.
+    """
+    return f"{request}-capacity-{capacity_attempts}" if request and capacity_attempts else request
 
 
 async def _head_sha(workspace: Path) -> str:

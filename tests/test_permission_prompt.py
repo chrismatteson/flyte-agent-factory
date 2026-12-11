@@ -807,3 +807,11 @@ def test_a_partial_onboarding_cursor_does_not_disarm_first_run_rules(tmp_path, m
     proc._consume("❯ ")
     proc._consume("No, exit\n  Yes, I accept\nEnter to confirm · Esc to cancel\n")
     assert typed == ["\x1b[B\r"]
+
+
+def test_prompt_comparison_helpers_are_bundled_with_supervisor():
+    import sys
+
+    module = sys.modules["flyte_agent_factory._prompt_comparison"]
+    assert _supervise_support._prompt_keys is module._prompt_keys
+    assert _supervise_support._same_prompt is module._same_prompt

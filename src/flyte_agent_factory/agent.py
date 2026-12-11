@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import json
 import os
 import re
@@ -55,6 +56,8 @@ from flyte_agent_factory import (
     _codex_login,
     _context_guard,
     _demo_checks,
+    _done_ingress,
+    _done_journal,
     _gates,
     _gcp,
     _git,
@@ -85,6 +88,7 @@ from flyte_agent_factory import (
     _standards_select,
     _state,
     _state_pod,
+    _state_store,
     _subagent_run,
     _supervise,
     _supervise_support,
@@ -199,11 +203,8 @@ def _secrets() -> list[flyte.Secret]:
     return secrets
 
 
-# Whether the project image carries Chromium and the Playwright MCP server, so
-# a session browses in its own pod rather than contending for the shared app.
-# A deploy-time choice because a TaskEnvironment's image is fixed at deploy,
-# and because a project that never browses should not pay Chromium's cold
-# start. The per-run `browser` argument still decides whether to *start* it.
+# A deploy-time choice: a TaskEnvironment's image is fixed at deploy, and projects that never browse
+# should not pay Chromium's cold start. The per-run `browser` argument still decides whether to start it.
 _IN_POD_BROWSER = _names.getenv("AGENT_FACTORY_BROWSER", "1") not in ("0", "false", "")
 
 
@@ -211,9 +212,7 @@ _IN_POD_BROWSER = _names.getenv("AGENT_FACTORY_BROWSER", "1") not in ("0", "fals
 #: secret set on the TaskEnvironment at deploy time. `agent-factory` is only the default for local and dev
 #: use; no factory deploy path registers it.
 _ENV_NAME = _names.getenv("AGENT_FACTORY_ENV_NAME") or "agent-factory"
-#: A sub-agent launched from a pod is built from this module as imported there, so the name rides into
-#: the pod in `env_vars` below; each slot gets its own name so the registry never holds one
-#: `agent-factory-subagent` that means different slots depending on who deployed last.
+#: Each slot gets its own sub-agent name through `env_vars` so deployments do not overwrite each other.
 _SUBAGENT_ENV_NAME = _names.getenv("AGENT_FACTORY_SUBAGENT_ENV_NAME") or "agent-factory-subagent"
 _PROFILE_SLOT = (
     next((slot for slot in _session_config._PROFILE.slots if slot.env == _ENV_NAME), None)
@@ -230,27 +229,7 @@ env = flyte.TaskEnvironment(
     name=_ENV_NAME,
     **_state_pod.environment_kwargs(_session_config._PROFILE, "factory"),
     # Modules reached lazily (`_factory` and its deps; the `credential-grant` command) must ship explicitly.
-    include=(
-        "_factory.py",
-        "_deploy.py",
-        "_factory_base.py",
-        "_factory_envs.py",
-        "_factory_gardening.py",
-        "_factory_grants.py",
-        "_factory_live.py",
-        "_factory_meters.py",
-        "_factory_policy.py",
-        "_factory_recreate.py",
-        "_factory_status.py",
-        "_factory_usage.py",
-        "_grants_cli.py",
-        "_lane_shards.py",
-        "_oss_follow.py",
-        "_seal_launch.py",
-        "_tick_guard.py",
-        # The gate launches this by name; importing it would also register its task environment.
-        "_slow_lane.py",
-    ),
+    include=_session_config.SLOT_INCLUDE,
     # The voice stack rides along with the browser: a session asked to narrate
     # cannot usefully install 3GB of wheels mid-recording, and a browser-less
     # project has nothing to record anyway.
@@ -714,6 +693,15 @@ async def project(
     timeline.delegations = delegations
     ci_status = CiStatus(BRIDGE_DIR, lambda: _session_setup._pr, timeline.row)
     credentials, grant_env = _grants_supervisor.start_credentials(project_name, timeline, bridge)
+    try:
+        journal_key = hashlib.sha256(run_name.encode()).hexdigest()
+        journal = _done_journal.Journal(_state_store.current(), f"done/{journal_key}")
+        done_session = _done_ingress.start_private_session(journal)
+        capability_path = done_session.__enter__()
+    except BaseException:
+        credentials.close()
+        raise
+    grant_env = {**grant_env, "AGENT_FACTORY_DONE_CAPABILITY": str(capability_path)}
 
     # The inbox listens before the session exists, so a `/stop` typed while the session is starting is
     # heard without an author turn. Its other messages wait for `session`, which is set below.
@@ -768,6 +756,7 @@ async def project(
     except BaseException:
         inbox.cancel()
         credentials.close()
+        done_session.__exit__(*sys.exc_info())
         _seal_session.end()
         raise
     if len(_usage._author_engines()) > 1:
@@ -834,6 +823,7 @@ async def project(
                     demo_package=demo_package,
                     pinned_acceptance=_session_config.BASE_DIR / ".acceptance-pinned",
                     delegations=delegations,
+                    journal=journal,
                 ),
                 "pump",
                 timeline,
@@ -964,6 +954,7 @@ async def project(
         credentials.close()  # before the final checkpoint: nothing of a grant outlives the project
         # A clean exit or crash can also leave background tools writing into the workspace.
         await _inbox._stop_author(proc, timeline)
+        done_session.__exit__(None, None, None)
         _seal_session.end()  # before the final checkpoint, so the record it carries is complete
         if not waiter.done():
             waiter.cancel()

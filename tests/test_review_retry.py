@@ -23,7 +23,8 @@ PASS = (True, "", None, "")
 
 
 @pytest.fixture
-def workspace(request):
+def workspace(request, monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "review-retry-test-session")
     return request.getfixturevalue("repo")
 
 

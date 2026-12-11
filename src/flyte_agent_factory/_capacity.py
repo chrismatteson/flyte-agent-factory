@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from xml.etree import ElementTree
+
+from flyte_agent_factory import _lane_shards
 
 #: `_slow_lane.CAPACITY`, copied (as `_gate_tests._LANE_NOT_RUN` is): importing `_slow_lane` declares a
 #: task environment as a side effect. On this exit the launcher recorded no completion and ran nothing
@@ -24,6 +27,62 @@ LANE_BUDGET_ENV = "AGENT_FACTORY_LANE_BUDGET_S"
 #: Seconds to wait before re-running a pre-review that found no capacity: the first, second and third retry.
 #: A fourth capacity outcome escalates to the human.
 RETRY_BACKOFF_S = (5 * 60, 10 * 60, 20 * 60)
+
+#: The profile's `[policy] LANE_CONCURRENCY`, as the session exports it to the lane launcher.
+LANE_CONCURRENCY_ENV = "AGENT_FACTORY_LANE_CONCURRENCY"
+
+
+class LaneConcurrencyError(ValueError):
+    """`AGENT_FACTORY_LANE_CONCURRENCY` is set to something that is not a whole number, 1 or more."""
+
+
+def is_valid_lane_concurrency(text: str) -> bool:
+    """Say whether `text` is a cap: ASCII digits only, at least 1 (no sign, spaces or other numerals)."""
+    # `int()` alone accepts " 2", "+2" and "١" (an Arabic-Indic one), which a profile rejects.
+    return text.isascii() and text.isdecimal() and int(text) >= 1
+
+
+def parse_lane_concurrency(text: str) -> int | None:
+    """Return the cap in `text`, None when it is unset (empty); raise `LaneConcurrencyError` otherwise."""
+    if not text:
+        return None
+    if not is_valid_lane_concurrency(text):
+        raise LaneConcurrencyError(f"{LANE_CONCURRENCY_ENV} = {text!r} must be a whole number, 1 or more")
+    return int(text)
+
+
+def scale_suite_timeout(project: Path, env: Mapping[str, str], default: int, margin: int) -> int:
+    """Return the full-suite limit, allowing both lanes to share a configured child cap.
+
+    An invalid cap returns `default`, unscaled: the launcher refuses that cap before submitting anything,
+    so no lane waits on it, and its refusal (naming the variable) is what the run reports.
+    """
+    try:
+        cap = parse_lane_concurrency(env.get(LANE_CONCURRENCY_ENV, ""))
+    except LaneConcurrencyError:
+        return default
+    if cap is None:
+        return default
+    files = _lane_shards.discover_test_files(project)
+    weights: list[float] = []
+    for lane in ("not slow", "slow"):
+        durations = {
+            **_lane_shards.read_seed_durations(project, lane),
+            **_lane_shards.read_durations(project, lane),
+        }
+        durations = {
+            name: seconds for name, seconds in durations.items() if math.isfinite(seconds) and seconds >= 0
+        }
+        weights.extend(_lane_shards.weigh_files(project, files, durations).values())
+    try:
+        max_shards = max(1, int(env.get("AGENT_FACTORY_LANE_MAX_SHARDS", "8")))
+    except ValueError:
+        max_shards = 8
+    # One long file can dominate even with spare slots. Each shard may also spend five minutes
+    # in spot and on-demand queues; double the work estimate for setup and measurement variation.
+    work = max(sum(weights) / cap, max(weights, default=0))
+    estimated = math.ceil(2 * work + math.ceil(2 * max_shards / cap) * 300) + margin
+    return max(default, estimated)
 
 
 def read_reason(junit: Path) -> str:
@@ -88,11 +147,13 @@ def decide_checks_outcome(directory: Path) -> str:
 _INFRASTRUCTURE = {
     "setup": "could not set up its environment (infrastructure, not the change's tests)",
     "upload": "could not upload the tree to the cluster (infrastructure, not the change's tests)",
+    "infrastructure": "has an unresolved remote outcome (infrastructure; recover the same request)",
+    "uncertain": "has an uncertain remote outcome (infrastructure; child may still run; retry later)",
 }
 
 
 def label_infrastructure_failures(directory: Path) -> str:
-    """Return a sentence naming each lane that failed on setup or upload, or "" when none did.
+    """Return a sentence naming lanes with infrastructure outcomes, or "" when none did.
 
     These are not capacity (waiting does not help) and still fail the checks, but the agent that reads the
     bounce must not take them for failing tests.
@@ -121,6 +182,37 @@ def count_junit_failures(directory: Path) -> int:
         cases = root.iter("testcase")
         failed += sum(case.find("failure") is not None or case.find("error") is not None for case in cases)
     return failed
+
+
+def describe_uncertain_checks(directory: Path) -> str:
+    """Describe uncertain remote outcomes unless another lane proves a test failure."""
+    if count_junit_failures(directory):
+        return ""
+    records = [(path, _read_record(path)) for path in sorted(directory.glob("*.xml.result"))]
+    if any(
+        record
+        and (
+            (record.get("completed") is True and record.get("code") not in (0, 5))
+            or (
+                record.get("completed") is False
+                and record.get("outcome") not in ("uncertain", "infrastructure", "capacity")
+            )
+        )
+        for _, record in records
+    ):
+        return ""
+    return "; ".join(
+        f"{path.name.removesuffix('.xml.result')} lane: {record.get('reason') or 'remote outcome unknown'}; "
+        "infrastructure outcome uncertain, child may still run; retry later before review"
+        for path, record in records
+        if record
+        and record.get("completed") is False
+        and (record.get("outcome"), record.get("code")) in {("uncertain", 76), ("infrastructure", 70)}
+    )
+
+
+class ChecksUncertain(str):
+    """A declared check whose remote lane outcome is unknown."""
 
 
 class ChecksNoCapacity(str):

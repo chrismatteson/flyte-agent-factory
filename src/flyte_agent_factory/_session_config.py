@@ -585,3 +585,41 @@ CODEX_TOKEN_ENV_VAR = _secret_env.CODEX_TOKEN_ENV_VAR
 def _codex_account() -> str:
     """Return the meter account of the Codex credential pods use: the access token's secret."""
     return f"codex {CODEX_TOKEN_SECRET}"
+
+
+# Modules loaded by name or lazily must be included in the slot bundle.
+SLOT_INCLUDE = (
+    "_factory.py",
+    "_deploy.py",
+    "_done_ingress.py",
+    "_factory_base.py",
+    "_factory_envs.py",
+    "_factory_gardening.py",
+    "_factory_grants.py",
+    "_factory_live.py",
+    "_factory_meters.py",
+    "_factory_policy.py",
+    "_factory_recreate.py",
+    "_factory_status.py",
+    "_factory_usage.py",
+    "_grants_cli.py",
+    "_lane_launcher.py",
+    "_lane_controller.py",
+    "_lane_admission.py",
+    "_lane_snapshot.py",
+    "_lane_dynamic_remote.py",
+    "_lane_recovery.py",
+    "_lane_claims.py",
+    "_lane_remote.py",
+    "_lane_report.py",
+    "_lane_permit.py",
+    "_lane_script.py",
+    "_lane_shards.py",
+    "_oss_follow.py",
+    "_seal_launch.py",
+    "_state_bucket.py",
+    "_state_volume.py",
+    "_tick_guard.py",
+    # The gate launches this by name; importing it would also register its task environment.
+    "_slow_lane.py",
+)

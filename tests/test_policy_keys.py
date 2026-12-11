@@ -441,12 +441,16 @@ INTERNAL_VARIABLES = frozenset(
         # Credential grants: the grant service's address and the pod's token for it.
         "AGENT_FACTORY_GRANTS_TOKEN",
         "AGENT_FACTORY_GRANTS_URL",
+        # The supervisor supplies the completion capability to the session.
+        "AGENT_FACTORY_DONE_CAPABILITY",
         # Test lanes: the sharded and slow lanes tell their children how to run.
         "AGENT_FACTORY_CPU_MAX_FILE",
         "AGENT_FACTORY_LANE_BUDGET_S",
         "AGENT_FACTORY_LANE_CPUS",
+        "AGENT_FACTORY_LANE_HEAD",
         "AGENT_FACTORY_LANE_JUNIT",
         "AGENT_FACTORY_LANE_MAX_SHARDS",
+        "AGENT_FACTORY_LANE_REQUEST_ID",
         "AGENT_FACTORY_LANE_RUN_HERE",
         "AGENT_FACTORY_LANE_TARGET_S",
         "AGENT_FACTORY_PYTEST_JUNIT_DIR",

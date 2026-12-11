@@ -43,6 +43,7 @@ PASS_TEXT = "all good\nVERDICT: PASS\n"
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch, tmp_path):
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "fake-benchmark-run")
     monkeypatch.setattr(_session_config, "STATE_ROOT", tmp_path / "state")
     monkeypatch.setattr(_session_config, "CONFIG_DIR", tmp_path / "cfg")
     monkeypatch.setattr(_session_config, "_usage", {})

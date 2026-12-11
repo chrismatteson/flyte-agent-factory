@@ -2056,3 +2056,27 @@ def test_hand_loaded_engine_path_does_not_override_direction_suffix(tmp_path):
     profile = _profile.load(str(path))
     assert profile.source_root is None
     assert _profile.parse(profile.deployment_text()).captured_standards() == {}
+
+
+@pytest.mark.parametrize("bad", ["0", "-1", "1.5", "nope", "", " 1", "+1", "1_0", "\u0661"])
+def test_lane_concurrency_must_be_a_positive_integer(bad):
+    text = EXAMPLE.read_text().replace("[policy]", f'[policy]\nLANE_CONCURRENCY = "{bad}"')
+    with pytest.raises(_profile.ProfileError, match="LANE_CONCURRENCY"):
+        _profile.parse(text)
+
+
+def test_lane_concurrency_accepts_one():
+    text = EXAMPLE.read_text().replace("[policy]", '[policy]\nLANE_CONCURRENCY = "1"')
+    assert _profile.parse(text).policy["LANE_CONCURRENCY"] == "1"
+
+
+def test_lane_concurrency_reaches_the_lane_launcher_environment(monkeypatch):
+    """Profile `[policy]` -> the pod's `AGENT_FACTORY_*` env -> `_launcher_command`'s environment."""
+    from flyte_agent_factory import _gate_tests
+
+    text = EXAMPLE.read_text().replace("[policy]", '[policy]\nLANE_CONCURRENCY = "1"')
+    pod_env = _profile.parse(text).policy_env_for(None)
+    assert pod_env["AGENT_FACTORY_LANE_CONCURRENCY"] == "1"
+    monkeypatch.setenv("AGENT_FACTORY_LANE_CONCURRENCY", pod_env["AGENT_FACTORY_LANE_CONCURRENCY"])
+    _, launcher_env = _gate_tests._launcher_command(Path("fast.xml"), ["-m", "not slow"])
+    assert launcher_env["AGENT_FACTORY_LANE_CONCURRENCY"] == "1"

@@ -1,8 +1,0 @@
-# This project folder is itself a copy of https://github.com/unionai-oss/flyte-agent-factory at
-# a119d8bf0f82d52ddf29e3c0384805c0b3496027, imported by this session (commit 301c3a507) as its brief asked.
-# The commit that first adds this file holds that import unchanged, so the gates measure the project's own
-# changes from upstream (`_gate_import.find_workspace_start`, a whole-folder tree), not from an empty folder.
-[[tree]]
-path = "."
-repo = "https://github.com/unionai-oss/flyte-agent-factory"
-commit = "a119d8bf0f82d52ddf29e3c0384805c0b3496027"

@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from . import _lane_shards, _load_clock, _proc_health, _secret_env
@@ -83,6 +84,9 @@ _MAX_TOOL_TIMEOUT = 7200
 _OUTPUT_TAIL = 12000
 
 
+_TERM_GRACE_S = 60.0
+
+
 _CPU_MAX = Path("/sys/fs/cgroup/cpu.max")
 
 
@@ -100,6 +104,10 @@ def set_xdist_env(env: dict[str, str]) -> dict[str, str]:
     return {"PYTEST_XDIST_AUTO_NUM_WORKERS": str(read_cpu_allowance()), **env}
 
 
+class StartFailure(OSError):
+    """The tool could not be started by Popen."""
+
+
 def _run(
     args: list[str],
     cwd: Path,
@@ -107,6 +115,7 @@ def _run(
     env: dict[str, str] | None = None,
     timeout: int = _TOOL_TIMEOUT,
     tail: int | None = _OUTPUT_TAIL,
+    raise_on_start_error: bool = False,
 ) -> tuple[int, str]:
     """Run a tool or git in the workspace, which the session wrote: never with the supervisor's secrets.
 
@@ -135,14 +144,20 @@ def _run(
                 start_new_session=True,
             )
         except FileNotFoundError as exc:
+            if raise_on_start_error:
+                raise StartFailure(str(exc)) from exc
             return 127, f"{exc.filename} not found"
         except PermissionError as exc:
+            if raise_on_start_error:
+                raise StartFailure(str(exc)) from exc
             # A restored workspace can lose exec bits; say so rather than let the supervisor's gate stage die.
             return (
                 126,
                 f"{exc.filename or args[0]} is not executable ({type(exc).__name__}: {exc.strerror or exc})",
             )
         except OSError as exc:
+            if raise_on_start_error:
+                raise StartFailure(str(exc)) from exc
             return (
                 126,
                 f"{exc.filename or args[0]} could not start ({type(exc).__name__}: {exc.strerror or exc})",
@@ -182,9 +197,29 @@ def _describe_timeout(timeout: int, clock: _load_clock.LoadClock) -> str:
     return message
 
 
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+def _group_exists(pid: int) -> bool:
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return False
+
+
+def _signal_group(pid: int, sig: int) -> None:
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pid, sig)
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    _signal_group(proc.pid, signal.SIGTERM)
+    deadline = time.monotonic() + _TERM_GRACE_S
+    # The leader can exit before its launchers finish their cleanup.
+    while _group_exists(proc.pid) and time.monotonic() < deadline:
+        proc.poll()
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    _signal_group(proc.pid, signal.SIGKILL)
     proc.wait()
 
 

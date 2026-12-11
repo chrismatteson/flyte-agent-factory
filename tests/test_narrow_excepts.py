@@ -465,6 +465,7 @@ def test_flyte_supports_the_gcp_bootstrap_input_type():
 #: and leaves the run with nothing driving it.
 #: +1 (finding check): a check that cannot run must keep the judge's findings, not sink the round, so the
 #: call's failure is caught here, reported on the timeline, and the verdict fails closed.
+#: The DONE journal handler is pinned separately: Ruff treats its logging call as reporting.
 BROAD_HANDLER_SITES = 13
 
 
@@ -483,10 +484,30 @@ def test_the_broad_handlers_are_pinned_to_the_boundary_sites():
         text=True,
         check=True,
     )
-    hits = [
-        f"{Path(h['filename']).relative_to(ROOT)}:{h['location']['row']}" for h in json.loads(result.stdout)
-    ]
+    diagnostics = json.loads(result.stdout)
+    hits = [f"{Path(h['filename']).relative_to(ROOT)}:{h['location']['row']}" for h in diagnostics]
     assert len(hits) == BROAD_HANDLER_SITES, "\n".join(hits)
+    sites = {
+        (
+            str(Path(h["filename"]).relative_to(ROOT)),
+            Path(h["filename"]).read_text().splitlines()[h["location"]["row"] - 1].strip(),
+        )
+        for h in diagnostics
+    }
+    assert not any(path == "src/flyte_agent_factory/_done_ingress.py" for path, _ in sites)
+    import ast
+
+    tree = ast.parse((ROOT / "src/flyte_agent_factory/_supervise.py").read_text())
+    assert any(
+        isinstance(node, ast.ExceptHandler)
+        and isinstance(node.type, ast.Name)
+        and node.type.id == "Exception"
+        and any(
+            isinstance(child, ast.Constant) and child.value == "DONE journal snapshot failed: %s"
+            for child in ast.walk(node)
+        )
+        for node in ast.walk(tree)
+    )
 
 
 # --- suppressions carry a reason -------------------------------------------------------------- #
@@ -616,3 +637,18 @@ async def test_the_session_feed_reports_a_failed_poll_with_its_traceback(capsys)
     await _session_log.feed_loop(Tail(), lines.append, stop, every=0.01)  # type: ignore[arg-type]
     assert lines == ["[session] transcript poll failed: torn line"]
     assert "ValueError: torn line" in capsys.readouterr().err
+
+
+def test_suppression_checker_recognizes_sanitized_logging():
+    import ast
+
+    from flyte_agent_factory import _gates
+
+    def handler(body):
+        tree = ast.parse(f"while True:\n try: pass\n except Exception as exc:\n  {body}\n")
+        return next(n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler))
+
+    assert _gates._reports_exception(
+        handler('logging.exception("failed: %s", type(exc).__name__, exc_info=False)')
+    )
+    assert not _gates._reports_exception(handler('print("failed", type(exc).__name__, file=sys.stderr)'))

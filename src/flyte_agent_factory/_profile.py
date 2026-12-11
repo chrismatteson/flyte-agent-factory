@@ -26,6 +26,7 @@ from types import MappingProxyType
 from typing import Any, TypedDict, cast
 
 from . import (
+    _capacity,
     _git,
     _github,
     _names,
@@ -498,6 +499,8 @@ def _policy(table: Mapping[str, Any], section: str, where: str) -> Mapping[str, 
         if key in NUMERIC_POLICY:
             kind, minimum, wanted = NUMERIC_POLICY[key]
             try:
+                if key == "LANE_CONCURRENCY" and not _capacity.is_valid_lane_concurrency(value):
+                    raise ValueError(value)
                 number = kind(value)
                 if not math.isfinite(number) or number < minimum:
                     raise ValueError(value)

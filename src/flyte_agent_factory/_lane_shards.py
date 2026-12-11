@@ -8,11 +8,13 @@ pytest starts.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -341,3 +343,54 @@ def build_shard_args(shards: Sequence[Sequence[str]]) -> list[list[str]]:
     rest = sorted(f for shard in shards[1:] for f in shard)
     first = [*plugin, "--lane-shard=" + json.dumps({"exclude": rest})]
     return [first] + [[*plugin, "--lane-shard=" + json.dumps({"only": list(s)})] for s in shards[1:]]
+
+
+def pack_history(root: Path, git: tuple[str, ...]) -> bytes:
+    """Return a git bundle of the repository's HEAD, or nothing when it has no commit.
+
+    Nothing too when `root` is a subdirectory of the repository: HEAD holds the other paths as well, and the
+    container commits the packed tree instead (`commit_packed_tree`).
+    """
+    if subprocess.run(
+        [*git, "-C", str(root), "rev-parse", "-q", "--verify", "HEAD"], capture_output=True
+    ).returncode:
+        return b""
+    top = subprocess.run(
+        [*git, "-C", str(root), "rev-parse", "--show-toplevel"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if Path(top).resolve() != root.resolve():
+        return b""
+    with tempfile.TemporaryDirectory(prefix="slow-lane-") as tmp:
+        bundle = Path(tmp) / "history.bundle"
+        subprocess.run(
+            [*git, "-C", str(root), "bundle", "create", "-q", str(bundle), "HEAD"],
+            check=True,
+            capture_output=True,
+        )
+        return bundle.read_bytes()
+
+
+def pack_tree(root: Path, names: list[str], excluded: set[str]) -> bytes:
+    """Return a gzipped tar of the repository's working tree, without VCS data or virtualenvs."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for name in names:
+            path = root / name
+            # `ls-files` still lists a tracked file that was deleted from the working tree.
+            if excluded & set(Path(name).parts) or not path.exists():
+                continue
+            tar.add(path, arcname=name, recursive=False)
+    return buffer.getvalue()
+
+
+def list_worktree_files(root: Path, git: tuple[str, ...]) -> list[str]:
+    """Return the tracked and untracked-but-not-ignored files, relative to `root`."""
+    out = subprocess.run(
+        [*git, "-C", str(root), "ls-files", "-co", "--exclude-standard", "-z"],
+        check=True,
+        capture_output=True,
+    ).stdout
+    return [name for name in out.decode().split("\0") if name]

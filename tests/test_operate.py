@@ -616,6 +616,42 @@ def test_slot_bundle_carries_lazy_queue_imports(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_slot_fallback_bundle_carries_done_ingress(tmp_path):
+    import subprocess
+    import sys
+    import textwrap
+
+    code = textwrap.dedent("""\
+        import asyncio
+        import os
+        from pathlib import Path
+        import subprocess
+        import sys
+        import tarfile
+        from unittest.mock import patch
+
+        from flyte._code_bundle.bundle import build_code_bundle
+        from flyte_agent_factory import agent
+
+        root = Path(agent.__file__).resolve().parents[1]
+        destination = Path(sys.argv[1])
+        with patch("flyte._code_bundle._utils._ruff_is_available", return_value=False):
+            bundle = asyncio.run(build_code_bundle(root, dryrun=True, copy_bundle_to=destination))
+        extracted = destination / "bundle"
+        with tarfile.open(bundle.tgz) as archive:
+            archive.extractall(extracted, filter="data")
+        subprocess.run(
+            [sys.executable, "-c", "from pathlib import Path; "
+             "from flyte_agent_factory import _done_ingress; "
+             "assert Path(_done_ingress.__file__).resolve().is_relative_to(Path.cwd()); "
+             "assert callable(_done_ingress.start_private_session) and callable(_done_ingress.enqueue)"],
+            cwd=extracted, env=dict(os.environ, PYTHONPATH=str(extracted)), check=True,
+        )
+    """)
+    result = subprocess.run([sys.executable, "-c", code, str(tmp_path)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def test_every_package_module_loads_with_the_agent():
     """The deploy bundles only modules loaded at import time: a lazily imported `_delegation`
     was left out and every project died at startup with ModuleNotFoundError."""
@@ -639,7 +675,9 @@ def test_every_package_module_loads_with_the_agent():
     # `_board_events`, `_loop` and `_loop_flow` also run only on the factory side.
     # `_isolation_canary` is a probe run by the factory side, never imported by a slot.
     # `_promote` runs from chat through ops/promote.py. `_slow_lane` runs as a subprocess and ships
-    # via include; `_lane_shards`, its planner, is the gate's too (`_gate_base` reads the CPU quota with it).
+    # via include, along with `_lane_permit`, `_lane_report` and `_lane_script`;
+    # its planner `_lane_shards` ships too.
+    # The lane recovery modules are not yet used by the slot or its launcher.
     # The `_factory_*` modules are `_factory`'s own and ship with it (the slot env's `include`).
     # `_bootstrap*` is the setup command (ops/bootstrap.py) run from an engine checkout on a person's machine.
     # `_seal_launch` is `_factory`'s (the slot env's `include`); `_seal_report` is the operator's report tool.
@@ -657,7 +695,8 @@ def test_every_package_module_loads_with_the_agent():
         "_bootstrap_github,_bootstrap_keys,_bootstrap_profile,_bootstrap_state,_bootstrap_steps,_code_closure,_deploy,_deploy_apps,_deploy_child,_deploy_reads,_deployer,"
         "_factory,_factory_base,_factory_envs,_factory_gardening,"
         "_factory_grants,_factory_live,_factory_mcp,_factory_meters,_factory_policy,_factory_recreate,"
-        "_factory_status,_factory_usage,_grant_page,_grants_cli,_image_user,_isolation_canary,_loop,_loop_flow,"
+        "_factory_status,_factory_usage,_grant_page,_grants_cli,_image_user,_isolation_canary,_lane_admission,_lane_claims,_lane_controller,_lane_dynamic_remote,"
+        "_lane_launcher,_lane_permit,_lane_recovery,_lane_remote,_lane_report,_lane_script,_lane_snapshot,_loop,_loop_flow,"
         "_mcp_budget,_mcp_redact,_oss_follow,_planner,_planner_facts,_planner_runtime,_promote,_reconcile,_seal_launch,_seal_report,_slow_lane,_state_bucket,_state_volume,_tick_guard,"
         "_timefmt,_webhook,voice"
     )

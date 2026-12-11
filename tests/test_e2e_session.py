@@ -99,6 +99,7 @@ class Rehearsal:
 
 @pytest.fixture(autouse=True)
 def fast_loop(monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "e2e-test-session")
     monkeypatch.setattr(_session_config, "POLL_EVERY_S", 0.05)
 
 

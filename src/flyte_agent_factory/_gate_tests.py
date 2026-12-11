@@ -224,7 +224,7 @@ def read_junit(directory: Path, since: float, head: str) -> JunitRun | None:
 def _changed_tests_pass(cases: list[JunitCase], relative: list[str]) -> bool:
     """Whether every changed test file has tests in `cases` and all of them passed.
 
-    False covers "cannot tell" too (a file the run did not collect): the caller then runs the tests
+    False covers "cannot tell" too (a file the run did not collect): the caller may then run the tests
     itself, which also gives the failure message.
     """
     for path in relative:
@@ -247,6 +247,7 @@ class LaneRun(NamedTuple):
     no_pytest: bool
     #: Why the lane was not run (`_capacity`), else "".
     capacity: str
+    uncertain: bool = False
 
 
 @dataclasses.dataclass
@@ -260,10 +261,17 @@ class HeadRun:
     #: Why a lane was not run: the cluster had no room for it (`_capacity`). It was not run here either, so
     #: the run is incomplete; its `code` is that of the lanes that did run.
     capacity: str = ""
+    #: A launcher may have left remote children running.
+    uncertain: bool = False
+    confirmed_failure: bool = False
 
 
-def judge_shared_run(shared: HeadRun | None, code: int) -> _gate_base.Status:
+def judge_shared_run(
+    shared: HeadRun | None, code: int, *, classify_uncertain: bool = False
+) -> _gate_base.Status:
     """Return the status of a rule that judged the shared head run: NO_CAPACITY when it is only incomplete."""
+    if shared is not None and classify_uncertain and shared.uncertain and not shared.confirmed_failure:
+        return _gate_base.Status.HARNESS_FAULT
     if shared is not None and shared.capacity and not code:
         return _gate_base.Status.NO_CAPACITY
     return _gate_base.Status.from_exit(code)
@@ -272,22 +280,45 @@ def judge_shared_run(shared: HeadRun | None, code: int) -> _gate_base.Status:
 #: What `_slow_lane.main` exits with under `--no-local` when the lane did not run in a child action
 #: (`_slow_lane.NOT_RUN`, copied for the reason `SLOW_LANE_ENV` gives).
 _LANE_NOT_RUN = 75
+_LANE_UNCERTAIN = 76
+_LANE_INFRASTRUCTURE = 70
 #: What it exits with when its children were placed but could not set up the lane
 #: (`_slow_lane.SETUP_UNAVAILABLE`).
 _LANE_SETUP_UNAVAILABLE = 78
-#: Set to "1", a lane the child actions could not run for a reason that is not capacity, setup or the change
-#: (no image looked up, a launcher that could not attach or crashed) runs on this pod, labelled `ran here`,
-#: even in a run. Off by default: on a 2- or 4-CPU pod the whole lane overruns the limits it was sent from.
+#: Set to "1", a lane that provably started no child (no image looked up, a launcher that never started or
+#: exited 75 before it uploaded or submitted anything) runs on this pod, labelled `ran here`, even in a run.
+#: Off by default: on a 2- or 4-CPU pod the whole lane overruns the limits it was sent from. It never applies
+#: when any attempt may have left a child running: the lane then stays uncertain (70) with nothing run here.
 RUN_HERE_ENV = "AGENT_FACTORY_LANE_RUN_HERE"
 
 
 def _runs_here_when_not_run() -> bool:
-    """Return whether a lane the child actions could not run is to run here (`RUN_HERE_ENV`)."""
+    """Return whether a lane that started no child is to run here (`RUN_HERE_ENV`)."""
     return os.environ.get(RUN_HERE_ENV) == "1"
 
 
 #: The launcher's plan, its first line: never the reason a lane did not run.
 _LANE_PLAN = re.compile(r"slow lane: \d+ test files, ")
+
+
+def _is_launcher_record(record: object) -> bool:
+    """Whether a lane completion record has a shape the launcher writes (outcome checked by the caller)."""
+    if not isinstance(record, dict) or type(record.get("code")) is not int:
+        return False
+    if record.get("completed") is True:
+        return record["code"] in range(6)
+    if record.get("completed") is not False:
+        return False
+    if record.get("outcome") == "capacity":
+        return record["code"] == _capacity.LANE_NO_CAPACITY and bool(str(record.get("reason") or "").strip())
+    return (record.get("outcome"), record["code"]) in (
+        ("uncertain", 76),
+        ("infrastructure", 70),
+        ("ran out", 1),
+        ("out of memory", 1),
+        ("setup", 78),
+        ("upload", 74),
+    )
 
 
 #: Prints `image=<the image this run's root action runs on>`. In the supervisor `FLYTE_INTERNAL_IMAGE` names
@@ -369,7 +400,7 @@ def write_lane_launcher(directory: Path, image: str = "") -> Path:
 
     `image` is the run's own image (`_run_image`): the child must use it, as `FLYTE_INTERNAL_IMAGE` here is
     the plain Flyte image without git. Without it the child would fail setup, so the launcher does not offer
-    the child: in a run it exits `_LANE_NOT_RUN` without running the lane, and outside one it runs it here.
+    the child: in a run it exits 75 and records an infrastructure failure, and outside one it runs it here.
     With an image, in a run, the launcher passes `--no-local`: if it cannot attach, the lane is not run here.
     `RUN_HERE_ENV` set to "1" opts back into running such a lane here, labelled, as outside a run.
     Only the image name is written: no credential or other env value.
@@ -386,14 +417,12 @@ def write_lane_launcher(directory: Path, image: str = "") -> Path:
         mode = f"AGENT_FACTORY_SLOW_LANE=child FLYTE_INTERNAL_IMAGE={shlex.quote(image)}"
         setup = ""
         if os.environ.get("FLYTE_INTERNAL_EXECUTION_ID") and not _runs_here_when_not_run():
-            # In a run, a launcher that then cannot attach (no controller in the interpreter, no run context)
-            # does not take the lane onto this pod either: it exits `_LANE_NOT_RUN`, as the gate's does.
             flags = "--no-local "
     elif os.environ.get("FLYTE_INTERNAL_EXECUTION_ID") and not _runs_here_when_not_run():
         # A run is attached, so this pod is the one whose limits a whole lane overran: the lane is not run
-        # here either. It ends with `_LANE_NOT_RUN`, which no pytest run exits with, and says why.
-        notice = "the run's image could not be looked up, so this lane is not run in a child action, nor here"
-        mode, setup = "", f"echo {shlex.quote('test lane: ' + notice)} >&2\nexit {_LANE_NOT_RUN}\n"
+        # here either. Keep the launcher's exit contract while recording why the checks could not run.
+        code = code.replace("main()", "main(missing_image=True)")
+        mode, setup = "", ""
     else:
         # No run to attach to (CI, a laptop), or `RUN_HERE_ENV` opted in: the lane runs here, not silently.
         why = (
@@ -431,8 +460,11 @@ def _run_head_pytest(
     action first (the deployed launcher). A lane the cluster had no room for is not run here: the run says
     so in `capacity`. A launcher that failed for any other reason (a failed upload, a crash) fails its lane
     without running it here. Only a run with no child lanes (none attached, no slow marker)
-    runs its lanes here, and the output says so; a run with no image looked up runs nothing. With
-    `RUN_HERE_ENV` set to "1", a lane not run for those other reasons runs here instead, labelled `ran here`.
+    runs its lanes here, and the output says so; a run with no image looked up runs nothing.
+    A launcher that sent nothing (Popen failed, or it exited 75 with no record or capacity reason) is retried
+    once; if neither attempt sent anything, the lane fails without running here with the launcher's own code,
+    or with `RUN_HERE_ENV` runs here. A launcher that may have sent something and left no valid outcome never
+    runs here: its children may still be running.
     Returns None when pytest is not installed, which the rules report as an image defect themselves.
     """
     env = _gate_base.set_xdist_env(
@@ -460,6 +492,10 @@ def _run_head_pytest(
                 else "no run to look the image up in"
             )
             skipped_children = f"child lanes not used ({why}): ran here\n"
+    request_id = work.request_id if work else os.environ.get("AGENT_FACTORY_LANE_REQUEST_ID", "")
+    if in_children and not request_id:
+        raise ValueError("child lanes require a durable request identity")
+    head_sha = work.head_sha if work else ""
     with tempfile.TemporaryDirectory(prefix="factory-junit-") as scratch:
 
         def run_lane(number: int) -> LaneRun:
@@ -470,32 +506,150 @@ def _run_head_pytest(
                 result = Path(scratch) / f"{number}.json"
                 launcher, launcher_env = _launcher_command(junit, lanes[number], result)
                 launcher_env["FLYTE_INTERNAL_IMAGE"] = image
-                # Leaves the launcher time to report before `TEST_TIMEOUT` kills it.
-                launcher_env[_capacity.LANE_BUDGET_ENV] = str(_gate_base.TEST_TIMEOUT - 100)
-                try:
-                    code, output = _gate_base._run(
-                        launcher, project, env=launcher_env, timeout=_gate_base.TEST_TIMEOUT, tail=None
-                    )
-                except OSError as exc:
-                    code, output = 127, f"launcher could not start: {exc}"
+                launcher_env["AGENT_FACTORY_LANE_REQUEST_ID"] = request_id
+                launcher_env["AGENT_FACTORY_LANE_HEAD"] = head_sha
+                timeout = _capacity.scale_suite_timeout(project, launcher_env, _gate_base.TEST_TIMEOUT, 100)
+                # Leave the launcher time to report before its parent kills it.
+                launcher_env[_capacity.LANE_BUDGET_ENV] = str(timeout - 100)
+                # Whether every attempt provably sent nothing: Popen failed, or the launcher exited 75, which
+                # `_slow_lane.main` does only before any upload or submit, and left no record or capacity
+                # reason. One attempt that may have submitted is enough to keep a child possibly running.
+                all_not_sent = True
+                retry_note = ""
+                for attempt in range(2):
+                    try:
+                        code, output = _gate_base._run(
+                            launcher,
+                            project,
+                            env=launcher_env,
+                            timeout=timeout,
+                            tail=None,
+                            raise_on_start_error=True,
+                        )
+                        if code != _LANE_NOT_RUN or result.exists() or _capacity.read_reason(junit):
+                            all_not_sent = False
+                        if attempt == 0 and result.exists():
+                            try:
+                                recorded = json.loads(result.read_text())
+                                same_request = not (work and work.request_id and work.head_sha) or (
+                                    isinstance(recorded, dict)
+                                    and recorded.get("request_id") == work.request_id
+                                    and recorded.get("head") == work.head_sha
+                                )
+                                if (
+                                    same_request
+                                    and isinstance(recorded, dict)
+                                    and recorded.get("completed") is False
+                                    and (recorded.get("outcome"), recorded.get("code"))
+                                    in (("infrastructure", 70), ("uncertain", 76))
+                                ):
+                                    result.unlink()
+                                    junit.unlink(missing_ok=True)
+                                    continue
+                                if not (same_request and _is_launcher_record(recorded)):
+                                    # An invalid record is an uncertain outcome: reopen the same durable
+                                    # request, which reattaches to or reads its shards by name.
+                                    retry_note = "child lane relaunched after invalid pytest completion\n"
+                                    result.unlink()
+                                    junit.unlink(missing_ok=True)
+                                    continue
+                            except ValueError:
+                                retry_note = "child lane relaunched after invalid pytest completion\n"
+                                result.unlink(missing_ok=True)
+                                junit.unlink(missing_ok=True)
+                                continue
+                            except OSError:
+                                pass
+                        if (
+                            attempt == 0
+                            and not result.exists()
+                            and code != _capacity.LANE_NO_CAPACITY
+                            and not _capacity.read_reason(junit)
+                        ):
+                            # A submitted child may still be running; reopen the same durable request.
+                            junit.unlink(missing_ok=True)
+                            continue
+                        break
+                    except (_gate_base.StartFailure, PermissionError, FileNotFoundError) as exc:
+                        # Popen could not exec the launcher: no process, so no child.
+                        code, output = 127, f"launcher could not start: {exc}"
+                        if attempt == 0:
+                            continue
+                    except OSError as exc:
+                        all_not_sent = False
+                        code, output = _LANE_UNCERTAIN, f"launcher failed: {exc}"
+                        if attempt == 0 and not result.exists():
+                            junit.unlink(missing_ok=True)
+                            continue
+                        break
+                output = retry_note + output
                 # Completion survives report/download failures and a later launcher crash. Junit alone
                 # cannot distinguish a pytest failure from an import failure in the launcher.
+                completion_problem = "invalid pytest completion"
                 try:
                     completion = json.loads(result.read_text())
+                    if (
+                        work
+                        and work.request_id
+                        and work.head_sha
+                        and (
+                            not isinstance(completion, dict)
+                            or completion.get("request_id") != work.request_id
+                            or completion.get("head") != work.head_sha
+                        )
+                    ):
+                        raise ValueError("completion belongs to another gate request")
                     if (
                         isinstance(completion, dict)
                         and completion.get("completed") is False
                         # A record with no outcome name is not one the launcher writes: it is invalid below.
-                        and completion.get("outcome") not in (None, "", "capacity")
+                        and type(completion.get("code")) is int
+                        and (completion.get("outcome"), completion["code"])
+                        in (
+                            ("uncertain", 76),
+                            ("infrastructure", 70),
+                            ("ran out", 1),
+                            ("out of memory", 1),
+                            ("setup", 78),
+                            ("upload", 74),
+                        )
                     ):
                         # The lane ended for a reason that is not the cluster's (the change made a shard slow
                         # or big, or the environment cannot set up): the suite here would fail the same way.
-                        failure = f"child lane failed: {completion.get('reason') or 'a shard did not run'}"
-                        lane_code = completion.get("code")
-                        if type(lane_code) is not int or lane_code == 0:
-                            lane_code = 1
+                        failure = (
+                            "child lane uncertain (infrastructure; retry later, child may still run)"
+                            if completion.get("outcome") in {"uncertain", "infrastructure"}
+                            else "child lane failed"
+                        )
+                        failure += f": {completion.get('reason') or 'a shard did not run'}"
+                        lane_code = completion["code"]
                         note = f"{failure}; not run here either\n"
-                        return LaneRun(lane_code, note + output, time.monotonic() - started, False, "")
+                        return LaneRun(
+                            lane_code,
+                            note + output,
+                            time.monotonic() - started,
+                            False,
+                            "",
+                            completion.get("outcome") in {"uncertain", "infrastructure"},
+                        )
+                    if (
+                        isinstance(completion, dict)
+                        and completion.get("completed") is False
+                        and completion.get("outcome") == "capacity"
+                        and type(completion.get("code")) is int
+                        and completion.get("code") == _capacity.LANE_NO_CAPACITY
+                        and isinstance(completion.get("reason"), str)
+                        and completion["reason"].strip()
+                    ):
+                        reason = completion["reason"]
+                        reason = f"{'fast' if lanes[number] == ['-m', 'not slow'] else 'slow'} lane: {reason}"
+                        return LaneRun(
+                            _capacity.LANE_NO_CAPACITY,
+                            f"child lane not run ({reason}); not run here either\n" + output,
+                            time.monotonic() - started,
+                            False,
+                            reason,
+                        )
                     if (
                         not isinstance(completion, dict)
                         or completion.get("completed") is not True
@@ -504,46 +658,53 @@ def _run_head_pytest(
                     ):
                         raise ValueError("invalid pytest completion")
                 except FileNotFoundError:
-                    evidence = "missing pytest completion"
+                    completion_problem = "missing pytest completion"
+                    reason = _capacity.read_reason(junit)
+                    if code == _capacity.LANE_NO_CAPACITY or (
+                        reason and code not in (-9, -15, 124, 137, 143)
+                    ):
+                        reason = reason or "launcher exited 69 without a capacity reason"
+                        reason = f"{'fast' if lanes[number] == ['-m', 'not slow'] else 'slow'} lane: {reason}"
+                        return LaneRun(
+                            _capacity.LANE_NO_CAPACITY,
+                            f"child lane not run ({reason}); not run here either\n" + output,
+                            time.monotonic() - started,
+                            False,
+                            reason,
+                        )
                 except (OSError, ValueError):
-                    evidence = "invalid pytest completion"
+                    pass
                 else:
                     return LaneRun(completion["code"], output, time.monotonic() - started, False, "")
-                # No capacity is not a launcher failure: running the lane here is what overran the limits.
-                # The launcher ran nothing locally and wrote no result; its reason file says why.
-                reason = _capacity.read_reason(junit)
-                if code == _capacity.LANE_NO_CAPACITY or reason:
-                    reason = reason or f"no capacity: the launcher exited {code} without saying why"
-                    reason = f"{'fast' if lanes[number] == ['-m', 'not slow'] else 'slow'} lane: {reason}"
-                    note = f"child lane not run ({reason}); not run here either\n"
-                    return LaneRun(
-                        _capacity.LANE_NO_CAPACITY, note + output, time.monotonic() - started, False, reason
-                    )
+                # A failed launcher can leave a partial report: it is not evidence of any run. Its own first
+                # `slow lane:` line after its plan is the reason; the Flyte controller logs ahead of it.
+                junit.unlink(missing_ok=True)
                 said = [
                     line
                     for line in output.splitlines()
                     if line.startswith("slow lane:") and not _LANE_PLAN.match(line)
                 ]
-                if code == _LANE_SETUP_UNAVAILABLE:
-                    # The children ran and could not build the lane: the environment, neither capacity nor
-                    # the change. The whole suite on this pod is what overran the limits, so it fails here.
-                    note = "child lane could not set up its environment; not run here either\n"
-                    return LaneRun(code, note + output, time.monotonic() - started, False, "")
-                # The launcher's own first `slow lane:` line after its plan is the reason (cannot attach,
-                # upload failed); the Flyte controller logs ahead of it.
                 reason = said[0] if said else (output.strip().splitlines() or ["no output"])[-1]
                 if code != _LANE_NOT_RUN:
-                    reason = f"exit {code}: {reason}"
-                    reason += f"; {evidence}"
-                # A lane runs on the session pod only when no run is attached. Here one is, so the suite on
-                # this pod is what overran the limits before: the lane fails without running, and it is
-                # neither capacity nor a pass. Keep the launcher's own code when it is a failure of its own.
-                # A failed launcher can leave a partial report: it is not evidence of any run.
-                junit.unlink(missing_ok=True)
+                    reason = f"exit {code}: {reason}; {completion_problem}"
+                if not all_not_sent:
+                    # Without an outcome, an attempt that may have submitted may have left children running.
+                    return LaneRun(
+                        _LANE_INFRASTRUCTURE,
+                        f"child lane uncertain; not run here either ({reason}); "
+                        "infrastructure outcome, retry later; child may still run\n" + output,
+                        time.monotonic() - started,
+                        False,
+                        "",
+                        True,
+                    )
+                # No attempt sent anything (Popen failed, or exit 75 before any upload or submit), so no
+                # child exists that a local run could race. In a run this pod is the one the lane was sent
+                # away from: the lane fails with the launcher's own code, neither capacity nor a pass,
+                # unless opted in.
                 if not _runs_here_when_not_run():
                     note = f"child lane not run ({reason}); not run here either\n"
-                    lane_code = code if code not in range(6) else 1
-                    return LaneRun(lane_code, note + output, time.monotonic() - started, False, "")
+                    return LaneRun(code, note + output, time.monotonic() - started, False, "")
                 # Opted in (`RUN_HERE_ENV`): the lane runs below, on this pod, and says so.
                 note = f"child lane not run ({reason}): ran here\n"
             command = [interpreter, "-m", "pytest", "-q", f"--junitxml={junit}", *lanes[number]]
@@ -577,6 +738,8 @@ def _run_head_pytest(
         cases,
         runs[1].seconds if slow_lane else 0.0,
         capacity,
+        any(run.uncertain for run in runs),
+        any(run.code not in (0, 5, _capacity.LANE_NO_CAPACITY) and not run.uncertain for run in runs),
     )
 
 
@@ -589,6 +752,7 @@ class GateWork:
     rule that needs the head tree's tests run them once for all. Without either, each rule runs what it needs.
     """
 
+    request_id: str = ""
     junit_dir: Path | None = None
     checks_started: float = 0.0
     #: The test-harness files the round changed: set, the junit `checks.sh` left is not trusted.
@@ -598,6 +762,7 @@ class GateWork:
     trusted_base: str = ""
     #: The pre-review sets this: the head run sends its lanes to child actions (see `_run_head_pytest`).
     child_lanes: bool = False
+    classify_uncertain: bool = False
     #: Set when `checks.sh` ran this tree's suite and was cut off at its limit (the attribution says whether
     #: load or the suite): a second full run on the same pod would only be as loaded, so none is made.
     checks_timed_out: str = ""
@@ -817,6 +982,10 @@ def _judge_tests(
     # The head tree's tests may already have run (checks.sh, or the one run a pytest rule shares): the changed
     # tests' outcomes are read from it rather than run again.
     shared = work.head_pytest(project) if work is not None and python_tests else None
+    if shared is not None and shared.uncertain:
+        if work is not None and work.classify_uncertain and not shared.confirmed_failure:
+            return _gate_base.Status.HARNESS_FAULT, shared.output
+        return 1, shared.output
     if shared is not None and shared.capacity and not shared.code:
         # Running the changed tests here is not a substitute for the suite, and was what overran the limits.
         return _gate_base.Status.NO_CAPACITY, _capacity.explain(shared.capacity)

@@ -11,6 +11,7 @@ import pytest
 
 from flyte_agent_factory import (
     _capacity,
+    _gate_base,
     _gate_tests,
     _gates,
     _lane_shards,
@@ -31,7 +32,9 @@ def _check(
     checks.write_text("exit 1\n")
     timeline = _timeline._Timeline()
 
-    async def run_declared_checks(workspace: Path, timeline_: Any, junit_dir: Path | None) -> str:
+    async def run_declared_checks(
+        workspace: Path, timeline_: Any, junit_dir: Path | None, *, request_id: str = ""
+    ) -> str:
         timeline_.checks = left
         return problem
 
@@ -76,3 +79,42 @@ def test_the_load_clock_and_the_worker_count_read_one_quota(tmp_path, monkeypatc
 
     assert _load_clock.cpu_allowance() == _lane_shards.read_cpu_quota(tmp_path / "cpu.max") == quota
     assert _lane_shards.read_cpu_allowance(tmp_path / "cpu.max") == workers
+
+
+def test_uncertain_checks_hold_review_without_a_project_failure(tmp_path, monkeypatch):
+    problem = _capacity.ChecksUncertain("fast lane: child may still run")
+    checked = _check(tmp_path, monkeypatch, problem, {})
+    assert checked.problems == [] and not checked.check_failed
+    assert checked.work.harness_faults == ["fast lane: child may still run"]
+
+
+def test_uncertain_lane_records_preserve_real_failures(tmp_path):
+    (tmp_path / "fast.xml.result").write_text(
+        '{"completed": false, "outcome": "uncertain", "code": 76, "reason": "child may still run"}'
+    )
+    (tmp_path / "slow.xml.result").write_text('{"completed": true, "code": 0}')
+    assert "fast lane" in _capacity.describe_uncertain_checks(tmp_path)
+    assert "child may still run" in _capacity.describe_uncertain_checks(tmp_path)
+    (tmp_path / "slow.xml.result").write_text('{"completed": true, "code": 1}')
+    assert _capacity.describe_uncertain_checks(tmp_path) == ""
+
+
+def test_gate_classifies_uncertain_run_without_hiding_other_failure():
+    uncertain = _gate_tests.HeadRun(76, "child may still run", None, uncertain=True)
+    assert (
+        _gate_tests.judge_shared_run(uncertain, 76, classify_uncertain=True)
+        is _gate_base.Status.HARNESS_FAULT
+    )
+    uncertain.confirmed_failure = True
+    assert _gate_tests.judge_shared_run(uncertain, 76, classify_uncertain=True) is _gate_base.Status.FAIL
+
+
+def test_request_identity_is_stable_across_restart_and_scoped_to_session_and_review():
+    first = _pre_review.name_review_request("run-one", "a" * 40, "DONE: ready", 1)
+    assert first == _pre_review.name_review_request("run-one", "a" * 40, "DONE: ready", 1)
+    assert first != _pre_review.name_review_request("run-two", "a" * 40, "DONE: ready", 1)
+    assert first != _pre_review.name_review_request("run-one", "b" * 40, "DONE: ready", 1)
+    assert first != _pre_review.name_review_request("run-one", "a" * 40, "DONE: changed", 1)
+    assert first != _pre_review.name_review_request("run-one", "a" * 40, "DONE: ready", 2)
+    assert _pre_review.name_review_request("", "a" * 40, "DONE: ready", 1) == ""
+    assert _pre_review.name_review_request("run-one", "", "DONE: ready", 1) == ""

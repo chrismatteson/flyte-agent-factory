@@ -41,9 +41,8 @@ import sys
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Coroutine, Iterable
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import flyte.errors
 
@@ -60,6 +59,8 @@ if TYPE_CHECKING:
     from ._bridge_common import _Close, _withdrawn_close, open_replacement, parse_approval
     from ._bridge_common import _write_atomic as _write_atomic
     from ._bridge_common import gave_up_path as gave_up_path
+    from ._bridge_status import _DelegationResult as _DelegationResult
+    from ._bridge_status import _format_status_line as _format_status_line
     from ._bridge_triage import TriageMixin, _print_decided
     from ._bridge_triage import pending_path as pending_path
     from ._browser_gate import Gate
@@ -81,6 +82,8 @@ else:
         open_replacement,
         parse_approval,
     )
+    from flyte_agent_factory._bridge_status import _DelegationResult as _DelegationResult
+    from flyte_agent_factory._bridge_status import _format_status_line as _format_status_line
     from flyte_agent_factory._bridge_triage import (
         TriageMixin,
         _print_decided,
@@ -497,36 +500,6 @@ def _withdraw(target: str, reason: str) -> int:
     return 1
 
 
-class _DelegationResult(TypedDict):
-    state: str
-    error: NotRequired[str]
-    summary: NotRequired[str]
-    patch: NotRequired[str]
-    partial_patch: NotRequired[str]
-    plan: NotRequired[str]
-    task_patch: NotRequired[str]  # a sealed project's worker edits to the task repo; apply inside it
-    engine: NotRequired[str]
-    until: NotRequired[float]  # Unix seconds, UTC (the same clock as factory.status's paused.until)
-    probe_at: NotRequired[float]  # when the wait ends early to re-check a remembered limit, before `until`
-
-
-def _format_status_line(job_id: str, result: _DelegationResult, now: float) -> str:
-    """One `delegate status` line: `<id> <state>`.
-
-    A waiting job names its engine and reset: `<id> waiting for <engine> until HH:MM UTC`, or
-    `... until YYYY-MM-DD HH:MM UTC` when the reset is not today (UTC, judged at `now`). An earlier
-    re-check of a remembered limit follows as `; re-check at HH:MM UTC`.
-    """
-    if result["state"] != "waiting" or "engine" not in result or "until" not in result:
-        return f"{job_id} {result['state']}"
-    until = datetime.fromtimestamp(result["until"], timezone.utc)
-    today = datetime.fromtimestamp(now, timezone.utc).date()
-    when = f"{until:%H:%M}" if until.date() == today else f"{until:%Y-%m-%d %H:%M}"
-    recheck = result.get("probe_at")
-    again = f"; re-check at {datetime.fromtimestamp(recheck, timezone.utc):%H:%M} UTC" if recheck else ""
-    return f"{job_id} waiting for {result['engine']} until {when} UTC{again}"
-
-
 def delegate_cli(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     explicit_submit = bool(argv and argv[0] == "submit")
@@ -701,8 +674,28 @@ def note_cli(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     root = ensure_dirs()
+    ident = uuid.uuid4().hex
     with (root / NOTES).open("a") as fh:
-        fh.write(json.dumps({"at": time.time(), "message": args.message}) + "\n")
+        fh.write(json.dumps({"at": time.time(), "message": args.message, "id": ident}) + "\n")
+    capability_path = os.environ.get("AGENT_FACTORY_DONE_CAPABILITY", "")
+    if capability_path:
+        from flyte_agent_factory import _done_ingress, _supervise_support
+
+        if _supervise_support._declares_done(args.message):
+            try:
+                capability = json.loads(Path(capability_path).read_text())
+                for attempt in range(3):
+                    try:
+                        _done_ingress.enqueue(
+                            capability["path"], capability["capability"], ident, args.message
+                        )
+                        break
+                    except _done_ingress.IngressError:
+                        if attempt == 2:
+                            raise
+            except (OSError, ValueError, KeyError, TypeError, _done_ingress.IngressError):
+                print("DONE enqueue failed; the supervisor will retry the recorded note", file=sys.stderr)
+                return 1
     return 0
 
 
@@ -1448,6 +1441,10 @@ class Bridge(TriageMixin):
         only ever add bytes, so an offset cannot lose one. A trailing line with
         no newline yet is a writer mid-write and is left for the next call.
         """
+        return [message for _, message in self.drain_note_records()]
+
+    def drain_note_records(self) -> list[tuple[str | None, str]]:
+        """Read notes with their ingress IDs; older records have no ID."""
         path = self.root / NOTES
         try:
             with path.open("rb") as fh:
@@ -1462,7 +1459,9 @@ class Bridge(TriageMixin):
         out = []
         for line in chunk[: end + 1].decode("utf-8", "replace").splitlines():
             try:
-                out.append(redact_tokens(json.loads(line)["message"]))
+                record = json.loads(line)
+                ident = record.get("id")
+                out.append((ident if isinstance(ident, str) else None, redact_tokens(record["message"])))
             except (json.JSONDecodeError, KeyError):
                 continue
         return out

@@ -41,6 +41,8 @@ from . import (
     _vendored,
     _waivers,
 )
+from ._gate_coverage import _is_test_file as _is_test_file
+from ._gate_coverage import uncovered_changed_lines as uncovered_changed_lines
 
 _SOURCE_SUFFIXES = {
     ".py",
@@ -153,7 +155,7 @@ _changed_paths = _gate_start.list_changed_paths  # the commit-path lister lives 
 
 #: Files that decide what a pytest run reports. The session can write them, so a junit `checks.sh` left is
 #: evidence only when the round changed none of them; otherwise the gate runs the tests itself.
-#: `_slow_lane.py` is what checks.sh runs to make slow.xml, `_lane_shards.py` plans and merges its shards;
+#: `_slow_lane.py`, `_lane_shards.py` and `_lane_script.py` run the lane and produce slow.xml;
 #: the package's `__init__.py`, `child.py`, `_names.py`, `_resources.py` and `_profile_resources.py` load
 #: before it writes it. Python imports `sitecustomize`, `usercustomize` and `*.pth` files at start-up, a
 #: `pytest`, `_pytest` or `py` module anywhere on the path shadows the real one, `uv.lock` picks what is
@@ -163,7 +165,9 @@ _TEST_HARNESS = re.compile(
     r"(^|/)(checks\.sh|conftest\.py|pyproject\.toml|pytest\.ini|setup\.cfg|tox\.ini|uv\.lock"
     r"|sitecustomize\.py|usercustomize\.py|pytest\.py|py\.py|_slow_lane\.py|_lane_shards\.py)$"
     r"|(^|/)_pytest/|(^|/)(pytest|py)/__init__\.py$|\.pth$"
-    r"|(^|/)src/flyte_agent_factory/(__init__|child|_names|_resources|_profile_resources)\.py$"
+    r"|(^|/)src/flyte_agent_factory/(__init__|child|_capacity|_lane_permit|_lane_script|_names|_resources|_profile_resources)\.py$"
+    r"|(^|/)src/flyte_agent_factory/(_lane_[a-z_]+|_state_[a-z_]+|_errors|_auth|_git|_github"
+    r"|_policy|_roles|_profile(?:_[a-z_]+)?|_standards(?:_bundle|_select)?)\.py$"
     r"|(^|/)ops/package_skill\.py$"  # checks.sh runs its --check on the skill zips
 )
 
@@ -880,7 +884,9 @@ def standards_results(
             note = "\n".join(n for n in (prepared, known.describe() if known is not None else "") if n)
             record(
                 rule.ident,
-                _gate_tests.judge_shared_run(shared, code),
+                _gate_tests.judge_shared_run(
+                    shared, code, classify_uncertain=bool(work and work.classify_uncertain)
+                ),
                 shlex.join(command) + "\n" + output + (f"\n{note}" if note else ""),
             )
 
@@ -1053,47 +1059,6 @@ def target_ci_result(checkout: Path, repo: str = "", *, against_base: bool = Tru
             judged.not_run += one.not_run
     ran = [f"`{item.command}`" for steps in jobs for item, run in steps if not run.skipped]
     return _target_verdict(rule, judged, "ran " + ", ".join(ran), skipped + "".join(f"\n{h}" for h in held))
-
-
-def _is_test_file(relative: str) -> bool:
-    """Whether a project-relative path is a test module: coverage configs commonly omit those."""
-    path = PurePosixPath(relative)
-    return (
-        path.name == "conftest.py"
-        or path.name.startswith("test_")
-        or path.name.endswith("_test.py")
-        or bool({"test", "tests"} & set(path.parts[:-1]))
-    )
-
-
-def uncovered_changed_lines(report: dict[str, Any], checkout: Path, changed: dict[str, set[int]]) -> set[str]:
-    """`path:line` of changed lines coverage.py's JSON report says did not run or left a branch untaken.
-
-    A changed Python file that is not a test and is not in the report at all was never imported, so
-    nothing ran in it: all its changed lines are uncovered.
-    """
-    uncovered: set[str] = set()
-    # A file outside the checkout (imported from a PYTHONPATH directory or site-packages) is not the change.
-    files = {
-        str(path.relative_to(checkout) if path.is_absolute() else path): data
-        for name, data in report.get("files", {}).items()
-        if not (path := Path(name)).is_absolute() or path.is_relative_to(checkout)
-    }
-    reported = set(files)
-    for relative, lines in changed.items():
-        if relative.endswith(".py") and relative not in reported and not _is_test_file(relative):
-            uncovered.update(f"{relative}:{n}" for n in lines)
-    for relative, data in files.items():
-        lines = changed.get(relative, set())
-        missing = set(data.get("missing_lines", []))
-        uncovered.update(f"{relative}:{n}" for n in missing & lines)
-        # A branch into a line that never ran is already reported as that line.
-        uncovered.update(
-            f"{relative}:{src}"
-            for src, dest in data.get("missing_branches", [])
-            if src in lines and dest not in missing
-        )
-    return uncovered
 
 
 def _target_coverage_result(project: Path, checkout: Path, repo: str = "", new: bool = False) -> Result:

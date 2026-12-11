@@ -939,6 +939,7 @@ def test_real_playwright_mcp_through_the_gate(tmp_path, clock):
                 for line in text.splitlines()
                 if "[ref=" in line and '"' in line
             }
+            assert "Next page" in found and "Press me" in found, text
             return found["Next page"], found["Press me"]
 
         link, button = refs()

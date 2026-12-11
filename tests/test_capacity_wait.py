@@ -23,9 +23,11 @@ class Checks:
     def __init__(self, no_capacity: int | float) -> None:
         self.no_capacity = no_capacity
         self.calls = 0
+        self.request_ids: list[str] = []
 
     async def __call__(self, *args, **kwargs) -> str:
         self.calls += 1
+        self.request_ids.append(kwargs.get("request_id", ""))
         if self.calls > self.no_capacity:
             return ""
         return _capacity.ChecksNoCapacity("`checks.sh` failed: " + _capacity.explain(REASON), REASON)
@@ -56,6 +58,29 @@ async def test_a_capacity_only_pre_review_retries_by_itself_and_then_reviews(rig
     assert checks.calls == 2 and rig.timeline._phase["kind"] == "done"
     assert rig.timeline.preflight_bounces == 0  # the review's own pass message is all the agent hears
     assert not any("Not done yet" in m for m in rig.proc.submitted)
+    await rig.finish()
+
+
+async def test_a_capacity_retry_runs_the_lanes_under_a_new_request_identity(rig, monkeypatch):
+    """The same identity would replay the lanes' no-capacity verdict instead of placing new shards."""
+    monkeypatch.setenv("FLYTE_INTERNAL_EXECUTION_ID", "run-1")
+
+    async def head_sha(workspace):
+        return "0" * 40
+
+    monkeypatch.setattr(_supervise_support, "_head_sha", head_sha)
+    checks = Checks(1)
+    use(monkeypatch, checks)
+
+    rig.start()
+    await rig.advance(120)
+    await settle(rig, lambda: checks.calls >= 1 and any("retrying in 5 min (1/3)" in r for r in rig.rows()))
+    await rig.advance(5 * 60)
+    await settle(rig, lambda: rig.timeline._phase["kind"] == "done")
+
+    first, retry = checks.request_ids
+    assert first and retry and retry != first, checks.request_ids
+    assert retry == first + "-capacity-1"
     await rig.finish()
 
 
@@ -271,7 +296,9 @@ async def _run_checks(tmp_path, body: str):
     checks.write_text(body)
     junit = tmp_path / "junit"
     junit.mkdir()
-    return await _supervise_support._run_declared_checks(tmp_path, _timeline._Timeline(), junit)
+    return await _supervise_support._run_declared_checks(
+        tmp_path, _timeline._Timeline(), junit, request_id="test-request"
+    )
 
 
 async def test_a_lane_that_failed_without_a_junit_makes_the_checks_a_failure_not_capacity(tmp_path):
@@ -387,3 +414,15 @@ def test_setup_and_upload_records_are_not_capacity(tmp_path):
 
         assert _capacity.decide_checks_outcome(tmp_path) == ""
         assert "infrastructure" in _capacity.label_infrastructure_failures(tmp_path)
+
+
+async def test_checks_without_identity_does_not_launch(tmp_path):
+    from flyte_agent_factory import _supervise_support, _timeline
+
+    script = tmp_path / "checks.sh"
+    script.write_text("touch launched\n")
+    with pytest.raises(ValueError, match="request identity"):
+        await _supervise_support._run_declared_checks(
+            tmp_path, _timeline._Timeline(), tmp_path, script=str(script)
+        )
+    assert not (tmp_path / "launched").exists()

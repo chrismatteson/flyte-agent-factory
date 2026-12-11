@@ -83,6 +83,9 @@ class Bridge:
         notes, self._notes = self._notes, []
         return notes
 
+    def drain_note_records(self) -> list[tuple[str | None, str]]:
+        return [(None, note) for note in self.drain_notes()]
+
     def stop_requested(self) -> str | None:
         return None
 

@@ -1,19 +1,24 @@
 # Test lanes on small nodes
 
 Before a finished project goes to review, the pre-review runs the whole test suite twice over: once in the
-project's `checks.sh` (900 s) and once as the standards gate's shared head run (the pytest rules that judge the head tree, 1200 s).
+project's `checks.sh` (900 s by default) and once as the standards gate's shared head run (the pytest rules that judge the head tree, 1200 s by default).
 Both send their two pytest lanes (`-m "not slow"` and `-m slow`) to child actions through
 the `flyte_agent_factory._slow_lane` module when `AGENT_FACTORY_SLOW_LANE=child`. This page is how that works
 on a cluster whose largest placeable node has 2 or 4 CPUs, what the knobs are, and how to read the outcome.
 
-Nothing here skips, samples or waives a test, and no time limit was raised: each lane is split across several
+Nothing here skips, samples or waives a test: each lane is split across several
 small children instead of one big one, and a lane that cannot be placed is reported as such instead of being
 run on the session pod until it times out.
 
 ## How a lane runs
 
-1. The launcher attaches to the run. Without a run (CI, a laptop) the lane runs here as one pytest process,
-   as before.
+1. With `AGENT_FACTORY_SLOW_LANE=child`, the launcher attaches to the run. If it cannot attach, nothing was
+   submitted, so it runs the lane on this pod and says so (`slow lane: running locally, cannot attach to a
+   Flyte run (<reason>)`). With `--no-local`, as the gate and `checks.sh` pass it, it instead prints
+   `slow lane: no attach (<reason>); --no-local, so it was not run here` and exits 75, and the caller decides
+   (see `AGENT_FACTORY_LANE_RUN_HERE` below): outside a run, or opted in, the caller runs the lane here; in a
+   run it fails the lane with `not run here either`. Without `AGENT_FACTORY_SLOW_LANE=child` the launcher runs
+   the lane here, or exits 75 with `--no-local`.
 2. It lists the test files under `tests/` and weighs each by its duration in the last run of the same lane
    (cached per repository and per lane under `${XDG_CACHE_HOME:-~/.cache}/factory-lanes/`), else by the
    repository's own record in `tests/lane_durations.json` (`{lane: {file: seconds}}`, so that a pod that has
@@ -25,8 +30,8 @@ run on the session pod until it times out.
    (the whole budget less on-demand's queue bound). Such a file would run out in every child, so it is split
    by test into the fewest equal parts that fit, named `<file>#i/k`: part `i` is the file's collected tests
    whose position modulo `k` is `i`, so every test of it runs in exactly one shard.
-4. It uploads the tree and its history once, and submits every shard at once, on spot first. A shard
-   expected to run longer than on-demand would have left after a full spot wait goes on-demand first instead,
+4. It freezes the tree, history, plan and deadline for a stable request and submits shards subject to the
+   configured concurrency cap, on spot first. A shard expected to run longer than on-demand would have left after a full spot wait goes on-demand first instead,
    with the runtime of the whole budget, and to spot only if on-demand has no room; the launcher prints
    `slow lane: shard i/N (<files>): about <s>s, more than the <s>s on-demand would have left after waiting
    for spot; on-demand first`. A shard is expected to take its seconds over its CPUs, but no less than its
@@ -55,28 +60,112 @@ and the default is used.
 | Variable | Default | Meaning |
 |---|---|---|
 | `AGENT_FACTORY_LANE_CPUS` | 2 | CPUs per shard. Set it to the size of the cluster's typical placeable node. |
-| `AGENT_FACTORY_LANE_MAX_SHARDS` | 8 | The most shards a lane is split into (the most children at once). |
+| `AGENT_FACTORY_LANE_MAX_SHARDS` | 8 | The most shards a lane is split into; a concurrency cap can further limit simultaneous attempts. |
 | `AGENT_FACTORY_LANE_TARGET_S` | 300 | The runtime a shard is planned for. With the lane's estimated seconds it sets the shard count. |
-| `AGENT_FACTORY_LANE_BUDGET_S` | 1100 | The caller's wall budget for the lane. `checks.sh` gets 780 (its 900 s less 120), the gate 1100 (1200 less 100). Each attempt's `max_runtime` is what is left when it is submitted, less its queue bound, so that no attempt can end past the budget. A retry that would get less than 60 s is not submitted; the shard is then capacity (`no budget left for a retry after waiting for capacity`). |
-| `AGENT_FACTORY_LANE_RUN_HERE` | unset | Set to `1` to run on the session pod, labelled `ran here`, a lane the child actions could not run for a reason that is not capacity, setup or the change (no image looked up, a launcher that could not attach or crashed). Off by default, even in a run: on a 2- or 4-CPU pod the whole lane overruns the limits it was sent away from. A lane without capacity is never run here. |
+| `AGENT_FACTORY_LANE_BUDGET_S` | 1100 | The lane's wall budget. With default suite limits, `checks.sh` gets 780 s (900 less 120), the gate 1100 s (1200 less 100). With a configured concurrency cap, suite limits can grow and the lane budget grows with them. Attempts must fit their queue bound and at least 60 s of runtime in the remaining budget. |
+| `AGENT_FACTORY_LANE_RUN_HERE` | unset | Read by the gate and `checks.sh` in a run. Set to `1`, a lane that provably started no child runs on this pod, labelled `ran here`: the run's image could not be looked up, the launcher process could not start (127), or it exited 75 before uploading or submitting anything. Unset, such a lane fails with `not run here either` and the launcher's code (75 or 127). It never applies to a launcher that ran and left no valid record: its children may still be running, so the lane is uncertain (70) and nothing runs here. |
 
 A shard's resources follow from its CPUs (`_resources.lane_shard`); a deployment profile's `[resources.lanes]` table
 replaces any key it sets at every shard size, read from the profile text the pod carries
 ([small-nodes.md](small-nodes.md#test-lane-shards)).
 
-The queue bounds are fixed: two minutes on spot, then three on on-demand (`_slow_lane.QUEUE_BOUND` and
-`ON_DEMAND_QUEUE_BOUND`). So a lane waits at most five minutes for room before it says it has none.
+The deployment profile's `[concurrency] max_projects` limits simultaneous projects when no `[[slots]]`
+are configured; `per_engine` can impose lower engine-specific limits. With slots, `cap` limits projects
+instead. This is a project admission limit, not a limit on individual lane shards. Use it to match the
+number of projects to available capacity; `AGENT_FACTORY_LANE_MAX_SHARDS` bounds each lane's fan-out.
+Both fast and slow lanes can run at once for each admitted project. Account for their resource requests when
+sizing the cluster and its autoscaler: queued shards need nodes large enough for their requests, and the
+queue bounds include the time needed to scale up.
+
+### Lane concurrency cap
+
+- **Setting.** `LANE_CONCURRENCY` under the deployment profile's `[policy]` table, deployed to the session as
+  `AGENT_FACTORY_LANE_CONCURRENCY` ([profiles/README.md](../profiles/README.md)).
+- **Values.** The most test-lane shards (child actions) that may be submitted and unfinished at once, counted
+  across the fast and slow lanes together: a whole number, 1 or more. `"1"` runs the shards one after another.
+  Unset keeps the default fan-out, bounded only per lane by `AGENT_FACTORY_LANE_MAX_SHARDS`. The profile
+  refuses any other value; a launcher that finds an invalid `AGENT_FACTORY_LANE_CONCURRENCY` submits nothing
+  and exits 78 with the record `setup` and the reason `configuration error: AGENT_FACTORY_LANE_CONCURRENCY =
+  '<value>' must be a whole number, 1 or more`.
+- **When to use it.** On a small or fixed-size cluster, where both lanes' shards at once queue past their
+  bounds and end as no capacity. Start at `"1"` and raise it as the cluster has room for more shards.
+- **Scope.** The cap is held per checks run, not across the cluster: the gate's shared head run and each
+  `checks.sh` hold their own, shared by their fast and slow lanes. Sessions do not share it: with
+  `LANE_CONCURRENCY = "1"`, one node serving three sessions sees up to three shards at once.
+- **Deadline.** With a cap, the full-suite limit (900 s for `checks.sh`, 1200 s for the gate) is re-estimated
+  from both lanes' work divided by the cap plus up to five minutes of queueing per serial round of shards
+  (`_capacity.scale_suite_timeout`), and is never below the default. A smaller cap raises it. The lane budget
+  is the limit less the same 120 s or 100 s.
+
+Size the cluster, or its autoscaler, for sessions × cap shards, and use the project admission limit above to
+bound the number of sessions. On an autoscaled cluster the queue bounds below must cover a node scaling up,
+or a shard that waits for a new node ends as no capacity. At cap 1 autoscaling is optional: one node large
+enough for a shard per session suffices.
+
+The queue bounds are fixed: two minutes on spot, then three on on-demand (`_lane_permit.QUEUE_BOUND` and
+`_lane_permit.ON_DEMAND_QUEUE_BOUND`). They bound each attempt, not the whole lane: admission, waiting for
+a slot, several shards, retries and recovery also take time. An unresolved submission or cleanup is an
+infrastructure outcome, not confirmed capacity. A submit that raised is not retried (the create may still
+land), but if Flyte has not shown the child within a minute (`_lane_controller.SUBMIT_GRACE_S`) the shard
+ends then, with `submitting child action <name> failed (<error>)`, rather than at the lane deadline; a child
+that has not appeared by then keeps its slot until it is confirmed stopped.
+
+**One shard with no capacity ends the run.** When a shard is confirmed unplaced on its last attempt (spot,
+then on-demand, both past their bound, and its abort confirmed), it closes the request for both lanes in the
+same transaction that releases its slot. From then on, shards of either lane still waiting for a slot are
+refused without being submitted (exit 69, `no capacity: <n> of <m> shards stopped before running: shard <i>
+of the '<lane>' lane found no capacity (LANE_CONCURRENCY=<cap>); requests: ...`), and queued ones are aborted
+at once. Shards already running finish. A capped run with no capacity therefore ends in about one shard's spot and on-demand
+bounds (five minutes plus submission), not one such wait per shard.
+
+**Outcome precedence across the run.** The gate and the supervisor read both lanes together: a failing test
+outranks a lane that may still have a child running (uncertain), which outranks no capacity, which outranks
+a pass. So a shard that was already running when the request closed decides the run if it fails (exit 1) or
+cannot be confirmed stopped (70), and the run is no capacity only when nothing else happened. Within one lane
+the launcher puts uncertainty first (see "Outcomes" below), because another shard's failure cannot show that
+this shard's child has stopped.
+
+**Capacity retries.** After a no-capacity outcome, the supervisor's next pre-review runs the lanes under a
+new lane request, `<request>-capacity-<n>`, so the retry places new shards rather than replaying the closed
+request's verdict. Starting afresh is safe because no capacity is reported only once every child of the
+request is confirmed terminal: nothing is left to reattach to. A request interrupted with an uncertain or
+infrastructure outcome (70 or 76) is recovered under its own identity, which reattaches to its children by
+name.
+
+When the launcher exits, fails or receives SIGTERM, it aborts every child shard it started, queued ones
+included, so an interrupted gate leaves no orphans to starve the next attempt. A missing or invalid completion
+record reopens the same durable request once (it reattaches to or reads its shards by name); if that also fails,
+the result is infrastructure (retry later), never a pass and never a local run.
+
+Tests that pin the cap's behaviour:
+
+- `tests/test_lane_concurrency.py::test_separate_launchers_share_the_cap_and_default_remains_parallel`: two
+  launchers share one cap; unset leaves every shard parallel.
+- `tests/test_lane_concurrency.py::test_invalid_cap_is_rejected`: an invalid value is a configuration error.
+- `tests/test_lane_concurrency.py::test_a_killed_launchers_slot_does_not_block_the_next_run`: a dead holder's
+  slot is reclaimed.
+- `tests/test_lane_admission.py::test_a_closing_release_refuses_every_later_acquire_of_either_lane`: one
+  shard's no capacity closes the request for both lanes.
+- `tests/test_lane_launcher.py::test_capped_run_of_several_shards_fits_the_scaled_deadline`: a capped run
+  finishes inside the scaled suite deadline.
+- `tests/test_lane_launcher.py::test_a_permit_wait_that_uses_the_budget_is_no_capacity_and_nothing_is_submitted`:
+  a slot wait that outlasts the budget is no capacity, with nothing sent.
+- `tests/test_lane_launcher.py::test_a_relaunch_after_no_capacity_places_new_shards_under_the_retry_identity`:
+  the capacity retry places new shards under `<request>-capacity-<n>`.
 
 ## Outcomes and how to read them
 
-There are three ways a limit can be hit, and the report names which one it was. When shards end
-differently, the first of these that applies decides the lane: a failing test, then a shard that ran out of
-its own time or memory, then setup, then capacity. So a failing test is never hidden behind another shard that found no
-room; each shard that did not report gets a line `slow lane: shard i/N (<files>) did not run: <why>`.
+When the shards of one lane end differently, the launcher's exit puts uncertainty that a child may still run
+first (76), followed by a failing test, a shard that ran out of its own time or memory, setup (78), then
+capacity (69). Unresolved remote recovery is reported as infrastructure (70). Across the two lanes of a run
+the gate and the supervisor put a failing test first (see "Outcome precedence across the run" above). A
+failing test is never hidden behind another shard that found no room; each shard that did not report gets a
+line `slow lane: shard i/N (<files>) did not run: <why>` (`incomplete` instead of `did not run` when its
+child may have run).
 
 Beside the junit file the launcher writes `<junit>.result`, its outcome record, atomically:
 `{"completed": true, "code": N}` when pytest ran to the end, else `{"completed": false, "outcome": "ran
-out" | "out of memory" | "setup" | "upload" | "capacity", "code": ..., "reason": "..."}`. The gate reads it to tell "the change ran
+out" | "out of memory" | "setup" | "upload" | "capacity" | "uncertain" | "infrastructure", "code": ..., "reason": "..."}`. The gate reads it to tell "the change ran
 out of time" (a failure, not run again on the session pod) from "the launcher never reported". The
 supervisor reads the records in `checks.sh`'s junit directory with the `.capacity` files: a failed
 `checks.sh` is capacity only when there is a reason file, every lane that left a file has either a
@@ -99,12 +188,22 @@ with neither, which is what the checks' own time limit leaves, is a failure.
 - **Capacity.** A shard that could not be placed within its spot and on-demand bounds, or whose child twice
   ended without reporting, ends the lane with exit 69 and a one-line reason in `<junit>.capacity`, for
   example `no capacity: 1 of 3 shards (2 CPUs) not placed within 2m spot + 3m on-demand`. Nothing is run on
-  the session pod instead. The gate turns that into status `no capacity` on the rules that share the head run (not PASS,
+  the session pod instead. Whichever bound ends a spot attempt's wait (the server's `max_queued_time`, or the
+  launcher's own once it has observed the shard queued that long and confirmed the abort), the shard goes
+  on-demand before capacity is reported; only a shard never placed on either (exit 69, no child ran) is capacity,
+  while a child that was placed and then failed or never reported stays infrastructure. The gate turns that into status `no capacity` on the rules that share the head run (not PASS,
   not a project failure, reason `fast lane: ...` or `slow lane: ...`), `checks.sh` into a capacity outcome
   rather than "checks failed". The supervisor does not count it as a preflight bounce: its timeline row ends
   in `, no capacity`, it runs the pre-review again after 5, 10 and 20 minutes, and after a fourth capacity
   outcome it escalates to the human as a capacity problem. A lane that ran and failed is a failure even if
   another lane had no capacity.
+  With `AGENT_FACTORY_LANE_CONCURRENCY`, a shard that waited so long for a concurrency slot that the budget
+  cannot hold its queue bound and the minimum runtime is capacity too (exit 69; nothing was submitted):
+  `no capacity: 1 of 1 shards waited 1000s for a concurrency slot (LANE_CONCURRENCY=1); 100s left, less than
+  the 120s queue bound + 60s minimum runtime; requests: CPU ..., memory ..., disk ...`. A child submitted after such a wait gets a runtime cap that fits
+  the time left (the journal records it with the claim), so its own timeout ends it inside the deadline
+  (`ran out`); a running child the deadline still reaches is aborted and reported `ran out`, not as an
+  unresolved remote result.
 - **The environment.** A shard whose child was placed and ran but could not set up the lane (an image
   without git, no network for `uv sync`), on its retry on-demand too, ends the lane with exit 78 and
   `slow lane: setup failed: <n> of <N> shards could not set up the lane ...` with the setup's last line. It
@@ -120,26 +219,37 @@ with neither, which is what the checks' own time limit leaves, is a failure.
   `$AGENT_FACTORY_PYTEST_JUNIT_DIR` for the pre-review to read its capacity outcome: without `--junit` the
   launcher still exits 69 but leaves no file, and the pre-review reads that as checks failed. A command that
   writes no junit leaves an empty file, which is "no junit", not a run of no tests.
-- **Child died before reporting.** A child that dies before it reports for any reason other than OOM or its
-  runtime is retried once and then is capacity, because the launcher cannot tell a reclaimed node from a
-  broken image, and the capacity path's retry with backoff is the safer default.
-- **Launcher failed.** A launcher that ends with no valid completion record and neither capacity nor setup
-  (exit 74 the tree could not be uploaded, 75 it could not run in a child, a crash, 127 it could not start,
-  a missing or invalid record) while a run is attached fails the lane without running it here: the note is
-  `child lane not run (<reason>); not run here either`, the lane's code is the launcher's (1 when that is 0-5),
-  and it is neither capacity nor a pass. The failed upload also leaves the record `{"outcome": "upload"}`,
-  and a lane that could not set up one saying `setup`: the supervisor's bounce for either says the lane could
-  not set up its environment or upload the tree (infrastructure), not that tests failed, and neither is
+- **Child died before reporting.** A confirmed terminal child that dies before reporting for a reason other
+  than OOM or its runtime can be retried once, then reported as capacity. An unconfirmed child is not treated
+  as dead and is not replaced.
+- **Launcher failed.** The gate and `checks.sh` retry once a launcher that provably sent nothing: its
+  process could not start (127), or it exited 75 before uploading or submitting anything. If it sends nothing
+  again, the lane runs on this pod (labelled `ran here`) outside a run or with `AGENT_FACTORY_LANE_RUN_HERE=1`;
+  otherwise the note is `child lane not run (<reason>); not run here either`, the lane's code is the
+  launcher's (75 or 127), and it is neither capacity nor a pass. A launcher that ran and left no valid
+  completion record (a crash, a missing or invalid record, a timeout or a signal) may have children still
+  running: the same request is reopened once, and if it again leaves no record the lane is uncertain (70,
+  `child lane uncertain; not run here either (<reason>); infrastructure outcome, retry later; child may still
+  run`) and nothing runs here. A failed upload exits 74 with the record `{"outcome": "upload"}`, and a lane
+  that could not set up exits 78 with one saying `setup`: the supervisor's bounce for either says the lane
+  could not set up its environment or upload the tree (infrastructure), not that tests failed, and neither is
   waited for as capacity.
-- **Lost watch.** When the run's watch drops, the launcher polls the child's phase. A child that ended
-  `TIMED_OUT` (not for its queue bound, which is capacity) is handled exactly as `MaxRuntimeExceededError`
-  is above, and one killed for its memory exactly as `OOMError`; any other end is a child that died before
-  reporting.
-- **Load.** A limit hit while a lane ran on the session pod is the pod's load; the gate's output says the
-  lane `ran here` and why. A lane runs on the session pod only when no run is attached (CI, a laptop) or the
-  project has no slow marker, `uv.lock` or `tests/`. In a run whose image could not be looked up, no lane is
-  run at all: the launcher exits 75 and the gate's run says `not run here either`. In a run, the launcher
-  `checks.sh` gets passes `--no-local` too, so one that cannot attach exits 75 rather than run the lane here, and `factory-improvement/checks.sh`, which asks its fast lane twice with `--no-local`, does not then run it here either (it does with no run attached). `AGENT_FACTORY_LANE_RUN_HERE=1` turns all of these back into a labelled run here.
+- **Remote recovery.** The launcher freezes the request identity, full HEAD, immutable image digest, inputs,
+  shard plan and absolute deadline in durable state. A restart with the same request reattaches to deterministic
+  remote run names; it does not reset the budget. Recovery and cleanup calls are bounded. A confirmed terminal
+  attempt may be retried once on the other capacity type if budget remains. If a create response is lost, a
+  missing run or an abort acknowledgement does not prove that it cannot appear or run later. The launcher
+  exits 76 (record `uncertain`) when a child may still run, and 70 (record `infrastructure`) when it could not
+  resolve its remote state; the gate reports both as one uncertain result (`child lane uncertain (infrastructure; retry later, child may still run)`), never a pass,
+  a failure of the change or capacity. Recover the same request rather than starting a replacement or running
+  locally.
+- **Load.** Without `AGENT_FACTORY_SLOW_LANE=child`, or when the launcher cannot attach to its run (nothing
+  was submitted), it runs the lane here unless `--no-local` is set, which makes it print why and exit 75 (see
+  "How a lane runs", step 1). The gate also runs locally when it does not select child lanes, such as outside
+  a run or for a project without a slow marker, `uv.lock` or `tests/`. In a run whose image cannot be looked
+  up, or whose launcher sends nothing (see "Launcher failed"), no lane runs here unless
+  `AGENT_FACTORY_LANE_RUN_HERE=1`: no child was launched, so a local run cannot race one. Once a launcher may
+  have submitted, nothing runs here.
 
 Every shard's tail ends with `test-lane: wall <s>s, peak memory <MiB>, <n> workers`, and the launcher prints
 one line per shard with its child action's name, whether it ran on spot or on-demand, its seconds and its
@@ -147,7 +257,7 @@ code. That is where to look when tuning `AGENT_FACTORY_LANE_CPUS` or the memory 
 
 ## OSS Flyte
 
-The launcher uses only the SDK's public surface that already worked on OSS Flyte: a raw-container task,
+The launcher uses a raw-container task,
 `flyte.Resources` with a request and a limit, `flyte.Timeout` (`max_queued_time`, `max_runtime`) and the
 `MaxQueuedTimeExceededError`, `MaxRuntimeExceededError` and `OOMError` it raises, and `remote.upload_file`. See
 [oss-flyte-compat.md](oss-flyte-compat.md).
@@ -167,41 +277,97 @@ Each row names the tests that pin the criterion (their bodies were read, not gue
 | 7 | A shard never placed: exit 69 and a one-line `<junit>.capacity` | `tests/test_slow_lane.py::test_a_shard_with_no_capacity_ends_the_lane_with_69_and_a_reason_and_no_completion`<br>`tests/test_slow_lane.py::test_without_a_junit_path_a_lane_with_no_capacity_still_exits_69_and_says_why`<br>`tests/test_slow_lane.py::test_a_capacity_file_of_an_earlier_run_is_removed_at_the_start` |
 | 8 | The gate shows `no capacity`: neither PASS nor a project failure | `tests/test_gate_speed.py::test_pr_005_and_eng_004_report_no_capacity_and_it_blocks`<br>`tests/test_gate_speed.py::test_a_lane_without_capacity_is_not_run_here`<br>`tests/test_gate_speed.py::test_a_real_failure_in_the_other_lane_is_still_a_failure` |
 | 9 | Capacity is not a preflight bounce; retries after 5/10/20 min; escalates after the 4th | `tests/test_capacity_wait.py::test_a_capacity_only_pre_review_retries_by_itself_and_then_reviews`<br>`tests/test_capacity_wait.py::test_three_capacity_retries_escalate_to_a_human_with_capacity_wording`<br>`tests/test_capacity_wait.py::test_a_capacity_outcome_in_a_mixed_pre_review_bounces_as_today`<br>`tests/test_capacity_wait.py::test_the_gate_reporting_no_capacity_waits_too` |
-| 10 | Attempt runtimes come from the 780 s / 1100 s budget; the 900 s and 1200 s limits are unchanged | source check 10 below<br>`tests/test_slow_lane.py::test_a_shards_runtime_is_what_the_budget_has_left_after_its_queue_bound`<br>`tests/test_slow_lane.py::test_a_late_on_demand_retry_gets_only_what_the_budget_has_left`<br>`tests/test_gate_speed.py::test_the_launcher_gets_a_wall_budget_below_the_test_timeout`<br>`tests/test_gate_speed.py::test_checks_sh_gets_the_lane_budget_and_the_xdist_worker_count` |
+| 10 | Attempt runtimes come from the lane budget; the 900 s and 1200 s defaults scale with a concurrency cap | source check 10 below<br>`tests/test_slow_lane.py::test_a_shards_runtime_is_what_the_budget_has_left_after_its_queue_bound`<br>`tests/test_slow_lane.py::test_a_late_on_demand_retry_gets_only_what_the_budget_has_left`<br>`tests/test_gate_speed.py::test_the_launcher_gets_a_wall_budget_below_the_test_timeout`<br>`tests/test_gate_speed.py::test_checks_sh_gets_the_lane_budget_and_the_xdist_worker_count` |
 | 11 | A failing test fails the shard, lane, gate and pre-review, is named in the junit, and beats a capacity outcome | `tests/test_slow_lane.py::test_the_lanes_verdict_is_the_last_thing_it_prints_and_names_the_failed_test`<br>`tests/test_slow_lane.py::test_a_shard_that_failed_beside_an_unplaced_shard_fails_the_lane_and_names_the_test`<br>`tests/test_gate_speed.py::test_a_real_failure_in_the_other_lane_is_still_a_failure`<br>`tests/test_gate_speed.py::test_a_lane_that_ran_and_failed_beside_a_capacity_file_is_an_ordinary_failure` |
 | 12 | Out of runtime on spot, or OOM, is the change; out on-demand after a spot wait is capacity; setup is exit 78 | `tests/test_slow_lane.py::test_a_shard_that_runs_out_of_its_own_time_is_a_failure_of_the_change_not_of_capacity`<br>`tests/test_slow_lane.py::test_a_shard_killed_for_memory_is_a_failure_of_the_change_not_of_capacity`<br>`tests/test_slow_lane.py::test_a_shard_that_ran_out_of_a_runtime_its_spot_wait_shortened_is_capacity_not_the_change`<br>`tests/test_slow_lane.py::test_a_setup_failure_is_retried_once_on_demand_then_is_a_setup_failure_not_capacity` |
 | 13 | `<junit>.result` tells change, capacity, setup and "never reported" apart; no record and no reason file is a failure | `tests/test_slow_lane.py::test_the_lanes_code_is_pytests_over_the_shards_and_completion_is_recorded`<br>`tests/test_slow_lane.py::test_a_shard_that_ran_out_leaves_an_outcome_record_and_the_junit_of_what_ran`<br>`tests/test_gate_speed.py::test_a_lane_whose_change_ran_out_is_a_failure_and_is_not_run_here`<br>`tests/test_gate_speed.py::test_a_failing_checks_script_without_a_capacity_file_is_an_ordinary_failure` |
 | 14 | A lane run on the session pod without an attached run is labelled `ran here` | `tests/test_gate_speed.py::test_outside_a_run_both_lanes_run_here_and_say_why` |
 | 15 | Any project's checks.sh can send a command lane through `$AGENT_FACTORY_TEST_LANE` | `tests/test_test_lane_any_project.py::test_a_root_layout_repo_and_a_workspace_project_get_the_same_lane`<br>`tests/test_test_lane_any_project.py::test_the_launcher_sends_a_command_to_the_child_when_a_run_is_attached`<br>`tests/test_test_lane_any_project.py::test_a_command_the_child_could_not_place_is_capacity_and_never_runs_here`<br>`tests/test_test_lane_any_project.py::test_every_ending_of_a_command_is_the_one_a_shard_has` |
 | 16 | Only OSS-compatible SDK surface; `docs/oss-flyte-compat.md` updated | source checks 16 below<br>`tests/test_slow_lane.py::test_the_lane_task_is_a_raw_container_registered_in_its_own_environment`<br>No test pins that the launcher stays inside the documented surface; the commands show it, the test pins the raw-container task. |
-| 17 | No base test deleted, none skipped, no waiver added | source checks 17 below<br>`tests/test_lane_shards.py::test_the_shards_select_exactly_the_tests_the_unsharded_lane_selects`<br>Not a test: whether an assertion was weakened can only be read from `git diff 06d9663^ -- tests`. |
-| 18 | Gate head run, 2-CPU shards, passes within 1200 s | Live: `test-lanes-evidence/gate-2cpu.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
-| 19 | Gate head run, 4-CPU shards, passes within 1200 s | Live: `test-lanes-evidence/gate-4cpu.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
-| 20 | One failing test: the 2-CPU gate run fails, names the test, no capacity outcome | Live: `test-lanes-evidence/gate-2cpu-failing.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
-| 21 | Supervisor's `checks.sh` step passes within 900 s at 2 and 4 CPUs | Live: `test-lanes-evidence/checks-2cpu.txt` and `test-lanes-evidence/checks-4cpu.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
-| 22 | 64-CPU shards: `no capacity`, 0 tests run on the session pod | Live: `test-lanes-evidence/gate-64cpu.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
+| 17 | No base test deleted, none skipped, no waiver added | source checks 17 below<br>`tests/test_lane_shards.py::test_the_shards_select_exactly_the_tests_the_unsharded_lane_selects`<br>Not a test: whether an assertion was weakened can only be read from the baseline diff in source check 17. |
+| 18 | Gate head run, 2-CPU shards, passes within 1200 s | Live: `docs/test-lanes-evidence/gate-2cpu.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
+| 19 | Gate head run, 4-CPU shards, passes within 1200 s | Live: `docs/test-lanes-evidence/gate-4cpu.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
+| 20 | One failing test: the 2-CPU gate run fails, names the test, no capacity outcome | Live: `docs/test-lanes-evidence/gate-2cpu-failing.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
+| 21 | Supervisor's `checks.sh` step passes within 900 s at 2 and 4 CPUs | Live: `docs/test-lanes-evidence/checks-2cpu.txt` and `docs/test-lanes-evidence/checks-4cpu.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
+| 22 | 64-CPU shards: `no capacity`, 0 tests run on the session pod | Live: `docs/test-lanes-evidence/gate-64cpu.txt`, written by `python3 ops/lane_evidence.py <scenario>` (see "Measured on this cluster") |
 | 23 | Each of 18-22 has a committed evidence file from a committed script | `docs/test-lanes-evidence/*.txt`; the script `ops/lane_evidence.py` is pinned by `tests/test_lane_evidence.py` (what each scenario runs, at which size, in a scratch clone, and what its file records) |
 
-Source checks, run from this folder:
+Source checks, run from this folder in Bash. The base is the upstream commit used for this refresh;
+in a workspace checkout the project is a subtree, while the upstream commit has `tests/` at its root.
+Fetch that commit if it is not already in the local object database. This only fetches Git objects.
 
 ```sh
-# 10: the 1200 s and 900 s limits are where they were, and unchanged since the import base
-grep -nE '^TEST_TIMEOUT = |^_CHECKS_TIMEOUT_S = ' src/flyte_agent_factory/_gate_base.py src/flyte_agent_factory/_supervise_support.py
-git diff 06d9663^ -U0 -- src/flyte_agent_factory/_gate_base.py src/flyte_agent_factory/_supervise_support.py \
-  | grep -E '^[-+].*(TEST_TIMEOUT =|_CHECKS_TIMEOUT_S =)'    # prints nothing
+set -euo pipefail
+base=f17d93cd372269959a2c250b84b197e9c67f134e
+root=$(git rev-parse --show-toplevel)
+if ! git -C "$root" cat-file -e "$base^{commit}" 2>/dev/null; then
+  git -C "$root" fetch https://github.com/unionai-oss/flyte-agent-factory.git "$base"
+fi
+baseline=$(mktemp -d)
+trap 'rm -rf "$baseline"' EXIT
+git -C "$root" archive "$base" tests docs/oss-flyte-compat.md | tar -x -C "$baseline"
 
-# 16: the SDK surface the launcher imports, the doc rows that classify it, and that the doc changed
+# 10: the default limits; capped runs scale them as described above
+grep -nE '^TEST_TIMEOUT = |^_CHECKS_TIMEOUT_S = ' src/flyte_agent_factory/_gate_base.py src/flyte_agent_factory/_supervise_support.py
+
+# 16: the SDK surface the launcher imports, the doc rows that classify it, and the doc changes
 grep -nE '^(import|from) (flyte|httpx|obstore|connectrpc)' src/flyte_agent_factory/_slow_lane.py
 grep -n '_slow_lane' docs/oss-flyte-compat.md
-git diff 06d9663^ --stat -- docs/oss-flyte-compat.md
+git diff --no-index --stat "$baseline/docs/oss-flyte-compat.md" docs/oss-flyte-compat.md || status=$?
+if [[ ${status:-0} -gt 1 ]]; then exit "$status"; fi
 
-# 17: every `def test_` of the import base still exists in its file, and none was marked skip or xfail
-for f in $(git ls-tree -r --name-only 06d9663^ tests/ | grep '\.py$'); do
-  comm -23 <(git show "06d9663^:./$f" | grep -oE 'def test_\w+' | sort -u) \
-           <(grep -oE 'def test_\w+' "$f" 2>/dev/null | sort -u) | sed "s|^|$f: |"
-done                                                       # prints nothing
-git diff 06d9663^ -U0 -- tests | grep -E '^\+[^+].*(mark\.skip|mark\.xfail|pytest\.skip|skipif)'   # prints nothing
+# 17: report missing baseline tests, including tests in deleted files; fail on an empty baseline
+python3 - "$baseline/tests" tests <<'PYTESTS'
+import ast
+import collections
+import pathlib
+import sys
+
+base, current = map(pathlib.Path, sys.argv[1:])
+files = sorted(base.rglob("*.py"))
+count = 0
+missing = False
+for path in files:
+    def names(file):
+        if not file.is_file():
+            return collections.Counter()
+        tree = ast.parse(file.read_bytes(), filename=str(file))
+        return collections.Counter(node.name for node in ast.walk(tree)
+                                   if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                                   and node.name.startswith("test_"))
+
+    expected = names(path)
+    count += sum(expected.values())
+    relative = path.relative_to(base)
+    for name, number in (expected - names(current / relative)).items():
+        print(f"{relative}: {name} missing ({number})")
+        missing = True
+if not count:
+    sys.exit("Empty baseline: no test functions found")
+print(f"Compared {count} baseline test functions")
+if missing:
+    sys.exit(1)
+PYTESTS
+
+# Review all test changes for weakened assertions; diff status 1 means differences were found.
+status=0
+git diff --no-index -- "$baseline/tests" tests > "$baseline/tests.diff" || status=$?
+if [[ $status -gt 1 ]]; then exit "$status"; fi
+cat "$baseline/tests.diff"
+# Added skip/xfail markers need review (no output means none were found).
+if grep -E '^\+[^+].*(mark\.skip|mark\.xfail|pytest\.skip|skipif)' "$baseline/tests.diff"; then
+  echo 'Review added skip/xfail markers' >&2
+  exit 1
+fi
 ```
+
+The missing-test check compares test names and counts within each file; it does not prove that assertions
+were preserved. Review the diff as well. In `tests/test_gate_speed.py`, the infrastructure-failure and
+failed-upload cases now expect code 70 and `uncertain` instead of preserving the launcher's exit code.
+That classification is necessary to distinguish an unreported result, where a child may still be running,
+from a confirmed test failure; a nonzero result alone would still fail closed. The tests retain the no-local-run,
+no-capacity and diagnostic checks, and the infrastructure case also checks that the gate fails. The upload
+case keeps the original exit 74 in the diagnostic. These changes do not justify weakening those assertions.
 
 Every test cited above, in one command (about 20 s):
 

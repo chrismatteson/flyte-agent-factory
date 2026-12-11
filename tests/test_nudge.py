@@ -24,6 +24,7 @@ from flyte_agent_factory import (
     _checkpoint,
     _contract,
     _demo_checks,
+    _gate_base,
     _gate_tests,
     _gates,
     _inbox,
@@ -44,6 +45,25 @@ from flyte_agent_factory import (
 )
 from tests._wait import wait_for
 from tests.conftest import patch_supervisor_clock, reload_agent
+
+
+@pytest.fixture
+def review_checkout(tmp_path_factory, monkeypatch):
+    """Run `_review._evaluate(Path("."))` in a small checkout of its own.
+
+    A review hashes the diff from the project's base, which with no recorded base is the checkout's first
+    commit. Run from a monorepo copy of the engine, that is every project in the repository (gigabytes, a
+    minute per round), which is the size of the surrounding repository rather than anything these tests check.
+    """
+    repo = tmp_path_factory.mktemp("checkout")
+    identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+    git = ["git", *identity]
+    subprocess.run([*git, "init", "-q"], cwd=repo, check=True)
+    (repo / "README.md").write_text("checkout under review\n")
+    subprocess.run([*git, "add", "README.md"], cwd=repo, check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "start"], cwd=repo, check=True)
+    monkeypatch.chdir(repo)
+    return repo
 
 
 # The fakes below stand in for the bridge, the claude process and the delegations, which the real signatures
@@ -151,6 +171,15 @@ def offline_report(monkeypatch):
         return None
 
     monkeypatch.setattr(flyte.report, "replace", type("R", (), {"aio": staticmethod(_aio)}))
+    # These pump tests use a simulated session, sometimes without a git checkout.
+    # Supply the durable identity that real pre-reviews require.
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "nudge-test-session")
+    real_head = _supervise_support._head_sha
+
+    async def head(workspace):
+        return await real_head(workspace) or "a" * 40
+
+    monkeypatch.setattr(_supervise_support, "_head_sha", head)
 
 
 @pytest.fixture
@@ -719,7 +748,7 @@ async def test_the_pump_says_it_is_alive_in_the_task_log(no_idle_delay, monkeypa
 
 
 @pytest.mark.asyncio
-async def test_all_reviewers_unrunnable_blocks_rather_than_approves(monkeypatch):
+async def test_all_reviewers_unrunnable_blocks_rather_than_approves(monkeypatch, review_checkout):
     """CASE: every reviewer container fails to start.
 
     A cluster blip must not silently approve every DONE. This is neither a pass
@@ -739,7 +768,7 @@ async def test_all_reviewers_unrunnable_blocks_rather_than_approves(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_a_failed_snapshot_upload_blocks_rather_than_approves(monkeypatch):
+async def test_a_failed_snapshot_upload_blocks_rather_than_approves(monkeypatch, review_checkout):
     async def snapshot(_path):
         raise OSError("object store unreachable")
 
@@ -749,7 +778,7 @@ async def test_a_failed_snapshot_upload_blocks_rather_than_approves(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_some_reviewers_unrunnable_still_passes_with_a_caveat(monkeypatch):
+async def test_some_reviewers_unrunnable_still_passes_with_a_caveat(monkeypatch, review_checkout):
     """CASE: partial (#87). Somebody did look, but a required judge never ran: not a pass, not a round.
 
     The name is kept from before #87, which reversed what this asserts: it used to pass with a caveat.
@@ -805,7 +834,7 @@ async def test_unavailable_review_escalates_and_does_not_spend_a_round(repo, mon
 
 
 @pytest.mark.asyncio
-async def test_an_unrunnable_reviewer_does_not_excuse_a_real_failure(monkeypatch):
+async def test_an_unrunnable_reviewer_does_not_excuse_a_real_failure(monkeypatch, review_checkout):
     """CASE: one judge fails to start, another runs and says FAIL. The FAIL stands."""
 
     async def mixed(*, brief, **_):
@@ -968,6 +997,10 @@ async def test_status_says_review_is_running_not_idle(repo, monkeypatch):
     timeline = _timeline._Timeline()
     stop = asyncio.Event()
     pump = asyncio.create_task(_pump(_Bridge(["DONE: x"]), proc, timeline, stop, workspace=repo, brief="b"))
+    # Wait for the review to start rather than for a fixed 0.4s: under a loaded parallel run the pre-review
+    # (git, checks.sh) can take longer than that, which says nothing about the status once it does.
+    await wait_for(lambda: "QA round 1 reviewing" in (timeline._activity or ""), what="the review to start")
+    # Then let the idle check (NUDGE_AFTER_S < 0) run while the review is in flight: it must not call it idle.
     for _ in range(40):
         await asyncio.sleep(0.01)
     assert "QA round 1 reviewing" in (timeline._activity or ""), timeline._activity
@@ -1046,7 +1079,7 @@ def test_unverified_items_are_parsed_from_a_reviewer_reply():
 
 
 @pytest.mark.asyncio
-async def test_unverified_alone_does_not_fail_the_round_but_is_passed_on(monkeypatch):
+async def test_unverified_alone_does_not_fail_the_round_but_is_passed_on(monkeypatch, review_checkout):
     async def reply(*, brief, **_):
         return "fine\nUNVERIFIED FROM HERE:\n- spot placement\nVERDICT: PASS", []
 
@@ -1207,7 +1240,7 @@ async def test_a_quoted_pass_does_not_beat_the_final_fail(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_builder_notes_are_excluded_from_reviewer_prompts(monkeypatch):
+async def test_builder_notes_are_excluded_from_reviewer_prompts(monkeypatch, review_checkout):
     seen = []
 
     async def reviewer(*, brief, **_):
@@ -1562,7 +1595,7 @@ def test_the_verdict_rule_separates_blocking_from_nonblocking():
 
 
 @pytest.mark.asyncio
-async def test_findings_flow_from_round_to_round_per_judge(monkeypatch):
+async def test_findings_flow_from_round_to_round_per_judge(monkeypatch, review_checkout):
     monkeypatch.setenv("AGENT_FACTORY_CRAFT_BLOCKING", "true")
     prompts: dict[tuple[int, str], str] = {}
     round_no = {"n": 1}
@@ -1603,7 +1636,7 @@ async def test_findings_flow_from_round_to_round_per_judge(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_nonblocking_findings_reach_the_author_on_a_pass(monkeypatch):
+async def test_nonblocking_findings_reach_the_author_on_a_pass(monkeypatch, review_checkout):
     async def reviewer(**_):
         return "good\nNON-BLOCKING:\n- tolerate NUL in paths\nVERDICT: PASS", None
 
@@ -1693,7 +1726,7 @@ async def _three_judges(monkeypatch, replies_by_round):
 
 
 @pytest.mark.asyncio
-async def test_a_passing_judges_notes_are_not_replayed_as_blocking(monkeypatch):
+async def test_a_passing_judges_notes_are_not_replayed_as_blocking(monkeypatch, review_checkout):
     seen, _ = await _three_judges(
         monkeypatch,
         [
@@ -1709,7 +1742,7 @@ async def test_a_passing_judges_notes_are_not_replayed_as_blocking(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_an_unrunnable_judge_keeps_its_earlier_findings(monkeypatch):
+async def test_an_unrunnable_judge_keeps_its_earlier_findings(monkeypatch, review_checkout):
     # None raises on every attempt, so the judge is unrunnable in round 2.
     seen, _ = await _three_judges(
         monkeypatch,
@@ -1719,7 +1752,7 @@ async def test_an_unrunnable_judge_keeps_its_earlier_findings(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_craft_fail_is_advisory_and_forwarded(monkeypatch):
+async def test_a_craft_fail_is_advisory_and_forwarded(monkeypatch, review_checkout):
     _, results = await _three_judges(
         monkeypatch, [{"craft": "bug Y\nNON-BLOCKING:\n- rename foo\nVERDICT: FAIL"}]
     )
@@ -1728,7 +1761,9 @@ async def test_a_craft_fail_is_advisory_and_forwarded(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_pass_with_nonblocking_items_tells_the_author_not_to_change_the_work(monkeypatch):
+async def test_a_pass_with_nonblocking_items_tells_the_author_not_to_change_the_work(
+    monkeypatch, review_checkout
+):
     _, results = await _three_judges(
         monkeypatch, [{"craft": "ok\nNON-BLOCKING:\n- " + "z" * 500 + "\nVERDICT: PASS"}]
     )
@@ -1852,7 +1887,7 @@ async def test_a_cancelled_git_is_killed_with_its_children(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_the_push_fact_reaches_every_reviewer(monkeypatch):
+async def test_the_push_fact_reaches_every_reviewer(monkeypatch, review_checkout):
     seen = []
 
     async def reviewer(*, brief, **_):
@@ -2561,7 +2596,9 @@ def _conflict_review(monkeypatch, verdict, arbiter_reply):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
-async def test_a_ruled_change_is_never_a_pass_and_goes_back_without_a_human(monkeypatch, verdict):
+async def test_a_ruled_change_is_never_a_pass_and_goes_back_without_a_human(
+    monkeypatch, verdict, review_checkout
+):
     """qa: a judge told 'do not fail on it' passed a deadlock; a CHANGE ruling must send it back for
     re-review."""
     calls = _conflict_review(
@@ -2580,7 +2617,7 @@ async def test_a_ruled_change_is_never_a_pass_and_goes_back_without_a_human(monk
 
 
 @pytest.mark.asyncio
-async def test_an_overruled_objection_lets_a_clean_round_pass(monkeypatch):
+async def test_an_overruled_objection_lets_a_clean_round_pass(monkeypatch, review_checkout):
     calls = _conflict_review(
         monkeypatch, "PASS", "RULING [1]: KEEP -- the brief requires the lock to cover orphans"
     )
@@ -2593,7 +2630,7 @@ async def test_an_overruled_objection_lets_a_clean_round_pass(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_conflict_the_arbiter_skipped_blocks_even_if_others_were_kept(monkeypatch):
+async def test_a_conflict_the_arbiter_skipped_blocks_even_if_others_were_kept(monkeypatch, review_checkout):
     monkeypatch.setenv("AGENT_FACTORY_CRAFT_BLOCKING", "true")
     """qa: two KEEP lines both about conflict A passed the round with conflict B unruled."""
     _reviewer._review_ledger.append((1, "craft", "- x"))
@@ -2624,7 +2661,7 @@ def test_a_ruling_that_is_not_plainly_keep_or_change_is_no_ruling(line):
 
 
 @pytest.mark.asyncio
-async def test_no_conflicts_are_taken_in_round_one(monkeypatch):
+async def test_no_conflicts_are_taken_in_round_one(monkeypatch, review_checkout):
     calls = _conflict_review(monkeypatch, "PASS", "RULING [1]: CHANGE -- x")
     _reviewer._review_ledger.clear()
     passed, _ = await _review._evaluate(Path("."), "brief", "", 1, _timeline._Timeline())
@@ -2652,7 +2689,7 @@ def test_rulings_are_deduplicated_and_capped():
 
 
 @pytest.mark.asyncio
-async def test_rulings_bind_every_later_reviewer(monkeypatch):
+async def test_rulings_bind_every_later_reviewer(monkeypatch, review_checkout):
     _session_config._rulings.append("CHANGE -- do not pass the lock to tasks")
     seen = []
 
@@ -2676,7 +2713,7 @@ async def test_rulings_bind_every_later_reviewer(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_only_an_unresolvable_conflict_goes_to_the_human(monkeypatch):
+async def test_only_an_unresolvable_conflict_goes_to_the_human(monkeypatch, review_checkout):
     _conflict_review(monkeypatch, "PASS", "UNRESOLVABLE [1]: keep Windows support? A) yes B) no")
     passed, note = await _review._evaluate(Path("."), "brief", "", 2, _timeline._Timeline())
     assert passed is False
@@ -2685,7 +2722,7 @@ async def test_only_an_unresolvable_conflict_goes_to_the_human(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_a_failed_arbiter_leaves_the_author_to_choose_not_to_ask(monkeypatch):
+async def test_a_failed_arbiter_leaves_the_author_to_choose_not_to_ask(monkeypatch, review_checkout):
     _conflict_review(monkeypatch, "PASS", RuntimeError("pod never scheduled"))
     passed, note = await _review._evaluate(Path("."), "brief", "", 2, _timeline._Timeline())
     assert passed is False, "an unruled conflict is re-reviewed, not passed"
@@ -2720,7 +2757,7 @@ def test_the_arbiter_decides_from_the_brief_and_rarely_escalates():
 
 
 @pytest.mark.asyncio
-async def test_a_change_ruling_is_argued_again_when_reported_again(monkeypatch):
+async def test_a_change_ruling_is_argued_again_when_reported_again(monkeypatch, review_checkout):
     """qa: a CHANGE stuck to the conflict text and blocked every later round with no arbiter call."""
     calls = _conflict_review(monkeypatch, "PASS", "RULING [1]: CHANGE -- stop passing the lock")
     passed, _ = await _review._evaluate(Path("."), "brief", "", 2, _timeline._Timeline())
@@ -3292,7 +3329,7 @@ def test_a_429_from_a_sub_agent_is_named_a_usage_limit():
 
 
 @pytest.mark.asyncio
-async def test_a_review_stopped_by_the_limit_is_review_limited(monkeypatch):
+async def test_a_review_stopped_by_the_limit_is_review_limited(monkeypatch, review_checkout):
     calls = []
 
     async def reviewer(**_):
@@ -3723,7 +3760,7 @@ def test_reviewers_grade_against_the_contract_and_count_blocking():
 
 @pytest.mark.asyncio
 @pytest.mark.real_contract
-async def test_the_contract_is_frozen_once_and_judges_see_it(monkeypatch, tmp_path):
+async def test_the_contract_is_frozen_once_and_judges_see_it(monkeypatch, tmp_path, review_checkout):
     prompts = []
 
     async def reviewer(*, brief, **_):
@@ -3767,7 +3804,7 @@ async def test_the_contract_is_frozen_once_and_judges_see_it(monkeypatch, tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.real_contract
-async def test_a_contract_that_fails_once_is_not_retried_every_round(monkeypatch, tmp_path):
+async def test_a_contract_that_fails_once_is_not_retried_every_round(monkeypatch, tmp_path, review_checkout):
     calls = []
 
     async def reviewer(*, brief, **_):
@@ -3889,7 +3926,7 @@ async def test_steady_progress_through_the_real_review_is_not_escalated(repo, mo
 
 @pytest.mark.asyncio
 @pytest.mark.real_contract
-async def test_a_usage_limit_while_freezing_waits_for_the_reset(monkeypatch, tmp_path):
+async def test_a_usage_limit_while_freezing_waits_for_the_reset(monkeypatch, tmp_path, review_checkout):
     """qa: one usage limit on the contract call switched the contract off for the whole project."""
 
     async def reviewer(*, brief, **_):
@@ -3912,7 +3949,7 @@ def test_tests_never_point_at_the_real_state_root():
 
 @pytest.mark.asyncio
 @pytest.mark.real_contract
-async def test_a_fable_limit_falls_back_to_opus_for_the_contract(monkeypatch, tmp_path):
+async def test_a_fable_limit_falls_back_to_opus_for_the_contract(monkeypatch, tmp_path, review_checkout):
     """qa: a Fable-only limit held up the whole review although Opus was available."""
     models = []
 
@@ -4526,9 +4563,14 @@ def test_design_conflict_heading_with_plain_none(answer):
     ],
 )
 async def test_session_exit_records_review_state_and_cancels_review(
-    monkeypatch, tmp_path, review_state, exit_text, shutdown
+    monkeypatch, tmp_path, review_checkout, review_state, exit_text, shutdown
 ):
     import json
+
+    # The pre-review a DONE starts runs git over the workspace (history, `git status` of every file). Against
+    # the real monorepo that is seconds alone and over 30 under a loaded parallel run; a small checkout of
+    # its own keeps it to what this test checks.
+    workspace = review_checkout
 
     cfg = tmp_path / "config"
     monkeypatch.setattr(_session_config, "CONFIG_DIR", cfg)
@@ -4560,7 +4602,7 @@ async def test_session_exit_records_review_state_and_cancels_review(
     proc, timeline, stop = _Proc(), _timeline._Timeline(), asyncio.Event()
     proc.returncode = None
     notes = [] if review_state == "never" else ["DONE: delivered"]
-    pump = asyncio.create_task(_pump(_Bridge(notes), proc, timeline, stop, workspace=_WS, brief="b"))
+    pump = asyncio.create_task(_pump(_Bridge(notes), proc, timeline, stop, workspace=workspace, brief="b"))
     try:
         if review_state != "never":
             await asyncio.wait_for(reviewing.wait(), 30)
@@ -4576,7 +4618,7 @@ async def test_session_exit_records_review_state_and_cancels_review(
                     {
                         "display": exit_text,
                         "timestamp": time.time() * 1000,
-                        "project": str(_WS),
+                        "project": str(workspace),
                         "sessionId": "session",
                     }
                 )
@@ -4643,12 +4685,18 @@ def test_history_exit_detection(tmp_path, change):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("script, passes", [("pwd; exit 0", True), ("echo broken >&2; exit 7", False)])
 async def test_declared_checks_gate_review(tmp_path, monkeypatch, script, passes):
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "fake-nudge-run")
+
+    async def head(_workspace):
+        return "a" * 40
+
+    monkeypatch.setattr(_supervise_support, "_head_sha", head)
     checks = tmp_path / _session_config._checks_rel(_session_config._project_name)
     checks.parent.mkdir(parents=True, exist_ok=True)
     checks.write_text(script)
     reviewed = []
 
-    async def ready(*args):
+    async def ready(*args, **kwargs):
         return ""
 
     async def review(*args):
@@ -4694,7 +4742,7 @@ async def test_missing_checks_bounce_once_then_review(tmp_path, monkeypatch, leg
         path.write_text("echo wrong-project; exit 7")
     reviewed = []
 
-    async def ready(*args):
+    async def ready(*args, **kwargs):
         return ""
 
     async def review(*args):
@@ -4732,10 +4780,11 @@ async def test_checks_timeout_bounces_and_kills_process_group(tmp_path, monkeypa
     killpg = os.killpg
 
     def record_kill(pid, sig):
-        killed.append((pid, sig))
+        if sig:
+            killed.append((pid, sig))
         killpg(pid, sig)
 
-    async def ready(*args):
+    async def ready(*args, **kwargs):
         return ""
 
     async def review(*args):
@@ -4745,6 +4794,7 @@ async def test_checks_timeout_bounces_and_kills_process_group(tmp_path, monkeypa
     # Long enough for the shell to start and echo under a loaded parallel run (50ms was not); the
     # script still sleeps 60s, so it times out all the same.
     monkeypatch.setattr(_supervise_support, "_CHECKS_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(_gate_base, "_TERM_GRACE_S", 0.3)
     monkeypatch.setattr(_supervise_support, "_done_preflight", ready)
     monkeypatch.setattr(_review, "_review_round", review)
     monkeypatch.setattr(_session_config, "POLL_EVERY_S", 0.0)
@@ -4753,14 +4803,13 @@ async def test_checks_timeout_bounces_and_kills_process_group(tmp_path, monkeypa
         _Bridge(["DONE: delivered"]),
         proc,
         tmp_path,
-        until=lambda tl: len(killed) == 1 and any("exit code 124" in m for m in proc.submitted),
+        until=lambda tl: len(killed) >= 1 and any("exit code 124" in m for m in proc.submitted),
     )
     assert (
         "before-timeout"
         in (tmp_path / _supervise_support._checks_log_rel(_session_config._project_name)).read_text()
     )
-    assert len(killed) == 1
-    assert killed[0][1] == signal.SIGKILL
+    assert [sig for _, sig in killed] == [signal.SIGTERM, signal.SIGKILL]
     assert any(
         "timed out" in msg
         and "exit code 124" in msg
@@ -4814,7 +4863,8 @@ async def test_checks_escaped_stdout_cleanup_is_bounded(tmp_path, monkeypatch, c
     checks.parent.mkdir(parents=True, exist_ok=True)
     pidfile = tmp_path / "escaped.pid"
     checks.write_text(f"setsid bash -c 'echo $$ > {pidfile}; sleep 60' & wait")
-    monkeypatch.setattr(_supervise_support, "_CHECKS_TIMEOUT_S", 60 if cancel else 0.2)
+    # Long enough for the escaped child to start and write its pid under a loaded parallel run (0.2s was not).
+    monkeypatch.setattr(_supervise_support, "_CHECKS_TIMEOUT_S", 60 if cancel else 2.0)
     monkeypatch.setattr(_supervise_support, "_READER_CLOSE_WAIT_S", 0.2)
     task = asyncio.create_task(_supervise_support._run_declared_checks(tmp_path, _timeline._Timeline()))
     try:
@@ -5121,7 +5171,7 @@ async def test_review_messages_reach_session_through_complete_files(tmp_path, mo
     checks.parent.mkdir(parents=True, exist_ok=True)
     checks.touch()
 
-    async def ready(*args):
+    async def ready(*args, **kwargs):
         return ""
 
     async def review(*args):
@@ -5246,7 +5296,7 @@ async def test_review_delivery_compacts_before_findings(tmp_path, monkeypatch, p
     monkeypatch.setattr(_session_config, "IDLE_AFTER_S", -1)
     monkeypatch.setattr(_session_config, "NUDGE_AFTER_S", 1e9)
 
-    async def ready(*args):
+    async def ready(*args, **kwargs):
         return ""
 
     async def review(*args):
@@ -5287,7 +5337,7 @@ async def test_compaction_timeout_delivers_findings_once(tmp_path, monkeypatch):
     monkeypatch.setattr(_session_config, "NUDGE_AFTER_S", 1e9)
     monkeypatch.setattr(_supervise_support, "_COMPACT_TIMEOUT_S", 0.05)
 
-    async def ready(*args):
+    async def ready(*args, **kwargs):
         return ""
 
     async def review(*args):
@@ -5589,7 +5639,7 @@ async def test_done_reports_all_failures_in_one_bounce(tmp_path, monkeypatch, ch
         calls.append("preflight")
         return "preflight failure"
 
-    async def checks(*args):
+    async def checks(*args, **kwargs):
         calls.append("checks")
         return "checks failure"
 
@@ -5909,7 +5959,10 @@ async def test_checks_run_on_the_runs_own_image(tmp_path, monkeypatch):
     junit = tmp_path / "junit"
     junit.mkdir()
     timeline = _timeline._Timeline()
-    assert await _supervise_support._run_declared_checks(tmp_path, timeline, junit) == ""
+    assert (
+        await _supervise_support._run_declared_checks(tmp_path, timeline, junit, request_id="test-request")
+        == ""
+    )
     assert timeline.checks and timeline.checks["image"] == "registry.example/agent:run-image"
     log = tmp_path / _supervise_support._checks_log_rel(_session_config._project_name)
     assert log.read_text() == "image=registry.example/agent:run-image\n"

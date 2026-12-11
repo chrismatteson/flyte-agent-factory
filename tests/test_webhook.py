@@ -488,6 +488,7 @@ async def test_concurrent_unsigned_bodies_are_bounded(intake, monkeypatch):
     chunks_per_body = 20  # under the cap, so only the concurrency limit can refuse them
     requests = _webhook.MAX_CONCURRENT_BODIES + 4
     gate = asyncio.Event()
+    slots_held = asyncio.Event()
     read = [0] * requests
     reading = peak = 0
 
@@ -496,6 +497,8 @@ async def test_concurrent_unsigned_bodies_are_bounded(intake, monkeypatch):
             nonlocal reading, peak
             reading += 1
             peak = max(peak, reading)
+            if reading == _webhook.MAX_CONCURRENT_BODIES:
+                slots_held.set()
             try:
                 for n in range(chunks_per_body):
                     read[index] += 1
@@ -511,10 +514,20 @@ async def test_concurrent_unsigned_bodies_are_bounded(intake, monkeypatch):
         headers = {"X-GitHub-Event": "push", "X-Hub-Signature-256": "sha256=invalid"}
         return await intake.client.post("/github", content=body(index), headers=headers)
 
-    posts = [asyncio.create_task(post(i)) for i in range(requests)]
-    await asyncio.sleep(0.3)  # the first readers hold their slots; every other request has given up
-    gate.set()
-    statuses = [(await task).status_code for task in posts]
+    posts = [asyncio.create_task(post(i)) for i in range(_webhook.MAX_CONCURRENT_BODIES)]
+    try:
+        await asyncio.wait_for(slots_held.wait(), timeout=10)
+        posts.extend(asyncio.create_task(post(i)) for i in range(len(posts), requests))
+        # Keep the slots occupied until every competing request has actually finished waiting.
+        await asyncio.wait_for(asyncio.gather(*posts[_webhook.MAX_CONCURRENT_BODIES :]), timeout=10)
+        gate.set()
+        statuses = [(await task).status_code for task in posts]
+    finally:
+        gate.set()
+        for task in posts:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*posts, return_exceptions=True)
     assert sorted(statuses) == [401] * _webhook.MAX_CONCURRENT_BODIES + [503] * (
         requests - _webhook.MAX_CONCURRENT_BODIES
     )

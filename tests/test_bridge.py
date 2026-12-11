@@ -124,6 +124,23 @@ def test_notes_drain_once_and_in_order(bridge_root, src_path):
     assert bridge.drain_notes() == [], "notes were replayed into the report"
 
 
+def test_identical_notes_keep_distinct_ids_across_bridge_restart(bridge_root, monkeypatch):
+    monkeypatch.setattr(_bridge, "BRIDGE_DIR", bridge_root)
+    assert _bridge.note_cli(["DONE: delivered"]) == 0
+    assert _bridge.note_cli(["DONE: delivered"]) == 0
+
+    records = _bridge.Bridge(bridge_root).drain_note_records()
+    assert len(records) == 2
+    assert all(ident and note == "DONE: delivered" for ident, note in records)
+    assert records[0][0] != records[1][0]
+    assert _bridge.Bridge(bridge_root).drain_note_records() == records
+
+
+def test_old_note_records_have_no_id(bridge_root):
+    (bridge_root / _bridge.NOTES).write_text('{"message": "old"}\n')
+    assert _bridge.Bridge(bridge_root).drain_note_records() == [(None, "old")]
+
+
 def test_scan_services_each_request_exactly_once(bridge_root, monkeypatch):
     serviced: list[tuple[str, int]] = []
 

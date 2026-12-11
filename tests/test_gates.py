@@ -226,6 +226,7 @@ async def test_tool_gate_bounces_done_without_review_round(project, monkeypatch)
     from tests.test_nudge import _Proc, _Queue
 
     workspace, _ = project
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "gate-test-session")
     monkeypatch.setattr(_session_config, "_project_name", "app")
     monkeypatch.setattr(_session_config, "WORKSPACE", workspace)
     monkeypatch.setattr(_session_config, "POLL_EVERY_S", 0.001)

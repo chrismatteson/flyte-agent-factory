@@ -167,6 +167,7 @@ _LITERAL_KEYS = (
     "COORDINATOR_ENGINE",
     "CRAFT_BLOCKING",
     "DELEGATE_MAX",
+    "LANE_CONCURRENCY",
     "ENGINE_FALLBACK",
     "JUDGE_ENGINE",
     "PARK_RELEASE_MIN",
@@ -222,6 +223,7 @@ NUMERIC_POLICY: Mapping[str, tuple[type[int] | type[float], float, str]] = Mappi
     {
         "PARK_RELEASE_MIN": (float, 0, "a finite number of minutes, 0 or more"),
         "DELEGATE_MAX": (int, 1, "a whole number, 1 or more"),
+        "LANE_CONCURRENCY": (int, 1, "a whole number, 1 or more"),
     }
 )
 

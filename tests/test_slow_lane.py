@@ -1,12 +1,14 @@
 """The slow pytest lane: local by default, a child action with its own CPUs when asked."""
 
 import asyncio
+import contextlib
 import dataclasses
 import hashlib
 import io
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -23,6 +25,12 @@ import pytest
 from flyte.extras import ContainerTask
 
 from flyte_agent_factory import _images, _resources, _scanners, _slow_lane, child
+
+
+def test_local_queue_timeout_is_both_uncertain_and_a_queue_timeout():
+    error = _slow_lane.LocalQueueTimeout("queue timeout")
+    assert isinstance(error, _slow_lane.LaneUncertain)
+    assert isinstance(error, flyte.errors.MaxQueuedTimeExceededError)
 
 
 def _suites(path: Path) -> list[str]:
@@ -969,7 +977,8 @@ def test_completion_precedes_remote_report_download(tmp_path, monkeypatch, capsy
     monkeypatch.setattr(File, "download", download)
     result = tmp_path / "result.json"
 
-    code = _slow_lane._run_remote(tmp_path / "slow.xml", [], result=result)
+    adapter = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    code = _slow_lane._run_remote(tmp_path / "slow.xml", [], submit=adapter, result=result)
 
     assert code == 2 and json.loads(result.read_text()) == {"completed": True, "code": 2}
     assert "could not fetch the report" in capsys.readouterr().err
@@ -1245,7 +1254,8 @@ def test_a_shard_with_no_capacity_ends_the_lane_with_69_and_a_reason_and_no_comp
 
         assert code == _slow_lane.CAPACITY == 69
         assert (five_files / "out" / "slow.xml.capacity").read_text() == (
-            "no capacity: 1 of 5 shards (2 CPUs) not placed within 2m spot + 3m on-demand\n"
+            "no capacity: 1 of 5 shards (2 CPUs) not placed within 2m spot + 3m on-demand; "
+            "requests: CPU 1500m, memory 3Gi, disk none\n"
         )
         # No completion: since round 2 the record says so, rather than there being none.
         record = json.loads(result.read_text())
@@ -1779,6 +1789,24 @@ def test_the_lane_default_shard_size_is_the_one_the_budget_counts():
     assert _resources.DEFAULTS["lanes"] == _resources.lane_shard(_slow_lane.CPUS_DEFAULT)
 
 
+def _fake_cleanup(monkeypatch, aborted, *, confirm=True, fail=None):
+    async def abort(name):
+        aborted.append(name)
+        if name == fail:
+            raise OSError("unavailable")
+
+    async def poll(names, deadline=None):
+        if names[0] in aborted:
+            raise _ended("aborted")
+        return None
+
+    monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+    if confirm:
+        monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+
+
 def _children(monkeypatch, outcomes, tmp_path):
     """Fake the cluster under the real child submit: uploads are counted, each shard's child a fake task."""
     from types import SimpleNamespace
@@ -1804,7 +1832,11 @@ def _children(monkeypatch, outcomes, tmp_path):
             assert mode == _slow_lane.MODE_PYTEST
             files = _shard_files(json.loads(pytest_args))
             tasks.append((cpus, interruptible, max_runtime, files))
-            code = outcomes(files, interruptible)
+            try:
+                code = outcomes(files, interruptible)
+            except flyte.errors.BaseRuntimeError:
+                child.notify_submitted("a0-1")
+                raise
             return (
                 code,
                 File.from_existing_remote("s3://bucket/run/tail"),
@@ -1813,11 +1845,38 @@ def _children(monkeypatch, outcomes, tmp_path):
 
         return SimpleNamespace(aio=aio)
 
+    async def ended(names, deadline=None):
+        raise _ended("aborted")
+
+    monkeypatch.setattr(_slow_lane, "_poll_child_outputs", ended)
+    _fake_cleanup(monkeypatch, [], confirm=False)
     monkeypatch.setattr(_slow_lane, "_upload_tree", upload)
     monkeypatch.setattr(_slow_lane, "pack_tree", lambda root: b"tree")
     monkeypatch.setattr(_slow_lane, "pack_history", lambda root: b"history")
     monkeypatch.setattr(_slow_lane, "make_lane_task", make_lane_task)
     monkeypatch.setattr(File, "download", download)
+    run_remote = _slow_lane._run_remote
+
+    def run_with_child_adapter(junit, args, submit=None, result=None, command=None):
+        # These cases exercise the child adapter's retry and runtime contract. The
+        # production named-run backend is exercised in test_lane_launcher.py.
+        budget = _slow_lane.Budget(_slow_lane.read_knobs().budget_s)
+        lock = asyncio.Lock()
+        child_submit = None
+
+        async def send(args, spot):
+            nonlocal child_submit
+            async with lock:
+                if child_submit is None:
+                    tree, history = await _slow_lane._upload_lane(Path.cwd())
+                    child_submit = _slow_lane._make_child_submit(
+                        _slow_lane.read_knobs().cpus, budget, tree, history
+                    )
+            return await child_submit(args, spot)
+
+        return run_remote(junit, args, submit or send, result, command)
+
+    monkeypatch.setattr(_slow_lane, "_run_remote", run_with_child_adapter)
     return uploads, tasks
 
 
@@ -2070,6 +2129,59 @@ def test_checks_sh_keeps_a_worker_count_it_is_given(tmp_path):
     assert _checks_sh_workers(tmp_path, preset="7") == {"7"}
 
 
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
+def test_checks_signal_waits_for_both_launchers_to_clean_up(tmp_path, sig):
+    repo = Path(__file__).resolve().parents[1]
+    lane = tmp_path / "lane"
+    lane.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, sys, time\n"
+        "from pathlib import Path\n"
+        "name = 'fast' if 'not slow' in sys.argv else 'slow'\n"
+        "root = Path(os.environ['LANE_TEST_DIR'])\n"
+        "def stop(signum, frame):\n"
+        "    time.sleep(0.2)\n"
+        "    (root / (name + '.clean')).write_text('done')\n"
+        "    sys.exit(0)\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "(root / (name + '.ready')).write_text(str(os.getpid()))\n"
+        "while True: time.sleep(0.1)\n"
+    )
+    lane.chmod(0o755)
+    env = {
+        **os.environ,
+        "AGENT_FACTORY_TEST_LANE": str(lane),
+        "AGENT_FACTORY_SLOW_LANE": "child",
+        "LANE_TEST_DIR": str(tmp_path),
+    }
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); "
+            "os.execv('/bin/bash', ['bash', sys.argv[1]])",
+            str(repo / "factory-improvement/checks.sh"),
+        ],
+        cwd=repo,
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not all((tmp_path / (name + ".ready")).exists() for name in ("fast", "slow")):
+            assert proc.poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+        proc.send_signal(sig)
+        assert proc.wait(timeout=10) != 0
+        assert all((tmp_path / (name + ".clean")).read_text() == "done" for name in ("fast", "slow"))
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
 def test_the_setup_outcome_is_told_apart_from_every_other_exit():
     others = {0, 1, 2, 3, 4, 5, _slow_lane.SETUP_FAILED, _slow_lane.CAPACITY, _slow_lane.UPLOAD_FAILED}
     assert _slow_lane.SETUP_UNAVAILABLE not in others | {_slow_lane.NOT_RUN}
@@ -2278,3 +2390,1440 @@ def test_a_run_context_outside_the_repository_is_not_used(tmp_path, monkeypatch)
     monkeypatch.setattr("flyte_agent_factory.child.attach", seen.append)
     _slow_lane._attach()
     assert seen == [None]
+
+
+async def _wait_for_event(event, task):
+    waiter = asyncio.create_task(event.wait())
+    try:
+        done, _ = await asyncio.wait({waiter, task}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            await task
+            pytest.fail("submission finished before readiness")
+        assert waiter in done, "timed out waiting for readiness"
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
+def test_cancelled_submit_aborts_the_child(monkeypatch):
+    started = asyncio.Event()
+    aborted: list[str] = []
+
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    _fake_cleanup(monkeypatch, aborted)
+
+    async def run():
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        task = asyncio.create_task(submit([], True))
+        try:
+            await _wait_for_event(started, task)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    assert aborted == ["a0-1"]
+
+
+def test_queued_child_exceeding_local_placement_bound_fails_and_is_aborted(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    aborted: list[str] = []
+
+    async def get(**kwargs):
+        phase = ActionPhase.ABORTED if aborted else ActionPhase.WAITING_FOR_RESOURCES
+        return NS(phase=phase, done=lambda: bool(aborted))
+
+    async def abort(name):
+        aborted.append(name)
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    with pytest.raises(flyte.errors.MaxQueuedTimeExceededError):
+        asyncio.run(_slow_lane._poll_child_outputs(["a1"], deadline=0, abort=abort))
+    assert aborted == ["a1"]
+
+
+def test_settle_propagates_local_queue_timeout():
+    async def never():
+        await asyncio.Event().wait()
+
+    async def expired():
+        raise flyte.errors.MaxQueuedTimeExceededError("no capacity")
+
+    with pytest.raises(flyte.errors.MaxQueuedTimeExceededError):
+        asyncio.run(asyncio.wait_for(_slow_lane._settle(never(), expired, poll_s=0.001), timeout=30))
+
+
+def test_failed_submit_aborts_every_named_child(monkeypatch):
+    aborted: list[str] = []
+
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            child.notify_submitted("a0-2")
+            raise RuntimeError("watch failed")
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    _fake_cleanup(monkeypatch, aborted)
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    with pytest.raises(RuntimeError, match="watch failed"):
+        asyncio.run(asyncio.wait_for(submit([], True), timeout=30))
+    assert aborted == ["a0-1", "a0-2"]
+
+
+def test_sigterm_cancels_running_and_queued_children(monkeypatch):
+    if not os.environ.get("LANE_SIGTERM_SUBPROCESS"):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-n",
+                "0",
+                f"{__file__}::test_sigterm_cancels_running_and_queued_children",
+            ],
+            env={**os.environ, "LANE_SIGTERM_SUBPROCESS": "1"},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        return
+
+    started = 0
+    aborted: list[str] = []
+
+    class Lane:
+        async def aio(self, **kwargs):
+            nonlocal started
+            started += 1
+            child.notify_submitted(f"a0-{started}")
+            if started == 2:
+                os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    _fake_cleanup(monkeypatch, aborted)
+
+    async def run_lane(*args):
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        await asyncio.gather(submit([], True), submit([], True))
+        return 0
+
+    monkeypatch.setattr(_slow_lane, "_run_lane", run_lane)
+    assert _slow_lane._run_remote(None, []) == 128 + signal.SIGTERM
+    assert sorted(aborted) == ["a0-1", "a0-2"]
+
+
+def test_completed_submit_aborts_all_named_children_even_if_one_abort_fails(monkeypatch):
+    aborted: list[str] = []
+
+    class Report:
+        async def download(self, path):
+            Path(path).write_text("")
+
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            child.notify_submitted("a0-2")
+            return "0", Report(), Report()
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    _fake_cleanup(monkeypatch, aborted, fail="a0-1")
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    assert asyncio.run(submit([], True)).code == 0
+    assert aborted == ["a0-1", "a0-2"]
+
+
+def test_capacity_diagnostic_uses_effective_requests(monkeypatch):
+    monkeypatch.setenv(
+        _resources.PROFILE_TOML_ENV, '[resources.lanes]\ncpu = "2"\nmemory = "7Gi"\ndisk = "9Gi"\n'
+    )
+    reason = _slow_lane._explain_capacity([_slow_lane.ShardEnd(1, problem="unplaced")], 4)
+    assert "2" in reason and "7Gi" in reason and "9Gi" in reason
+
+
+def test_state_rpc_hang_is_bounded_and_uncertain(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    async def hang(**kwargs):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=hang))
+    monkeypatch.setattr(_slow_lane, "RPC_TIMEOUT_S", 0.01)
+    with pytest.raises(_slow_lane.LaneUncertain):
+        asyncio.run(_slow_lane._poll_child_outputs(["a1"], deadline=0))
+
+
+def test_queue_abort_requires_terminal_confirmation(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    details = NS(phase=ActionPhase.WAITING_FOR_RESOURCES, done=lambda: False)
+
+    async def get(**kwargs):
+        return details
+
+    async def abort(name):
+        pass
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.02)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+    with pytest.raises(_slow_lane.LaneUncertain):
+        asyncio.run(_slow_lane._poll_child_outputs(["a1"], deadline=0, abort=abort))
+
+
+def test_queued_child_confirmed_aborted_reports_capacity(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    states = iter(
+        [
+            NS(phase=ActionPhase.WAITING_FOR_RESOURCES, done=lambda: False),
+            NS(phase=ActionPhase.ABORTED, done=lambda: True),
+        ]
+    )
+
+    async def get(**kwargs):
+        return next(states)
+
+    async def abort(name):
+        pass
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    with pytest.raises(flyte.errors.MaxQueuedTimeExceededError):
+        asyncio.run(_slow_lane._poll_child_outputs(["a1"], deadline=0, abort=abort))
+
+
+def test_queued_child_that_is_seen_running_during_abort_is_uncertain(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    states = iter(
+        [
+            NS(phase=ActionPhase.WAITING_FOR_RESOURCES, done=lambda: False),
+            NS(phase=ActionPhase.RUNNING, done=lambda: False),
+            NS(phase=ActionPhase.ABORTED, done=lambda: True),
+        ]
+    )
+
+    async def get(**kwargs):
+        return next(states)
+
+    async def abort(name):
+        pass
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0)
+    with pytest.raises(_slow_lane.LaneUncertain):
+        asyncio.run(_slow_lane._poll_child_outputs(["a1"], deadline=0, abort=abort))
+
+
+def test_settle_allows_queued_abort_confirmation_to_finish(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    calls = 0
+
+    async def get(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            return NS(phase=ActionPhase.WAITING_FOR_RESOURCES, done=lambda: False)
+        return NS(phase=ActionPhase.ABORTED, done=lambda: True)
+
+    async def abort(name):
+        pass
+
+    async def never():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    monkeypatch.setattr(_slow_lane, "RPC_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.02)
+    with pytest.raises(flyte.errors.MaxQueuedTimeExceededError):
+        asyncio.run(
+            _slow_lane._settle(never(), lambda: _slow_lane._poll_child_outputs(["a1"], 0, abort), poll_s=0)
+        )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        flyte.errors.MaxQueuedTimeExceededError("queue timeout"),
+        flyte.errors.MaxRuntimeExceededError("runtime timeout"),
+    ],
+)
+def test_watch_error_does_not_retry_without_terminal_confirmation(monkeypatch, error):
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            raise error
+
+    async def still_running(*args):
+        return None
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    monkeypatch.setattr(_slow_lane, "_poll_child_outputs", still_running)
+    _fake_cleanup(monkeypatch, [], confirm=False)
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    with pytest.raises(_slow_lane.LaneUncertain):
+        asyncio.run(submit([], True))
+
+
+def test_unnamed_watch_failure_is_uncertain(monkeypatch):
+    class Lane:
+        async def aio(self, **kwargs):
+            raise RuntimeError("submission failed")
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    with pytest.raises(_slow_lane.LaneUncertain, match="submission outcome unknown"):
+        asyncio.run(submit([], True))
+
+
+def test_lost_watch_does_not_retry_when_an_earlier_child_is_running(monkeypatch):
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            child.notify_submitted("a0-2")
+            raise _ended("failed")
+
+    async def still_running(names, deadline=None):
+        return None
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    monkeypatch.setattr(_slow_lane, "_poll_child_outputs", still_running)
+    _fake_cleanup(monkeypatch, [], confirm=False)
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    with pytest.raises(_slow_lane.LaneUncertain, match="a0-1"):
+        asyncio.run(submit([], True))
+
+
+def test_named_watch_transport_failure_is_uncertain(monkeypatch):
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            raise RuntimeError("watch failed")
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    _fake_cleanup(monkeypatch, [])
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    with pytest.raises(_slow_lane.LaneUncertain, match="watch failed"):
+        asyncio.run(submit([], True))
+
+
+def test_success_does_not_retry_setup_with_an_unconfirmed_earlier_child(monkeypatch):
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            child.notify_submitted("a0-2")
+            return str(_slow_lane.SETUP_FAILED), None, None
+
+    async def abort(name):
+        pass
+
+    async def poll(names, deadline=None):
+        return None if names == ["a0-1"] else ("0", None, None)
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+    monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    with pytest.raises(_slow_lane.LaneUncertain, match="a0-1"):
+        asyncio.run(submit([], True))
+
+
+def test_repeated_cancellation_waits_for_every_child_cleanup(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        aborting = asyncio.Event()
+        release = asyncio.Event()
+        aborted: list[str] = []
+
+        class Lane:
+            async def aio(self, **kwargs):
+                child.notify_submitted("a0-1")
+                child.notify_submitted("a0-2")
+                started.set()
+                await asyncio.Event().wait()
+
+        async def abort(name):
+            aborted.append(name)
+            if name == "a0-1":
+                aborting.set()
+                await release.wait()
+
+        async def poll(names, deadline=None):
+            assert names[0] in aborted
+            raise _ended("aborted")
+
+        monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+        monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+        monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        task = asyncio.create_task(submit([], True))
+        try:
+            await _wait_for_event(started, task)
+            task.cancel()
+            await _wait_for_event(aborting, task)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert aborted == ["a0-1", "a0-2"]
+
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_hung_abort_and_unconfirmed_child_prevent_retry(monkeypatch):
+    attempts = []
+    aborted: list[str] = []
+
+    class Lane:
+        async def aio(self, **kwargs):
+            attempts.append(1)
+            child.notify_submitted("a0-1")
+            child.notify_submitted("a0-2")
+            raise flyte.errors.MaxQueuedTimeExceededError("queue timeout")
+
+    async def abort(name):
+        aborted.append(name)
+        if name == "a0-1":
+            await asyncio.Event().wait()
+
+    async def poll(names, deadline=None):
+        if names == ["a0-2"]:
+            raise _ended("aborted")
+        return None
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+    monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+    monkeypatch.setattr(_slow_lane, "RPC_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    end = asyncio.run(
+        _slow_lane._run_shard(
+            1, 1, [], [], [], submit, _slow_lane.Knobs(2, 1, 300, 1100), _slow_lane.Budget(1100)
+        )
+    )
+    assert end.problem == "uncertain"
+    assert attempts == [1]
+    assert aborted == ["a0-1", "a0-2"]
+
+
+def test_cancelled_submit_reports_unconfirmed_child(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+
+        class Lane:
+            async def aio(self, **kwargs):
+                child.notify_submitted("a0-1")
+                started.set()
+                await asyncio.Event().wait()
+
+        async def abort(name):
+            pass
+
+        async def poll(names, deadline=None):
+            return None
+
+        monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+        monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+        monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+        monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        task = asyncio.create_task(submit([], True))
+        try:
+            await _wait_for_event(started, task)
+            task.cancel()
+            with pytest.raises(_slow_lane.LaneUncertain, match="a0-1"):
+                await task
+
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_capacity_sidecar_contains_effective_requests(tmp_path, monkeypatch):
+    monkeypatch.setenv(
+        _resources.PROFILE_TOML_ENV, '[resources.lanes]\ncpu = "2"\nmemory = "7Gi"\ndisk = "9Gi"\n'
+    )
+    junit = tmp_path / "slow.xml"
+    _slow_lane._end_lane(
+        [_slow_lane.ShardEnd(1, problem="unplaced")],
+        [["test.py"]],
+        junit,
+        None,
+        _slow_lane.Knobs(4, 1, 300, 1100),
+    )
+    reason = (tmp_path / "slow.xml.capacity").read_text()
+    assert "CPU 2" in reason and "memory 7Gi" in reason and "disk 9Gi" in reason
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        _slow_lane.ShardEnd(2, code=1),
+        _slow_lane.ShardEnd(2, problem="ran out"),
+        _slow_lane.ShardEnd(2, problem="setup", tail="setup failed"),
+        _slow_lane.ShardEnd(2, problem="unplaced"),
+    ],
+)
+def test_uncertain_child_takes_precedence_over_other_shard_outcomes(tmp_path, other):
+    result = tmp_path / "result.json"
+    junit = tmp_path / "lane.xml"
+    code = _slow_lane._settle_lane(
+        [_slow_lane.ShardEnd(1, problem="uncertain", tail="child may still be running"), other],
+        [["test_a.py"], ["test_b.py"]],
+        junit,
+        result,
+        _slow_lane.Knobs(2, 2, 300, 1100),
+    )
+    assert code == _slow_lane.UNCERTAIN
+    assert json.loads(result.read_text())["outcome"] == "uncertain"
+    assert not (tmp_path / "lane.xml.capacity").exists()
+
+
+def test_uncertain_child_has_distinct_outcome(tmp_path):
+    result = tmp_path / "result.json"
+    code = _slow_lane._settle_lane(
+        [_slow_lane.ShardEnd(1, problem="uncertain", tail="child may still be running")],
+        [["tests/test_example.py"]],
+        None,
+        result,
+        _slow_lane.Knobs(2, 1, 300, 1100),
+    )
+    assert code == 76
+    assert json.loads(result.read_text())["code"] == code
+    assert json.loads(result.read_text())["outcome"] == "uncertain"
+
+
+@pytest.mark.parametrize("capped", [False, True])
+def test_checks_do_not_retry_or_run_uncertain_lane_here(tmp_path, capped):
+    repo = Path(__file__).resolve().parents[1]
+    lane = tmp_path / "lane"
+    lane.write_text(
+        f"#!{sys.executable}\n"
+        "import asyncio, os, sys\n"
+        "from flyte_agent_factory import _slow_lane as lane\n"
+        "if 'not slow' not in sys.argv: sys.exit(0)\n"
+        "async def submit(*args):\n"
+        "    with open(os.environ['CALLS'], 'a') as f: f.write('launch\\n')\n"
+        "    raise lane.LaneUncertain('child may still be running')\n"
+        "knobs = lane.Knobs(2, 1, 300, 1100)\n"
+        "end = asyncio.run(lane._run_shard(1, 1, [], [], [], submit, knobs, lane.Budget(1100)))\n"
+        "sys.exit(lane._settle_lane([end], [[]], None, None, knobs))\n"
+    )
+    lane.chmod(0o755)
+    uv = tmp_path / "uv"
+    uv.write_text('#!/bin/bash\necho local >> "$CALLS"\nexit 0\n')
+    uv.chmod(0o755)
+    calls = tmp_path / "calls"
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "CALLS": str(calls),
+        "AGENT_FACTORY_TEST_LANE": str(lane),
+        "AGENT_FACTORY_SLOW_LANE": "child",
+        "AGENT_FACTORY_LANE_RUN_HERE": "1",
+    }
+    if capped:
+        env["AGENT_FACTORY_LANE_MAX_SHARDS"] = "1"
+    proc = subprocess.run(
+        ["bash", str(repo / "factory-improvement/checks.sh")],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert calls.read_text().splitlines() == ["launch"]
+
+
+def test_uncertain_lane_is_not_classified_as_capacity(tmp_path):
+    from flyte_agent_factory import _capacity
+
+    (tmp_path / "slow.xml.capacity").write_text("no capacity\n")
+    _slow_lane._settle_lane(
+        [_slow_lane.ShardEnd(1, problem="uncertain", tail="child may still be running")],
+        [[]],
+        None,
+        tmp_path / "fast.xml.result",
+        _slow_lane.Knobs(2, 1, 300, 1100),
+    )
+    assert _capacity.decide_checks_outcome(tmp_path) == ""
+
+
+def test_queued_abort_without_history_cannot_prove_child_did_not_run(monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    states = iter(
+        [NS(phase=ActionPhase.QUEUED, done=lambda: False), NS(phase=ActionPhase.ABORTED, done=lambda: True)]
+    )
+
+    async def get(**kwargs):
+        return next(states)
+
+    async def abort(name):
+        pass
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    with pytest.raises(_slow_lane.LaneUncertain):
+        asyncio.run(_slow_lane._poll_child_outputs(["a1"], deadline=0, abort=abort))
+
+
+def test_cleanup_starts_all_aborts_before_waiting_for_any(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        both = asyncio.Event()
+        aborted = []
+
+        class Lane:
+            async def aio(self, **kwargs):
+                child.notify_submitted("a0-1")
+                child.notify_submitted("a0-2")
+                started.set()
+                await asyncio.Event().wait()
+
+        async def abort(name):
+            aborted.append(name)
+            if len(aborted) == 2:
+                both.set()
+            await both.wait()
+
+        async def poll(names, deadline=None):
+            raise _ended("aborted")
+
+        monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+        monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+        monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+        monkeypatch.setattr(_slow_lane, "RPC_TIMEOUT_S", 0.05)
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        task = asyncio.create_task(submit([], True))
+        try:
+            await _wait_for_event(started, task)
+            task.cancel()
+            await asyncio.wait_for(both.wait(), timeout=0.02)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert both.is_set()
+
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_server_queue_timeouts_produce_resource_named_capacity(five_files, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    attempts = []
+
+    async def get(**kwargs):
+        return NS(
+            phase=ActionPhase.TIMED_OUT, error_info=NS(code="QUEUED_TIMEOUT_EXCEEDED"), done=lambda: True
+        )
+
+    async def submit(args, interruptible):
+        attempts.append(interruptible)
+        return await _slow_lane._poll_child_outputs(["a1"])
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    junit = five_files / "slow.xml"
+    assert _slow_lane.main(["--junit", str(junit)], submit=submit) == _slow_lane.CAPACITY
+    assert attempts.count(True) == attempts.count(False) == 5
+    assert "requests: CPU 1500m, memory 3Gi, disk none" in (five_files / "slow.xml.capacity").read_text()
+
+
+def test_local_oss_queue_timeout_reports_resources_without_retry(five_files, monkeypatch, capfd):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    attempts: list[bool] = []
+    aborted: list[str] = []
+
+    async def get(**kwargs):
+        phase = ActionPhase.ABORTED if kwargs["name"] in aborted else ActionPhase.WAITING_FOR_RESOURCES
+        return NS(phase=phase, done=lambda: phase == ActionPhase.ABORTED)
+
+    async def abort(name):
+        aborted.append(name)
+
+    async def submit(args, interruptible):
+        name = f"a{len(attempts)}"
+        attempts.append(interruptible)
+        return await _slow_lane._poll_child_outputs([name], deadline=0, abort=abort)
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    result = five_files / "slow.result"
+    assert _slow_lane.main(["--result", str(result)], submit=submit) == _slow_lane.UNCERTAIN
+    assert len(attempts) == 5 and len(aborted) == 5
+    assert all(attempts)
+    assert json.loads(result.read_text())["outcome"] == "uncertain"
+    err = capfd.readouterr().err
+    assert "no spot capacity" in err
+    assert "requests: CPU 1500m, memory 3Gi, disk none" in err
+
+
+def test_local_oss_queue_to_running_race_does_not_retry(five_files, monkeypatch):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    attempts: list[bool] = []
+    states: dict[str, int] = {}
+
+    async def get(**kwargs):
+        name = kwargs["name"]
+        count = states.get(name, 0)
+        states[name] = count + 1
+        phase = (ActionPhase.QUEUED, ActionPhase.RUNNING, ActionPhase.ABORTED)[min(count, 2)]
+        return NS(phase=phase, done=lambda: phase == ActionPhase.ABORTED)
+
+    async def abort(name):
+        pass
+
+    async def submit(args, interruptible):
+        name = f"a{len(attempts)}"
+        attempts.append(interruptible)
+        return await _slow_lane._poll_child_outputs([name], deadline=0, abort=abort)
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0)
+    assert _slow_lane.main([], submit=submit) == _slow_lane.UNCERTAIN
+    assert len(attempts) == 5 and all(attempts)
+
+
+def test_fake_oss_child_queue_timeout_through_submission(tmp_path, monkeypatch, capfd):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    submissions: list[str] = []
+    aborted: set[str] = set()
+
+    class Lane:
+        async def aio(self, **kwargs):
+            name = f"a{len(submissions)}"
+            submissions.append(name)
+            child.notify_submitted(name)
+            await asyncio.Event().wait()
+
+    async def get(**kwargs):
+        phase = ActionPhase.ABORTED if kwargs["name"] in aborted else ActionPhase.WAITING_FOR_RESOURCES
+        return NS(phase=phase, done=lambda: phase == ActionPhase.ABORTED, error_info=None)
+
+    async def abort(name):
+        aborted.add(name)
+
+    async def action_get(**kwargs):
+        async def action_abort(**unused):
+            await abort(kwargs["name"])
+
+        return NS(abort=NS(aio=action_abort))
+
+    settle = _slow_lane._settle
+
+    async def fast_settle(result, finished, **kwargs):
+        return await settle(result, finished, poll_s=0.001, **kwargs)
+
+    monkeypatch.setenv("AGENT_FACTORY_SLOW_LANE", "child")
+    monkeypatch.setattr(_slow_lane, "_attach", lambda: None)
+    monkeypatch.setattr("flyte.remote.Action.get", NS(aio=action_get))
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+    monkeypatch.setattr(_slow_lane, "_settle", fast_settle)
+    monkeypatch.setattr(_slow_lane, "QUEUE_BOUND", timedelta(0))
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    result = tmp_path / "lane.result"
+    assert _slow_lane.main(["--result", str(result), "--", "true"], submit=submit) == _slow_lane.UNCERTAIN
+    assert submissions == ["a0"] and aborted == {"a0"}
+    assert json.loads(result.read_text())["outcome"] == "uncertain"
+    err = capfd.readouterr().err
+    assert "no spot capacity" in err and "requests: CPU 1500m, memory 3Gi, disk none" in err
+
+
+def test_cleanup_confirms_multiple_children_concurrently(monkeypatch):
+    async def run():
+        started = asyncio.Event()
+        both = asyncio.Event()
+        confirming = set()
+
+        class Lane:
+            async def aio(self, **kwargs):
+                child.notify_submitted("a0-1")
+                child.notify_submitted("a0-2")
+                started.set()
+                await asyncio.Event().wait()
+
+        async def abort(name):
+            pass
+
+        async def poll(names, deadline=None):
+            confirming.add(names[0])
+            if len(confirming) == 2:
+                both.set()
+            await both.wait()
+            raise _ended("aborted")
+
+        monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+        monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+        monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+        monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.2)
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        task = asyncio.create_task(submit([], True))
+        try:
+            await _wait_for_event(started, task)
+            task.cancel()
+            await asyncio.wait_for(both.wait(), timeout=0.1)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert confirming == {"a0-1", "a0-2"}
+
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_queue_confirmation_read_failure_reports_capacity_without_retry(five_files, monkeypatch, capfd):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    attempts: list[bool] = []
+    aborted: set[str] = set()
+
+    async def get(**kwargs):
+        if kwargs["name"] in aborted:
+            raise OSError("state unavailable")
+        return NS(phase=ActionPhase.QUEUED, done=lambda: False)
+
+    async def abort(name):
+        aborted.add(name)
+
+    async def submit(args, interruptible):
+        name = f"a{len(attempts)}"
+        attempts.append(interruptible)
+        return await _slow_lane._poll_child_outputs([name], deadline=0, abort=abort)
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    assert _slow_lane.main([], submit=submit) == _slow_lane.UNCERTAIN
+    assert len(attempts) == 5 and all(attempts) and len(aborted) == 5
+    err = capfd.readouterr().err
+    assert "no spot capacity" in err
+    assert "requests: CPU 1500m, memory 3Gi, disk none" in err
+    assert "state unavailable" in err
+
+
+def test_shard_exception_preserves_uncertain_cancellation(five_files, capsys):
+    started = asyncio.Event()
+    calls = 0
+
+    async def submit(args, spot):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await started.wait()
+            raise RuntimeError("shard failed")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise _slow_lane.LaneUncertain("child may still run") from None
+
+    result = five_files / "lane.result"
+    knobs = _slow_lane.Knobs(2, 5, 1, 1100)
+    with pytest.raises(RuntimeError, match="shard failed"):
+        asyncio.run(_slow_lane._run_lane(None, [], submit, result, knobs))
+
+    record = json.loads(result.read_text())
+    assert record["outcome"] == "uncertain"
+    assert "child may still run" in record["reason"]
+
+
+def test_record_failure_preserves_shard_defect(five_files, monkeypatch, capsys):
+    started = asyncio.Event()
+    calls = 0
+
+    async def submit(args, spot):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await started.wait()
+            raise RuntimeError("shard failed")
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise _slow_lane.LaneUncertain("child may still run") from None
+
+    def fail_recording(*args):
+        raise OSError("record write failed")
+
+    monkeypatch.setattr(_slow_lane, "_write_outcome", fail_recording)
+    with pytest.raises(RuntimeError, match="shard failed"):
+        asyncio.run(
+            _slow_lane._run_lane(
+                None, [], submit, five_files / "lane.result", _slow_lane.Knobs(2, 5, 1, 1100)
+            )
+        )
+    assert "record write failed" in capsys.readouterr().err
+
+
+def test_shard_exception_propagates_after_confirmed_cancellation(five_files):
+    started = asyncio.Event()
+    calls = 0
+
+    async def submit(args, spot):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await started.wait()
+            raise RuntimeError("shard failed")
+        started.set()
+        await asyncio.Event().wait()
+
+    result = five_files / "lane.result"
+    knobs = _slow_lane.Knobs(2, 5, 1, 1100)
+    with pytest.raises(RuntimeError, match="shard failed"):
+        asyncio.run(_slow_lane._run_lane(None, [], submit, result, knobs))
+    assert not result.exists()
+
+
+@pytest.mark.parametrize("failure", ["abort", "confirm"])
+def test_unexpected_cleanup_error_propagates_after_confirmation(monkeypatch, failure):
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            await asyncio.Event().wait()
+
+    async def abort(name):
+        if failure == "abort":
+            raise TypeError("abort broke")
+
+    async def poll(names, deadline=None):
+        if failure == "confirm":
+            raise TypeError("confirm broke")
+        return None
+
+    async def run():
+        monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+        monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+        monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+        monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        task = asyncio.create_task(submit([], True))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(TypeError, match=f"{failure} broke") as exc:
+            await task
+        assert isinstance(exc.value.__cause__, _slow_lane.LaneUncertain)
+
+    asyncio.run(run())
+
+
+def test_local_timeout_keeps_detail_when_cleanup_is_uncertain(monkeypatch):
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            raise _slow_lane.LocalQueueTimeout("local queue detail")
+
+    async def abort(name):
+        pass
+
+    async def poll(names, deadline=None):
+        return None
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+    monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    with pytest.raises(_slow_lane.LocalQueueTimeout, match="local queue detail.*may still run"):
+        asyncio.run(submit([], True))
+
+
+def test_lane_repeated_cancellation_records_uncertain_child(five_files):
+    async def run():
+        started = asyncio.Event()
+        cleaning = asyncio.Event()
+        release = asyncio.Event()
+
+        async def submit(args, spot):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cleaning.set()
+                await release.wait()
+                raise _slow_lane.LaneUncertain("child may still run") from None
+
+        result = five_files / "lane.result"
+        task = asyncio.create_task(
+            _slow_lane._run_lane(None, [], submit, result, _slow_lane.Knobs(2, 5, 1, 1100))
+        )
+        try:
+            await _wait_for_event(started, task)
+            task.cancel()
+            await _wait_for_event(cleaning, task)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            record = json.loads(result.read_text())
+            assert record["outcome"] == "uncertain"
+            assert "child may still run" in record["reason"]
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_uncertain_cancellation_reports_recording_failure(five_files, monkeypatch, capsys):
+    async def run():
+        started = asyncio.Event()
+
+        async def submit(args, spot):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                raise _slow_lane.LaneUncertain("child may still run") from None
+
+        def fail_recording(*args):
+            raise RuntimeError("recording broke")
+
+        monkeypatch.setattr(_slow_lane, "_end_lane", fail_recording)
+        task = asyncio.create_task(
+            _slow_lane._run_lane(
+                None, [], submit, five_files / "lane.result", _slow_lane.Knobs(2, 5, 1, 1100)
+            )
+        )
+        await _wait_for_event(started, task)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+    assert "RuntimeError: recording broke" in capsys.readouterr().err
+
+
+def test_lane_container_script_is_a_test_harness_module():
+    from flyte_agent_factory import _gates
+
+    assert _gates._TEST_HARNESS.search("src/flyte_agent_factory/_lane_script.py")
+    assert len(Path(_slow_lane.__file__).read_text().splitlines()) <= 1500
+
+
+@pytest.mark.parametrize("succeeded", [False, True])
+def test_queue_confirmation_uses_terminal_details(monkeypatch, succeeded):
+    from types import SimpleNamespace as NS
+
+    from flyte.io import File
+    from flyte.models import ActionPhase
+
+    phase = ActionPhase.SUCCEEDED if succeeded else ActionPhase.TIMED_OUT
+    result = (
+        "0",
+        File.from_existing_remote("s3://bucket/tail"),
+        File.from_existing_remote("s3://bucket/junit"),
+    )
+
+    async def outputs():
+        return {"result": result}
+
+    states = iter(
+        [
+            NS(phase=ActionPhase.QUEUED, done=lambda: False),
+            NS(
+                phase=phase,
+                done=lambda: True,
+                error_info=NS(code="QUEUED_TIMEOUT_EXCEEDED"),
+                output_literals=NS(aio=outputs),
+            ),
+        ]
+    )
+
+    async def get(**kwargs):
+        return next(states)
+
+    async def abort(name):
+        pass
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    monkeypatch.setattr(_slow_lane, "_read_lane_outputs", lambda literals: literals["result"])
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+    if succeeded:
+        assert asyncio.run(_slow_lane._poll_child_outputs(["a1"], deadline=0, abort=abort)) == result
+    else:
+        with pytest.raises(_slow_lane.LaneEnded) as exc:
+            asyncio.run(_slow_lane._poll_child_outputs(["a1"], deadline=0, abort=abort))
+        assert exc.value.phase == phase
+        assert exc.value.error_code == "QUEUED_TIMEOUT_EXCEEDED"
+
+
+@pytest.mark.parametrize("failure", ["abort", "confirm"])
+def test_queue_confirmation_unexpected_error_propagates(monkeypatch, failure):
+    from types import SimpleNamespace as NS
+
+    from flyte.models import ActionPhase
+
+    calls = 0
+
+    async def get(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls > 1 and failure == "confirm":
+            raise TypeError("confirm broke")
+        return NS(phase=ActionPhase.QUEUED, done=lambda: False)
+
+    async def abort(name):
+        if failure == "abort":
+            raise TypeError("abort broke")
+
+    monkeypatch.setattr(flyte, "ctx", lambda: NS(action=NS(run_name="run")))
+    monkeypatch.setattr("flyte.remote.ActionDetails.get", NS(aio=get))
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+    with pytest.raises(TypeError, match=f"{failure} broke"):
+        asyncio.run(_slow_lane._poll_child_outputs(["a1"], deadline=0, abort=abort))
+
+
+def test_cleanup_defect_records_unconfirmed_child_and_accounts_for_all(five_files, monkeypatch):
+    aborted = []
+    confirmed = []
+
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            child.notify_submitted("a0-2")
+            await asyncio.Event().wait()
+
+    async def abort(name):
+        aborted.append(name)
+        if name == "a0-1":
+            raise TypeError("abort broke")
+
+    async def poll(names, deadline=None):
+        confirmed.append(names[0])
+        if names[0] == "a0-2":
+            raise _ended("aborted")
+        return None
+
+    async def run():
+        monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+        monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+        monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+        monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+        monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        task = asyncio.create_task(submit([], True))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(TypeError, match="abort broke") as exc:
+            await task
+        assert isinstance(exc.value.__cause__, _slow_lane.LaneUncertain)
+        assert "a0-1" in str(exc.value.__cause__)
+
+    asyncio.run(run())
+    assert set(aborted) == {"a0-1", "a0-2"}
+    assert set(confirmed) == {"a0-1", "a0-2"}
+
+
+def test_lane_records_uncertainty_from_cleanup_defect(five_files):
+    async def submit(args, spot):
+        try:
+            raise _slow_lane.LaneUncertain("child may still run")
+        except _slow_lane.LaneUncertain as exc:
+            raise TypeError("cleanup broke") from exc
+
+    result = five_files / "lane.result"
+    with pytest.raises(TypeError, match="cleanup broke"):
+        asyncio.run(_slow_lane._run_lane(None, [], submit, result, _slow_lane.Knobs(2, 5, 1, 1100)))
+    record = json.loads(result.read_text())
+    assert record["outcome"] == "uncertain"
+    assert "child may still run" in record["reason"]
+
+
+def test_lane_preserves_cleanup_defect_when_uncertainty_record_fails(five_files, capsys):
+    async def submit(args, spot):
+        try:
+            raise _slow_lane.LaneUncertain("child may still run")
+        except _slow_lane.LaneUncertain as exc:
+            raise TypeError("cleanup broke") from exc
+
+    # A directory cannot be written as the result file.
+    with pytest.raises(TypeError, match="cleanup broke") as exc:
+        asyncio.run(_slow_lane._run_lane(None, [], submit, five_files, _slow_lane.Knobs(2, 5, 1, 1100)))
+    assert isinstance(exc.value.__cause__, _slow_lane.LaneUncertain)
+    assert "IsADirectoryError" in capsys.readouterr().err
+
+
+def test_lane_completion_records_gate_request_identity(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_LANE_REQUEST_ID", "request-1")
+    monkeypatch.setenv("AGENT_FACTORY_LANE_HEAD", "a" * 40)
+    result = tmp_path / "result.json"
+    _slow_lane._write_result(result, 0)
+    assert json.loads(result.read_text()) == {
+        "completed": True,
+        "code": 0,
+        "request_id": "request-1",
+        "head": "a" * 40,
+    }
+
+
+def test_settle_cancellation_resistant_watch_does_not_delay_abort(monkeypatch):
+    async def run():
+        release = asyncio.Event()
+        aborted = []
+
+        class Lane:
+            async def aio(self, **kwargs):
+                child.notify_submitted("a0-1")
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+
+        async def abort(name):
+            aborted.append(name)
+
+        async def poll(names, deadline=None):
+            raise _ended("aborted")
+
+        monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+        monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+        monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+        monkeypatch.setattr(_slow_lane, "RPC_TIMEOUT_S", 0.01)
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        task = asyncio.create_task(submit([], True))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        try:
+            await asyncio.wait_for(asyncio.shield(task), 0.2)
+        except _slow_lane.LaneUncertain as exc:
+            assert "watch did not stop" in str(exc)
+        finally:
+            release.set()
+        assert aborted == ["a0-1"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_settle_grace_does_not_exceed_deadline(failed):
+    async def run():
+        async def watch():
+            await asyncio.Event().wait()
+
+        async def finished():
+            if failed:
+                raise _ended("aborted")
+            return "outputs"
+
+        start = time.monotonic()
+        if failed:
+            with pytest.raises(_slow_lane.LaneEnded):
+                await _slow_lane._settle(watch(), finished, poll_s=0.001, grace_s=1, deadline=start + 0.03)
+        else:
+            assert (
+                await _slow_lane._settle(watch(), finished, poll_s=0.001, grace_s=1, deadline=start + 0.03)
+                == "outputs"
+            )
+        assert time.monotonic() - start < 0.2
+
+    asyncio.run(run())
+
+
+def test_cleanup_retries_lookup_until_delayed_registration(monkeypatch):
+    async def run():
+        calls = 0
+        aborted = []
+
+        class Lane:
+            async def aio(self, **kwargs):
+                child.notify_submitted("a0-1")
+                await asyncio.Event().wait()
+
+        async def abort(name):
+            aborted.append(name)
+            if len(aborted) == 1:
+                raise RuntimeError("not registered yet")
+
+        async def poll(names, deadline=None):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise _slow_lane.LaneUncertain("not registered yet")
+            raise _ended("aborted")
+
+        monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+        monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+        monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+        monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+        submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+        task = asyncio.create_task(submit([], True))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert aborted == ["a0-1", "a0-1"] and calls >= 2
+
+    asyncio.run(run())
+
+
+def test_command_sigterm_records_uncertain_cleanup(tmp_path, monkeypatch):
+    class Lane:
+        async def aio(self, **kwargs):
+            child.notify_submitted("a0-1")
+            os.kill(os.getpid(), signal.SIGTERM)
+            await asyncio.Event().wait()
+
+    async def abort(name):
+        raise TypeError("abort broke")
+
+    async def poll(names, deadline=None):
+        return None
+
+    monkeypatch.setattr(_slow_lane, "make_lane_task", lambda *args: Lane())
+    monkeypatch.setattr(_slow_lane, "_abort_lane_child", abort)
+    monkeypatch.setattr(_slow_lane, "_poll_child_outputs", poll)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(_slow_lane, "CONFIRM_POLL_S", 0.001)
+    submit = _slow_lane._make_child_submit(2, _slow_lane.Budget(1100), cast(Any, None), cast(Any, None))
+    result = tmp_path / "result.json"
+    assert _slow_lane._run_remote(None, [], submit=submit, result=result, command=["true"]) == 143
+    record = json.loads(result.read_text())
+    assert record["outcome"] == "uncertain"
+    assert "a0-1" in record["reason"]
+
+
+def test_shard_reporting_helpers_remain_available_from_slow_lane():
+    from flyte_agent_factory import _lane_report
+
+    assert _slow_lane.ShardEnd is _lane_report.ShardEnd
+    end = _slow_lane.ShardEnd(1, kind="on-demand", problem="short", runtime_s=42, first="setup")
+    assert (
+        _slow_lane._explain_short(end)
+        == "ran out of the 42s on-demand left after its spot child could not set up the lane"
+    )
+    assert _slow_lane._name_files(["a", "b", "c", "d"]) == "a b c and 1 more"
+    assert _slow_lane._find_marker(["-m", "slow", "-m", "not slow"]) == "not slow"
+    assert _slow_lane._combine_lane_codes([5, 0, 2]) == 2
+
+
+def test_checks_do_not_run_unattached_remote_lane_here(tmp_path):
+    """With no run attached, a slow lane the launcher could not send (exit 75) is never run here.
+
+    The fast lane, with the same exit 75 on both attempts, runs here as at base: no child exists that a
+    local run could race. The slow lane has no local fallback, so the checks fail.
+    """
+    repo = Path(__file__).resolve().parents[1]
+    calls = tmp_path / "calls"
+    lane = tmp_path / "lane"
+    lane.write_text('#!/bin/sh\necho remote >> "$CALLS"\nexit 75\n')
+    lane.chmod(0o755)
+    uv = tmp_path / "uv"
+    uv.write_text('#!/bin/sh\necho "local $*" >> "$CALLS"\nexit 0\n')
+    uv.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "CALLS": str(calls),
+        "AGENT_FACTORY_TEST_LANE": str(lane),
+        "AGENT_FACTORY_SLOW_LANE": "child",
+        "AGENT_FACTORY_LANE_RUN_HERE": "1",
+    }
+    env.pop("FLYTE_INTERNAL_EXECUTION_ID", None)
+    proc = subprocess.run(
+        ["bash", str(repo / "factory-improvement/checks.sh")],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    lines = calls.read_text().splitlines()
+    # Two fast-lane attempts and one slow-lane attempt reach the launcher.
+    assert lines.count("remote") == 3, lines
+    local = [line for line in lines if line.startswith("local ")]
+    assert len(local) == 1 and "-m not slow" in local[0], local
+    assert "fast lane: running here, the launcher could not send it to a child action" in proc.stderr
+
+
+def test_sigterm_cleanup_error_does_not_log_secret(monkeypatch, capfd):
+    async def run_lane(*args):
+        asyncio.get_running_loop().call_soon(os.kill, os.getpid(), signal.SIGTERM)
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise OSError("synthetic-secret-456") from None
+
+    monkeypatch.setattr(_slow_lane, "_run_lane", run_lane)
+    assert _slow_lane._run_remote(None, []) == 128 + signal.SIGTERM
+    error = capfd.readouterr().err
+    assert "slow lane cleanup failed: OSError" in error
+    assert "synthetic-secret-456" not in error

@@ -48,7 +48,19 @@ if [[ -n "${AGENT_FACTORY_PYTEST_JUNIT_DIR:-}" && $# -eq 0 ]]; then
   git rev-parse HEAD >"$AGENT_FACTORY_PYTEST_JUNIT_DIR/head"
 fi
 
+# A background command makes Bash's wait interruptible, so the launcher can finish its own cleanup.
+run_lane_command() {
+  "$@" &
+  child=$!
+  local code=0
+  wait "$child" || code=$?
+  child=
+  return "$code"
+}
+
 pytest_lane() {
+  child=
+  trap '[[ -z $child ]] || { kill -TERM "$child" 2>/dev/null || :; wait "$child" || :; }; exit 143' TERM INT
   local lane=$1 marker=$2
   shift 2
   local junit=()
@@ -62,10 +74,12 @@ pytest_lane() {
     # the lane here when it could not send it to a child action, so what happens then is this script's: with no
     # run (CI, a laptop) the lane runs here; in a run this pod is the one the lane was sent away from, so it is
     # not run here either, unless AGENT_FACTORY_LANE_RUN_HERE=1 opts in, as it does for the launcher.
+    # Exit 75 comes only from before anything was uploaded or submitted, so no child of it can still be running;
+    # any other failure may leave one, and is never replaced with a run here.
     local code=75 attempt
     for attempt in 1 2; do
       code=0
-      "$AGENT_FACTORY_TEST_LANE" --on-demand --no-local ${junit[@]+"${junit[@]}"} -m "$marker" "$@" || code=$?
+      run_lane_command "$AGENT_FACTORY_TEST_LANE" --on-demand --no-local ${junit[@]+"${junit[@]}"} -m "$marker" "$@" || code=$?
       [[ $code -eq 75 ]] || break
       echo "fast lane: not sent to a child action on attempt $attempt" >&2
     done
@@ -76,35 +90,60 @@ pytest_lane() {
       echo "fast lane: running here, the launcher could not send it to a child action" >&2
       [[ -z $record ]] || junit=(--junitxml "$AGENT_FACTORY_PYTEST_JUNIT_DIR/$lane.xml")
       code=0
-      PYTHONPATH=src uv run python -m pytest tests -q -m "$marker" ${junit[@]+"${junit[@]}"} "$@" || code=$?
+      run_lane_command env PYTHONPATH=src uv run python -m pytest tests -q -m "$marker" ${junit[@]+"${junit[@]}"} "$@" || code=$?
     fi
     [[ $code -eq 0 || $code -eq 5 ]]
   elif [[ -z $slow_here && -n ${AGENT_FACTORY_TEST_LANE:-} && ${AGENT_FACTORY_SLOW_LANE:-} == child ]]; then
     [[ -z $record ]] || junit=(--junit "$AGENT_FACTORY_PYTEST_JUNIT_DIR/$lane.xml")
     # The slow lane's shards go the same way; each attempt's runtime is taken from the lane's budget, so a shard
     # that waits out spot and then runs on-demand still ends inside the checks' limit.
-    "$AGENT_FACTORY_TEST_LANE" ${junit[@]+"${junit[@]}"} "$@" || [[ $? -eq 5 ]]
+    run_lane_command "$AGENT_FACTORY_TEST_LANE" ${junit[@]+"${junit[@]}"} "$@" || [[ $? -eq 5 ]]
   else
     [[ -z $record ]] || junit=(--junitxml "$AGENT_FACTORY_PYTEST_JUNIT_DIR/$lane.xml")
-    PYTHONPATH=src uv run python -m pytest tests -q -m "$marker" ${junit[@]+"${junit[@]}"} "$@" || [[ $? -eq 5 ]]
+    run_lane_command env PYTHONPATH=src uv run python -m pytest tests -q -m "$marker" ${junit[@]+"${junit[@]}"} "$@" || [[ $? -eq 5 ]]
   fi
 }
 
 # Each lane's output is also kept, so that its verdict can be repeated at the end: whoever reads only the end of
 # this log (the supervisor keeps its last 12 KB) still sees why a lane failed, whichever lane finished last.
 lane_logs=$(mktemp -d)
-# One EXIT trap replaces another: this one also takes back the lent `.flyte/`.
-trap 'rm -rf "$lane_logs"; [[ -z $lent_context ]] || rm -f .flyte' EXIT
-# Piped, not a process substitution: waiting for the lane then waits for its `tee` too, so every line of its
-# output is out before the verdicts are printed.
-{ pytest_lane fast "not slow" "$@" | tee "$lane_logs/fast.log"; exit "${PIPESTATUS[0]}"; } &
+# Stop both lanes before waiting: each launcher may need time to cancel its remote shards.
+fast='' slow='' fast_tee='' slow_tee=''
+cleanup() {
+  trap '' TERM INT
+  local pid
+  for pid in "$fast" "$slow"; do
+    [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || :
+  done
+  for pid in "$fast" "$slow"; do
+    [[ -z $pid ]] || wait "$pid" 2>/dev/null || :
+  done
+  # A signal can arrive before a FIFO gets its writer.
+  for pid in "$fast_tee" "$slow_tee"; do
+    [[ -z $pid ]] || kill -TERM "$pid" 2>/dev/null || :
+    [[ -z $pid ]] || wait "$pid" 2>/dev/null || :
+  done
+  rm -rf "$lane_logs"
+  [[ -z $lent_context ]] || rm -f .flyte
+}
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+# FIFOs keep tee's output ordered before the verdict while leaving each lane directly signalable.
+mkfifo "$lane_logs/fast.pipe"
+tee "$lane_logs/fast.log" <"$lane_logs/fast.pipe" &
+fast_tee=$!
+pytest_lane fast "not slow" "$@" >"$lane_logs/fast.pipe" &
 fast=$!
 # The slow lane (benchmark hidden checks: real Terraform, pytest-in-pytest) costs about two thirds of the suite's
 # CPU. It runs when asked for (through the launcher, or here), and always in CI's slow job; beside a fast lane
 # also running here, on a 4-CPU pod, it would hold these checks past their time limit.
-slow=
 if [[ ${AGENT_FACTORY_SLOW_LANE:-} == child || -n ${AGENT_FACTORY_RUN_SLOW:-} ]]; then
-  { pytest_lane slow slow "$@" | tee "$lane_logs/slow.log"; exit "${PIPESTATUS[0]}"; } &
+  mkfifo "$lane_logs/slow.pipe"
+  tee "$lane_logs/slow.log" <"$lane_logs/slow.pipe" &
+  slow_tee=$!
+  pytest_lane slow slow "$@" >"$lane_logs/slow.pipe" &
   slow=$!
 else
   echo "slow lane: not run here (CI's slow job runs it); AGENT_FACTORY_RUN_SLOW=1 or AGENT_FACTORY_SLOW_LANE=child runs it" >&2
@@ -122,9 +161,19 @@ verdict() {
 }
 status=0 fast_code=0 slow_code=0
 wait "$fast" || fast_code=$?
-[[ -z $slow ]] || wait "$slow" || slow_code=$?
+fast=
+if [[ -n $slow ]]; then
+  wait "$slow" || slow_code=$?
+  slow=
+fi
+wait "$fast_tee" || :
+fast_tee=
+if [[ -n $slow_tee ]]; then
+  wait "$slow_tee" || :
+  slow_tee=
+fi
 verdict fast "$fast_code"
-[[ -z $slow ]] || verdict slow "$slow_code"
+[[ ! -e $lane_logs/slow.pipe ]] || verdict slow "$slow_code"
 [[ $fast_code -eq 0 && $slow_code -eq 0 ]] || status=1
 [[ $status -eq 0 ]] || exit 1
 

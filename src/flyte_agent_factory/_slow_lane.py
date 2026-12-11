@@ -1,80 +1,44 @@
 """Run a pytest lane (`slow` by default) of the project in raw-container child actions, sharded by test file.
 
-With `AGENT_FACTORY_SLOW_LANE=child` the pre-review's `checks.sh` and the gate send their pytest lanes to
-child actions, so that the suite does not contend for the session pod's CPU:
-
-    python -m flyte_agent_factory._slow_lane --junit <path> [pytest args...]
-
-The lane is the `slow` marker unless the pytest args say otherwise (`-m "not slow"` makes it the fast
-lane). Without that variable, or when this process cannot attach to its run, the lane runs here as one pytest
-process (with `PYTEST_XDIST_AUTO_NUM_WORKERS` set from the CPU quota unless already set), so CI and local
-runs are unchanged. `--result` (default `<junit path>.result` when `--junit` is given) is the outcome record,
+With `AGENT_FACTORY_SLOW_LANE=child`, the pre-review and gate send pytest lanes to child actions.
+The lane defaults to `slow`; `-m "not slow"` selects the fast lane. Locally pytest uses the CPU quota.
+If this process cannot attach to its run (nothing was submitted), the lane runs here unless `--no-local`
+is given; once children may exist, nothing runs here.
+`--result` (default `<junit path>.result` with `--junit`) is the outcome record,
 written atomically and removed at the start: `{"completed": true, "code": N}` when pytest ran to the end
 with code 0-5, else `{"completed": false, "outcome": "ran out" | "out of memory" | "setup" | "upload" |
-"capacity", "code": ..., "reason": ...}`. A reader that finds no record may assume nothing ran to completion.
+"capacity" | "uncertain" | "infrastructure", "code": ..., "reason": ...}`.
+A missing record means no completion was recorded.
 
-Attached, the lane is split by test file into shards of `AGENT_FACTORY_LANE_CPUS` CPUs each, because a big
-child does not place on a cluster whose nodes are small or busy (measured: 2 CPUs placed in 5 s, 4 in 12 s,
-8 in 160 s on spot, and a size no node has waits its whole queue bound before it fails). A file is never
-split (the Terraform benchmark file caps its own concurrency with machine-wide locks), and files are spread
-by their durations from the last runs (`_lane_shards`), else by size. The tree and the history are uploaded
-once; every shard is submitted at once on spot (queue bound `QUEUE_BOUND`), and a shard that finds no spot
-capacity goes on-demand (queue bound `ON_DEMAND_QUEUE_BOUND`; the gate's launcher never passes
-`--on-demand`, which is accepted and changes nothing). A shard whose child ends without reporting, or whose
-container could not set up the lane (`SETUP_FAILED`), is retried once on on-demand. A shard expected to run
-longer than on-demand would have left after a full spot wait (its seconds over its CPUs, but no less than its
-longest file) goes the other way: on-demand first with the runtime of the whole budget, then spot. Knobs,
-read when the lane starts; a value that is not a whole number at or above its minimum is reported and the
-default used:
-
-- `AGENT_FACTORY_LANE_CPUS` (default 2): CPUs per shard.
-- `AGENT_FACTORY_LANE_MAX_SHARDS` (default 8): the most shards.
-- `AGENT_FACTORY_LANE_TARGET_S` (default 300): the runtime a shard is planned for; with the estimated total
-  it sets the shard count.
-- `AGENT_FACTORY_LANE_BUDGET_S` (default 1100): the caller's wall budget for the whole lane (checks.sh
-  allows 900 s, a gate 1200 s). Each attempt's `max_runtime` is what remains of it, when the attempt is
-  submitted, after that attempt's queue bound, so that no attempt ends past the budget; an attempt that
-  would have less than `MIN_RUNTIME_S` is not submitted.
+Remote requests use the caller's stable request ID and full HEAD, a durable state store, and an image
+pinned by digest. Inputs, shard selections and the absolute deadline are frozen before submission.
+A restarted launcher reattaches to named runs; unresolved work exits 70 with an infrastructure record.
+Each confirmed terminal attempt may retry once, using the original spot/on-demand ladder.
+Knobs are read at lane start; invalid values are reported and defaulted. CPU, shard count, target runtime
+and wall budget defaults are 2, 8, 300s and 1100s. Attempts must fit their queue bound and minimum runtime
+within the remaining budget.
 
 When every shard reported, the exit code is pytest's own over the merged shards (the highest of the codes
 other than 5, which is "no tests selected": 5 only when every shard had none), and `--junit` is every shard's
 report in one file. Otherwise the first of these that applies decides, and a line on stderr names each shard
 that did not report and why:
 
-1. A shard that reported pytest code 1-4: the change failed. The exit is pytest's code over the shards that
-   reported, `--junit` holds their cases, and completion is recorded. No `.capacity` file.
-2. A shard that ran out of its own `max_runtime` on its first attempt, or whose child was killed for its
-   memory limit (`OOMError`): the change made it slow or big, and another child would take as long or be
-   killed as well. Exit 1, `--junit` holds the shards that reported, the record says "ran out" or "out of
-   memory", and no `.capacity` file is written.
-3. `SETUP_UNAVAILABLE` (78): a shard's child was placed but could not set up the lane (no git, no
-   `uv sync`), on its retry on-demand too. It is the environment, not capacity, so waiting for room does not
-   help. No `.capacity` file; the record says "setup".
-4. `CAPACITY` (69): a shard was not placed on spot and on-demand, did not report after its retry, ran out of
+1. `UNCERTAIN` (76): a child may still run; do not retry or run locally.
+2. A shard reported pytest code 1-4: exit with its failure, record completion and write cases to `--junit`.
+3. A shard that ran out of its own `max_runtime` on its first attempt, or whose child was killed for its
+   memory limit (`OOMError`): exit 1, write cases to `--junit`, and record "ran out" or "out of memory".
+4. `SETUP_UNAVAILABLE` (78): a shard's child was placed but could not set up the lane (no git, no
+   `uv sync`), on its retry on-demand too. No `.capacity` file; the record says "setup".
+5. `CAPACITY` (69): a shard was not placed on spot and on-demand, did not report after its retry, ran out of
    the shorter runtime its retry had left after waiting for room, or had no budget left for its retry. The
    reason is one line in `<junit path>.capacity` (and on stderr) and in the record.
 
 In none of these does anything run here, with or without `--no-local`: a lane that cannot be placed is told
-apart from a failing one so the caller decides, rather than overrunning on the shared pod. Two more codes:
+apart from a failing one so the caller decides, rather than overrunning on the shared pod. Other codes:
 
 - `UPLOAD_FAILED` (74): the tree could not be uploaded after its retries.
-- `NOT_RUN` (75): `--no-local` and this process could not attach to its run.
+- `NOT_RUN` (75): `--no-local` could not attach.
 
-The child is a `ContainerTask`, not a Python task: a child action runs the *deployed* engine's code bundle,
-which lacks this module until the engine is redeployed, so a Python task died on `ModuleNotFoundError`. A raw
-container needs nothing from the bundle. It gets the packed working tree and a git bundle of HEAD (so tests
-that read git see the repository they see locally), builds the locked environment with `uv sync --frozen`,
-installs a pinned Terraform when the image has none (its tests skip without it), uses the gitleaks and tflint
-the image bakes, and runs pytest on its shard's files.
-
-Any project can use it for any command: `python -m flyte_agent_factory._slow_lane [--junit PATH] -- <command>`
-runs the command in one child instead of pytest (the pre-review hands `checks.sh` a launcher for it, as
-`AGENT_FACTORY_TEST_LANE`). A command cannot be split, so it is a lane of one shard: the same ladder (spot,
-then on-demand, one retry of a child that did not report), the same four outcomes and records, and the same
-bound, the caller's budget. Nothing of it runs here when attached; `--on-demand` is accepted and ignored. A
-command that wrote no junit leaves the empty file a pytest lane does. The child runs
-`uv sync --frozen` first only when the tree has a `uv.lock`, puts the venv's `bin` on `PATH`, and exports
-the junit path as `AGENT_FACTORY_LANE_JUNIT` for a command that writes one.
 """
 
 from __future__ import annotations
@@ -86,19 +50,20 @@ import dataclasses
 import functools
 import importlib.util
 import inspect
-import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
-import tarfile
 import tempfile
+import threading
 import time
+import traceback
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar, cast
 from xml.etree import ElementTree
 
 import flyte
@@ -109,7 +74,84 @@ from flyte.extras import ContainerTask
 from flyte.io import File
 from obstore.exceptions import BaseError as ObstoreError
 
-from flyte_agent_factory import _lane_shards, _resources
+from flyte_agent_factory import _lane_report, _lane_shards, _resources
+from flyte_agent_factory._lane_permit import (
+    ON_DEMAND_QUEUE_BOUND as ON_DEMAND_QUEUE_BOUND,
+)
+from flyte_agent_factory._lane_permit import (
+    QUEUE_BOUND as QUEUE_BOUND,
+)
+from flyte_agent_factory._lane_permit import (
+    Budget as Budget,
+)
+from flyte_agent_factory._lane_permit import (
+    LaneUncertain as LaneUncertain,
+)
+from flyte_agent_factory._lane_script import _LANE_SCRIPT as _LANE_SCRIPT
+from flyte_agent_factory._lane_script import CPU_MAX_VAR as CPU_MAX_VAR
+from flyte_agent_factory._lane_script import SETUP_FAILED as SETUP_FAILED
+
+ShardEnd = _lane_report.ShardEnd
+_combine_lane_codes = _lane_report._combine_lane_codes
+_explain_short = _lane_report._explain_short
+_find_marker = _lane_report._find_marker
+_name_files = _lane_report._name_files
+_name_kind = _lane_report._name_kind
+
+
+if TYPE_CHECKING:
+    # Flyte may be absent in the gate's bare mypy environment; retain the real base at runtime.
+    from builtins import Exception as _QueueTimeoutBase
+else:
+    _QueueTimeoutBase = flyte.errors.MaxQueuedTimeExceededError
+
+
+class LocalQueueTimeout(LaneUncertain, _QueueTimeoutBase):
+    """A queue timeout observed locally, without proof that retrying is safe."""
+
+
+class LaneEnded(flyte.errors.RuntimeSystemError):
+    """The child action ended without succeeding, and the watch did not say so.
+
+    `phase` is the action's phase (an `ActionPhase`, None when unknown) and `error_code` the server's code
+    for it, so the shard ladder can tell the change's own timeout or OOM kill from a child that merely died
+    without reading the message. The watch would have raised the matching error itself.
+    """
+
+    def __init__(self, code: str, message: str, phase: Any = None, error_code: str = "") -> None:
+        super().__init__(code, message)
+        self.phase = phase
+        self.error_code = error_code
+
+    def as_watch_error(self) -> flyte.errors.BaseRuntimeError | None:
+        """Return the error the watch raises for this ending, or None when it raises nothing specific."""
+        from flyte.models import ActionPhase
+
+        if self.phase == ActionPhase.TIMED_OUT:
+            # A queue bound that fired is capacity, not the change: the server says which bound it was.
+            if "QUEUED" in self.error_code.upper():
+                return flyte.errors.MaxQueuedTimeExceededError(str(self))
+            return flyte.errors.MaxRuntimeExceededError(str(self))
+        if "OOM" in self.error_code.upper():
+            return flyte.errors.OOMError(self.error_code, str(self))
+        return None
+
+
+def _read_lane_outputs(literals: dict[str, Any]) -> tuple[str, File, File]:
+    """Return the lane's outputs (code, tail, junit) from the child action's output literals."""
+    return (
+        literals["code"].scalar.primitive.string_value,
+        File.from_existing_remote(literals["tail"].scalar.blob.uri),
+        File.from_existing_remote(literals["junit"].scalar.blob.uri),
+    )
+
+
+async def _abort_lane_child(name: str) -> None:
+    from flyte import remote
+
+    action = await remote.Action.get.aio(run_name=flyte.ctx().action.run_name, name=name)
+    await action.abort.aio(reason="Test lane launcher stopped waiting for this child")
+
 
 #: Git that runs no hook or fsmonitor of the tree's (a sealed role can write `.git/`), stdlib only: everything
 #: this launcher imports must be test harness (`_gates._TEST_HARNESS`), so not `_seal_git`.
@@ -118,20 +160,12 @@ _GIT += ("-c", "safe.bareRepository=explicit")
 
 #: Same name as `_gate_tests.SLOW_LANE_ENV`, which sets it for the pre-review.
 ENV_VAR = "AGENT_FACTORY_SLOW_LANE"
-#: How long a shard's spot placement may queue before it goes on-demand. Short on purpose: spot places
-#: quickly or not at all (2 CPUs in 5 s, 4 in 12 s, 8 in 160 s on this cluster).
-QUEUE_BOUND = timedelta(minutes=2)
-#: The on-demand placement after that: the scarce pool, so a longer wait, but still bounded.
-ON_DEMAND_QUEUE_BOUND = timedelta(minutes=3)
 #: The longest a shard may run in its container when no budget says less.
 MAX_RUNTIME = timedelta(minutes=30)
 #: A shard always gets at least this long to run, whatever the budget has left.
 MIN_RUNTIME_S = 60
 #: How much of pytest's output the child returns; the junit file carries the detail.
 TAIL_CHARS = 12000
-#: The container's exit code when it could not set up the lane (no `uv sync`, no Terraform). Pytest's own
-#: codes are 0-5, so this cannot be mistaken for a test result.
-SETUP_FAILED = 70
 #: The lane's exit code when a shard's child was placed but could not set up the lane, on its retry too: the
 #: environment (an image without git, no network), neither capacity nor the change. 78 is `EX_CONFIG`.
 SETUP_UNAVAILABLE = 78
@@ -141,6 +175,7 @@ CAPACITY = 69
 #: What `--no-local` exits with when the lane could not run in a child action: nothing ran. 75 is
 #: `EX_TEMPFAIL`; pytest's own codes are 0-5, so a caller can tell it from a test result.
 NOT_RUN = 75
+UNCERTAIN = 76  #: A child may still be running; another run could duplicate work.
 #: With an upload that failed `UPLOAD_ATTEMPTS` times, the exit code: the lane did not run, and is not run
 #: here either, with or without `--no-local` (EX_IOERR; outside pytest's 0-5, apart from 70 and 75).
 UPLOAD_FAILED = 74
@@ -154,6 +189,9 @@ UPLOAD_BACKOFF_S = 5.0
 #: child succeeded at 13:41 while its launcher waited until checks.sh's 900 s ran out at 13:48.
 POLL_S = 30.0
 GRACE_S = 30.0
+RPC_TIMEOUT_S = 10.0
+CONFIRM_TIMEOUT_S = 30.0
+CONFIRM_POLL_S = 1.0
 #: What the container is asked to run: the project's pytest lane, or the command after `--`.
 MODE_PYTEST = "pytest"
 MODE_COMMAND = "command"
@@ -165,9 +203,6 @@ CPUS_VAR, CPUS_DEFAULT, CPUS_MIN = "AGENT_FACTORY_LANE_CPUS", _resources.LANE_CP
 MAX_SHARDS_VAR, MAX_SHARDS_DEFAULT, MAX_SHARDS_MIN = "AGENT_FACTORY_LANE_MAX_SHARDS", 8, 1
 TARGET_S_VAR, TARGET_S_DEFAULT, TARGET_S_MIN = "AGENT_FACTORY_LANE_TARGET_S", 300, 30
 BUDGET_S_VAR, BUDGET_S_DEFAULT, BUDGET_S_MIN = "AGENT_FACTORY_LANE_BUDGET_S", 1100, 120
-#: Where the container script reads the CPU quota; a test points it at a fake file.
-CPU_MAX_VAR = "AGENT_FACTORY_CPU_MAX_FILE"
-
 #: The Terraform the Terraform tests expect (`~> 1.9.0`). The same pin as `_images.TERRAFORM_VERSION` and
 #: `TERRAFORM_SHA256`, copied because importing `_images` here would put another module ahead of the junit
 #: file (`_gates._TEST_HARNESS`); a test keeps the two equal.
@@ -175,111 +210,6 @@ TERRAFORM_VERSION = "1.9.8"
 TERRAFORM_SHA256 = "186e0145f5e5f2eb97cbd785bc78f21bae4ef15119349f6ad4fa535b83b10df8"
 TERRAFORM_URL = f"https://releases.hashicorp.com/terraform/{TERRAFORM_VERSION}/terraform_{TERRAFORM_VERSION}_linux_amd64.zip"
 
-#: The container's whole job. Arguments: inputs dir, outputs dir, Terraform zip URL and sha256, and tail size.
-#: The pytest arguments (`pytest_args`) start with the shard's selection (`_lane_shards.build_shard_args`);
-#: with none, the shard is the whole lane.
-#: gitleaks and tflint come baked into the image (`_scanners`): the lane never fetches them.
-#: It always exits 0 so that the result is reported; the lane's own exit code is the `code` output.
-#: A task input arrives as the file /var/inputs/<name>, an output is the file /var/outputs/<name>.
-_LANE_SCRIPT = f"""
-in=$1 out=$2 tf_url=$3 tf_sha=$4 tail_bytes=$5
-mode=pytest
-[[ ! -s $in/mode ]] || mode=$(<"$in/mode")
-mkdir -p "$out"
-work=$(mktemp -d "${{TMPDIR:-/tmp}}/test-lane-XXXXXX")
-export PATH="$work/bin:$PATH" UV_CACHE_DIR="$work/uv-cache" UV_PYTHON_DOWNLOADS=never
-# The benchmark check uses this cache when the directory exists. The image has none, and without one every
-# `terraform init` downloads the AWS provider again.
-cache=${{TF_PLUGIN_CACHE_DIR:-/opt/bench-terraform/plugin-cache}}
-[[ -d $cache ]] || {{ mkdir -p "$work/plugin-cache"; export TF_PLUGIN_CACHE_DIR="$work/plugin-cache"; }}
-
-install_terraform() {{
-  command -v terraform >/dev/null && return 0
-  python3 - "$tf_url" "$tf_sha" "$work/bin" <<'PY'
-import hashlib, io, os, sys, urllib.request, zipfile
-url, sha, dest = sys.argv[1:]
-data = urllib.request.urlopen(url, timeout=120).read()
-if hashlib.sha256(data).hexdigest() != sha:
-    sys.exit("terraform zip: checksum differs from the pinned one")
-os.makedirs(dest, exist_ok=True)
-zipfile.ZipFile(io.BytesIO(data)).extract("terraform", dest)
-os.chmod(os.path.join(dest, "terraform"), 0o755)
-PY
-}}
-
-# The tree tar carries no `.git`; the history bundle gives the tree its HEAD back, index at HEAD and the
-# working tree as packed, so tests that read git (tracked files, HEAD) see what they see in the pod.
-restore_history() {{
-  git init -q && git fetch -q "$in/history" HEAD && git update-ref HEAD FETCH_HEAD && git reset -q
-}}
-
-# Without a history (no bundle, or a checkout with no commit), tests still read the repository: one commit
-# tracking every packed file, forced past ignore rules, as the checkout tracks them. No user config.
-commit_packed_tree() {{
-  local git=(git -c user.name=test-lane -c user.email=test-lane@invalid -c commit.gpgsign=false)
-  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "${{git[@]}}" init -q &&
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "${{git[@]}}" add -A -f &&
-    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "${{git[@]}}" commit -q --no-verify -m "test lane tree"
-}}
-
-setup() {{
-  mkdir "$work/tree" && tar xzf "$in/tree" -C "$work/tree" && cd "$work/tree" &&
-    {{ if [[ -s $in/history ]]; then restore_history; else commit_packed_tree; fi; }} &&
-    {{
-      if [[ $mode == pytest ]]; then
-        uv sync --frozen && install_terraform
-      elif [[ -f uv.lock ]]; then
-        uv sync --frozen
-      fi
-    }}
-}}
-
-# `-n auto` counts the node's CPUs (16 here), not the pod's quota: 16 workers on 2 CPUs. xdist reads this.
-# Keep in step with `_lane_shards.read_cpu_allowance`; the module is not importable before the venv exists.
-if [[ -z ${{PYTEST_XDIST_AUTO_NUM_WORKERS:-}} ]]; then
-  workers=$(python3 - "${{{CPU_MAX_VAR}:-/sys/fs/cgroup/cpu.max}}" <<'PY'
-import os, sys
-count = len(os.sched_getaffinity(0))
-try:
-    quota, period = open(sys.argv[1]).read().split()[:2]
-    if quota != "max":
-        count = min(count, int(int(quota) / int(period) + 0.5))
-except (OSError, ValueError, ZeroDivisionError):
-    pass
-print(max(1, count))
-PY
-  ) && [[ -n $workers ]] && export PYTEST_XDIST_AUTO_NUM_WORKERS=$workers
-fi
-
-# A shard keeps its own files of what pytest collects through this plugin (`_lane_shards.build_shard_args`).
-mkdir -p "$work/plugin"
-cat >"$work/plugin/{_lane_shards.PLUGIN_MODULE}.py" <<'PY'
-{_lane_shards.PLUGIN_SOURCE}PY
-
-# Null-separated, so an argument with a space or a quote reaches pytest (or the command) as it was given.
-mapfile -d '' args < <(
-  python3 -c 'import json, sys; sys.stdout.write(chr(0).join(json.load(open(sys.argv[1]))))' "$in/pytest_args"
-)
-{{
-  setup || {{ echo "test-lane: setup failed" >&2; exit {SETUP_FAILED}; }}
-  if [[ $mode == pytest ]]; then
-    PYTHONPATH="src:$work/plugin" .venv/bin/python -m pytest "${{args[@]}}" -n auto -p no:cacheprovider \\
-      "--junitxml=$out/junit"
-  else
-    [[ ! -d .venv/bin ]] || export PATH="$PWD/.venv/bin:$PATH" VIRTUAL_ENV="$PWD/.venv"
-    AGENT_FACTORY_LANE_JUNIT="$out/junit" "${{args[@]}}"
-  fi
-}} 2>&1 | tee "$work/log"
-code=${{PIPESTATUS[0]}}
-# For sizing the shards from a real run: SECONDS is the script's own wall time.
-peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null) && peak="$((peak / 1048576)) MiB" || peak="n/a"
-echo "test-lane: wall ${{SECONDS}}s, peak memory $peak, ${{PYTEST_XDIST_AUTO_NUM_WORKERS:-?}} workers" |
-  tee -a "$work/log"
-printf '%s' "$code" >"$out/code"
-tail -c "$tail_bytes" "$work/log" >"$out/tail"
-[[ -e $out/junit ]] || : >"$out/junit"
-exit 0
-"""
 # Under tini: a ContainerTask has no `a0` to re-exec, so PID 1 would be this bash, which does not reap
 # orphans either. The same command as `_images.INIT_COMMAND`, copied for the reason `TERRAFORM_VERSION` is;
 # a test keeps the two equal.
@@ -382,54 +312,17 @@ Submit = Callable[[list[str], bool], Any]
 
 
 def _listed_files(root: Path) -> list[str]:
-    """Return the tracked and untracked-but-not-ignored files, relative to `root`."""
-    out = subprocess.run(
-        [*_GIT, "-C", str(root), "ls-files", "-co", "--exclude-standard", "-z"],
-        check=True,
-        capture_output=True,
-    ).stdout
-    return [name for name in out.decode().split("\0") if name]
+    return _lane_shards.list_worktree_files(root, _GIT)
 
 
 def pack_tree(root: Path) -> bytes:
-    """Return a gzipped tar of the repository's working tree, without VCS data or virtualenvs."""
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
-        for name in _listed_files(root):
-            path = root / name
-            # `ls-files` still lists a tracked file that was deleted from the working tree.
-            if _EXCLUDED_DIRS & set(Path(name).parts) or not path.exists():
-                continue
-            tar.add(path, arcname=name, recursive=False)
-    return buffer.getvalue()
+    """Return a gzipped tar of the repository working tree."""
+    return _lane_shards.pack_tree(root, _listed_files(root), _EXCLUDED_DIRS)
 
 
 def pack_history(root: Path) -> bytes:
-    """Return a git bundle of the repository's HEAD, or nothing when it has no commit.
-
-    Nothing too when `root` is a subdirectory of the repository: HEAD holds the other paths as well, and the
-    container commits the packed tree instead (`commit_packed_tree`).
-    """
-    if subprocess.run(
-        [*_GIT, "-C", str(root), "rev-parse", "-q", "--verify", "HEAD"], capture_output=True
-    ).returncode:
-        return b""
-    top = subprocess.run(
-        [*_GIT, "-C", str(root), "rev-parse", "--show-toplevel"],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.strip()
-    if Path(top).resolve() != root.resolve():
-        return b""
-    with tempfile.TemporaryDirectory(prefix="slow-lane-") as tmp:
-        bundle = Path(tmp) / "history.bundle"
-        subprocess.run(
-            [*_GIT, "-C", str(root), "bundle", "create", "-q", str(bundle), "HEAD"],
-            check=True,
-            capture_output=True,
-        )
-        return bundle.read_bytes()
+    """Return a git bundle of HEAD when the tree can safely reuse it."""
+    return _lane_shards.pack_history(root, _GIT)
 
 
 def _tail(text: str) -> str:
@@ -530,38 +423,12 @@ _T = TypeVar("_T")
 _POLL_ERRORS = (ConnectError, RuntimeError, OSError, ObstoreError, httpx.HTTPError, ValueError, KeyError)
 
 
-class LaneEnded(flyte.errors.RuntimeSystemError):
-    """The child action ended without succeeding, and the watch did not say so.
-
-    `phase` is the action's phase (an `ActionPhase`, None when unknown) and `error_code` the server's code
-    for it, so the shard ladder can tell the change's own timeout or OOM kill from a child that merely died
-    without reading the message. The watch would have raised the matching error itself.
-    """
-
-    def __init__(self, code: str, message: str, phase: Any = None, error_code: str = "") -> None:
-        super().__init__(code, message)
-        self.phase = phase
-        self.error_code = error_code
-
-    def as_watch_error(self) -> flyte.errors.BaseRuntimeError | None:
-        """Return the error the watch raises for this ending, or None when it raises nothing specific."""
-        from flyte.models import ActionPhase
-
-        if self.phase == ActionPhase.TIMED_OUT:
-            # A queue bound that fired is capacity, not the change: the server says which bound it was.
-            if "QUEUED" in self.error_code.upper():
-                return flyte.errors.MaxQueuedTimeExceededError(str(self))
-            return flyte.errors.MaxRuntimeExceededError(str(self))
-        if "OOM" in self.error_code.upper():
-            return flyte.errors.OOMError(self.error_code, str(self))
-        return None
-
-
 async def _settle(
     result: Awaitable[_T],
     finished: Callable[[], Awaitable[_T | None]],
     poll_s: float = POLL_S,
     grace_s: float = GRACE_S,
+    deadline: float | None = None,
 ) -> _T:
     """Await `result`; poll `finished` every `poll_s` and, once it reports the end, wait `grace_s` more.
 
@@ -571,22 +438,48 @@ async def _settle(
     task = asyncio.ensure_future(result)
     try:
         while True:
-            done, _ = await asyncio.wait({task}, timeout=poll_s)
+            remaining = deadline - time.monotonic() if deadline is not None else None
+            if remaining is not None and remaining <= 0:
+                raise LaneUncertain("lane budget expired while waiting for the child")
+            done, _ = await asyncio.wait(
+                {task}, timeout=min(poll_s, remaining) if remaining is not None else poll_s
+            )
             if done:
                 return task.result()
             try:
-                found = await finished()
+                poll_timeout = 2 * RPC_TIMEOUT_S + CONFIRM_TIMEOUT_S
+                remaining = deadline - time.monotonic() if deadline is not None else poll_timeout
+                if remaining <= 0:
+                    raise LaneUncertain("lane budget expired while waiting for the child")
+                try:
+                    found = await asyncio.wait_for(finished(), timeout=min(poll_timeout, remaining))
+                except TimeoutError as exc:
+                    raise LaneUncertain("child state request timed out") from exc
             except LaneEnded:
-                done, _ = await asyncio.wait({task}, timeout=grace_s)
+                done, _ = await asyncio.wait(
+                    {task},
+                    timeout=min(grace_s, max(0, deadline - time.monotonic()))
+                    if deadline is not None
+                    else grace_s,
+                )
                 if done:
                     return task.result()
+                raise
+            except flyte.errors.MaxQueuedTimeExceededError:
+                raise
+            except LaneUncertain:
                 raise
             except _POLL_ERRORS as exc:
                 print(f"slow lane: could not read the child's state ({exc}); still waiting", file=sys.stderr)
                 continue
             if found is None:
                 continue
-            done, _ = await asyncio.wait({task}, timeout=grace_s)
+            done, _ = await asyncio.wait(
+                {task},
+                timeout=min(grace_s, max(0, deadline - time.monotonic()))
+                if deadline is not None
+                else grace_s,
+            )
             if done:
                 return task.result()
             print(
@@ -597,27 +490,74 @@ async def _settle(
     finally:
         if not task.done():
             task.cancel()
+            # wait_for waits indefinitely for a coroutine that suppresses cancellation.
+            done, _ = await asyncio.wait({task}, timeout=RPC_TIMEOUT_S)
+            if done and not task.cancelled():
+                task.result()
+            if not done:
+                task.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+                raise LaneUncertain("child watch did not stop; submission outcome may be unknown")
 
 
-def _read_lane_outputs(literals: dict[str, Any]) -> tuple[str, File, File]:
-    """Return the lane's outputs (code, tail, junit) from the child action's output literals."""
-    return (
-        literals["code"].scalar.primitive.string_value,
-        File.from_existing_remote(literals["tail"].scalar.blob.uri),
-        File.from_existing_remote(literals["junit"].scalar.blob.uri),
-    )
-
-
-async def _poll_child_outputs(names: list[str]) -> tuple[str, File, File] | None:
+async def _poll_child_outputs(
+    names: list[str],
+    deadline: float | None = None,
+    abort: Callable[[str], Awaitable[None]] = _abort_lane_child,
+) -> tuple[str, File, File] | None:
     """Ask the cluster about the lane's child action: None while it runs (or is not submitted yet)."""
     from flyte import remote
     from flyte.models import ActionPhase
 
     if not names:
         return None
-    details = await remote.ActionDetails.get.aio(run_name=flyte.ctx().action.run_name, name=names[-1])
+
+    async def get_details() -> Any:
+        try:
+            return await asyncio.wait_for(
+                remote.ActionDetails.get.aio(run_name=flyte.ctx().action.run_name, name=names[-1]),
+                RPC_TIMEOUT_S,
+            )
+        except (TimeoutError, *_POLL_ERRORS) as exc:
+            raise LaneUncertain(f"cannot determine state of child action {names[-1]}: {exc}") from exc
+
+    details = await get_details()
     if not details.done():
-        return None
+        if (
+            deadline is not None
+            and time.monotonic() >= deadline
+            and details.phase in (ActionPhase.QUEUED, ActionPhase.WAITING_FOR_RESOURCES)
+        ):
+            # Give the server's queue timeout time to provide authoritative evidence before aborting.
+            if time.monotonic() < deadline + CONFIRM_TIMEOUT_S:
+                return None
+
+            async def abort_and_confirm() -> None:
+                nonlocal details
+                await asyncio.wait_for(abort(names[-1]), RPC_TIMEOUT_S)
+                end = time.monotonic() + CONFIRM_TIMEOUT_S
+                while time.monotonic() < end:
+                    details = await asyncio.wait_for(get_details(), max(0.001, end - time.monotonic()))
+                    if details.done():
+                        if details.phase == ActionPhase.ABORTED:
+                            raise LocalQueueTimeout(
+                                f"child action {names[-1]} was aborted after a queued observation; "
+                                "it may have started before the abort"
+                            )
+                        break
+                    await asyncio.sleep(min(CONFIRM_POLL_S, max(0, end - time.monotonic())))
+                else:
+                    raise LocalQueueTimeout(f"termination of child action {names[-1]} was not confirmed")
+
+            try:
+                await abort_and_confirm()
+            except LocalQueueTimeout:
+                raise
+            except (LaneUncertain, TimeoutError, *_POLL_ERRORS) as exc:
+                raise LocalQueueTimeout(
+                    f"could not abort or confirm child action {names[-1]}: {exc}"
+                ) from exc
+        else:
+            return None
     if details.phase != ActionPhase.SUCCEEDED:
         error = details.error_info
         raise LaneEnded(
@@ -626,7 +566,10 @@ async def _poll_child_outputs(names: list[str]) -> tuple[str, File, File] | None
             phase=details.phase,
             error_code=error.code if error else "",
         )
-    return _read_lane_outputs(await details.output_literals.aio())
+    try:
+        return _read_lane_outputs(await asyncio.wait_for(details.output_literals.aio(), RPC_TIMEOUT_S))
+    except (TimeoutError, *_POLL_ERRORS) as exc:
+        raise LaneUncertain(f"cannot read outputs of child action {names[-1]}: {exc}") from exc
 
 
 @dataclasses.dataclass(frozen=True)
@@ -671,34 +614,6 @@ def read_knobs(env: Mapping[str, str] | None = None) -> Knobs:
     )
 
 
-class Budget:
-    """The lane's wall budget; a placement's `max_runtime` is what is left of it after its queue bound."""
-
-    def __init__(self, total_s: float, clock: Callable[[], float] = time.monotonic) -> None:
-        self.total_s = total_s
-        self._end = clock() + total_s
-        self._clock = clock
-
-    def left_s(self) -> float:
-        """Return the seconds left of the budget now."""
-        return self._end - self._clock()
-
-    def runtime_s(self, spot: bool) -> int:
-        """Return the seconds an attempt placed on spot (or on-demand) now may run, in whole minutes.
-
-        What is left now less the attempt's queue bound, so that an attempt that waits its whole bound and
-        then runs its whole runtime still ends within the budget. Below `MIN_RUNTIME_S` (even negative) there
-        is no time for the attempt: the caller does not submit it.
-        """
-        bound = QUEUE_BOUND if spot else ON_DEMAND_QUEUE_BOUND
-        return int((self.left_s() - bound.total_seconds()) // 60) * 60
-
-    def runtime_after_spot_wait_s(self) -> int:
-        """Return the seconds an on-demand attempt would get if it were submitted after a full spot wait."""
-        waited = QUEUE_BOUND + ON_DEMAND_QUEUE_BOUND
-        return int((self.left_s() - waited.total_seconds()) // 60) * 60
-
-
 #: The runtime `_run_shard` chose for the attempt it is making; each shard runs as its own asyncio task, so
 #: this is per shard. Without it (a direct call) the submit asks the budget itself.
 _ATTEMPT_RUNTIME_S: contextvars.ContextVar[int | None] = contextvars.ContextVar(
@@ -721,7 +636,10 @@ async def _upload_lane(root: Path) -> tuple[File, File]:
 def _make_child_submit(
     cpus: int, budget: Budget, tree: File, history: File, mode: str = MODE_PYTEST
 ) -> Submit:
-    """Return the submit that runs one shard (or, in `MODE_COMMAND`, the command) in a child action."""
+    """Return the submit that runs one shard (or, in `MODE_COMMAND`, the command) in a child action.
+
+    Only tests inject it, through `submit=`: production goes through `_lane_launcher.run`, which is capped.
+    """
 
     async def submit(pytest_args: list[str], interruptible: bool) -> Outcome:
         from flyte_agent_factory import child
@@ -733,20 +651,152 @@ def _make_child_submit(
         # A lane that names no marker is the slow lane, as in the local run; a later `-m` wins in pytest.
         args = json.dumps(pytest_args if mode == MODE_COMMAND else ["-m", "slow", *pytest_args])
         names: list[str] = []
-        with child.track_submissions(names.append):
+        deadline: float | None = None
+        terminal = False
+        local_timeout: LocalQueueTimeout | None = None
+
+        def record_submission(name: str) -> None:
+            nonlocal deadline
+            names.append(name)
+            deadline = (
+                time.monotonic() + (QUEUE_BOUND if interruptible else ON_DEMAND_QUEUE_BOUND).total_seconds()
+            )
+
+        with child.track_submissions(record_submission):
             try:
                 # The remote task's declared outputs are not visible to the typechecker.
                 code, tail, junit = cast(
                     tuple[str, File, File],
                     await _settle(
                         lane.aio(tree=tree, history=history, pytest_args=args, mode=mode),
-                        lambda: _poll_child_outputs(names),
+                        lambda: _poll_child_outputs(names, deadline),
+                        deadline=time.monotonic() + max(0, budget.left_s()),
                     ),
                 )
-            except flyte.errors.BaseRuntimeError as exc:
+                terminal = True
+            except LocalQueueTimeout as exc:
+                local_timeout = exc
+                raise
+            except (flyte.errors.BaseRuntimeError, *_POLL_ERRORS) as exc:
+                if not names:
+                    raise LaneUncertain(f"submission outcome unknown: {exc}") from exc
+                if not isinstance(exc, flyte.errors.BaseRuntimeError):
+                    raise LaneUncertain(f"child action {names[-1]} outcome unknown: {exc}") from exc
+                for name in names[:-1] if isinstance(exc, LaneEnded) else names:
+                    try:
+                        state = await _poll_child_outputs([name])
+                    except LaneEnded:
+                        continue
+                    if state is None:
+                        raise LaneUncertain(f"child action {name} may still run: {exc}") from exc
+                terminal = True
                 for name in names:
                     print(f"slow lane: child action {name} ended with {type(exc).__name__}", file=sys.stderr)
                 raise
+            finally:
+                # Each submission may have been accepted, including one reported during cancellation.
+                # A successful watch only establishes the state of its last action.
+                original_error = sys.exception()
+
+                async def clean_up() -> None:
+                    known_names = list(names)
+                    errors: list[str] = []
+                    defects: list[Exception] = []
+
+                    async def abort_one(name: str) -> bool:
+                        try:
+                            await asyncio.wait_for(_abort_lane_child(name), RPC_TIMEOUT_S)
+                            return True
+                        except (TimeoutError, *_POLL_ERRORS, flyte.errors.BaseRuntimeError) as exc:
+                            print(f"slow lane: could not abort child action {name}: {exc}", file=sys.stderr)
+                            return False
+
+                    aborted = await asyncio.gather(
+                        *(abort_one(name) for name in known_names), return_exceptions=True
+                    )
+                    for outcome in aborted:
+                        if isinstance(outcome, Exception):
+                            defects.append(outcome)
+                        elif isinstance(outcome, BaseException):
+                            raise outcome
+
+                    async def confirm_one(name: str, abort_ok: bool) -> bool:
+                        if terminal and name == known_names[-1]:
+                            return True
+                        end = time.monotonic() + CONFIRM_TIMEOUT_S
+                        retry_abort = False
+                        while time.monotonic() < end:
+                            try:
+                                if retry_abort and not abort_ok:
+                                    abort_ok = await asyncio.wait_for(
+                                        abort_one(name), max(0.001, end - time.monotonic())
+                                    )
+                                state = await asyncio.wait_for(
+                                    _poll_child_outputs([name]),
+                                    min(RPC_TIMEOUT_S, max(0.001, end - time.monotonic())),
+                                )
+                            except LaneEnded:
+                                return True
+                            except (LaneUncertain, TimeoutError, *_POLL_ERRORS):
+                                # Naming precedes registration; a failed lookup does not prove absence.
+                                retry_abort = True
+                                state = None
+                            if state is not None:
+                                return True
+                            await asyncio.sleep(min(CONFIRM_POLL_S, max(0, end - time.monotonic())))
+                        return False
+
+                    confirmed = await asyncio.gather(
+                        *(
+                            confirm_one(name, outcome is True)
+                            for name, outcome in zip(known_names, aborted, strict=True)
+                        ),
+                        return_exceptions=True,
+                    )
+                    for name, confirmation in zip(known_names, confirmed, strict=True):
+                        if isinstance(confirmation, Exception):
+                            if isinstance(confirmation, (LaneUncertain, TimeoutError, *_POLL_ERRORS)):
+                                errors.append(f"could not confirm child action {name}: {confirmation}")
+                            else:
+                                defects.append(confirmation)
+                        elif isinstance(confirmation, BaseException):
+                            raise confirmation
+                    uncertain = [
+                        name for name, done in zip(known_names, confirmed, strict=True) if done is not True
+                    ]
+                    if uncertain:
+                        errors.append(f"child action {', '.join(uncertain)} may still run after cleanup")
+                    if defects:
+                        for defect in defects[1:]:
+                            traceback.print_exception(defect)
+                        if errors:
+                            raise defects[0] from LaneUncertain("; ".join(errors))
+                        raise defects[0]
+                    if errors:
+                        raise LaneUncertain("; ".join(errors))
+
+                # Shield cleanup from repeated cancellation so every accepted child is accounted for.
+                cleanup_task = asyncio.create_task(clean_up())
+                cancelled = False
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                    except LaneUncertain:
+                        break
+                try:
+                    cleanup_task.result()
+                except LaneUncertain as exc:
+                    if isinstance(original_error, Exception) and not isinstance(
+                        original_error, (LaneUncertain, flyte.errors.BaseRuntimeError, *_POLL_ERRORS)
+                    ):
+                        raise original_error from exc
+                    if local_timeout is not None:
+                        raise LocalQueueTimeout(f"{local_timeout}; {exc}") from exc
+                    raise
+                if cancelled:
+                    raise asyncio.CancelledError
         action = names[-1] if names else ""
         # The pytest code is in hand: a report that cannot be fetched costs that shard's cases in the junit
         # file (the gate then runs them itself), not the lane's result.
@@ -766,6 +816,10 @@ def _make_child_submit(
 def _write_record(result: Path | None, fields: dict[str, Any]) -> None:
     if result is None:
         return
+    request_id = os.environ.get("AGENT_FACTORY_LANE_REQUEST_ID", "")
+    head = os.environ.get("AGENT_FACTORY_LANE_HEAD", "")
+    if request_id and head:
+        fields = {**fields, "request_id": request_id, "head": head}
     # A reader must see either no record or the whole record, even if the launcher is killed.
     result.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(mode="w", dir=result.parent, delete=False) as record:
@@ -802,29 +856,6 @@ def _run_local(junit: Path | None, pytest_args: Sequence[str], result: Path | No
     return code
 
 
-@dataclasses.dataclass
-class ShardEnd:
-    """How one shard ended: `problem` is empty when the child reported pytest's `code`."""
-
-    index: int
-    code: int = 0
-    tail: str = ""
-    junit: str = ""
-    kind: str = ""
-    action: str = ""
-    seconds: float = 0.0
-    #: "unplaced" (no capacity on spot or on-demand), "unreported" (no result even on its retry), "setup"
-    #: (its child ran but could not set up the lane, on its retry too), "ran out" (hit its own max_runtime on
-    #: spot), "out of memory" (its child hit its memory limit, the change's doing: the limit is the same
-    #: on-demand), "short" (hit the shorter max_runtime its retry had left after the first attempt) or
-    #: "no time left" (the budget had too little left to submit its retry after waiting for capacity).
-    problem: str = ""
-    runtime_s: int = 0
-    memory: str = ""
-    #: For "short": how the first attempt ended ("unplaced", "unreported" or "setup"), which the report names.
-    first: str = ""
-
-
 def _count_minutes(bound: timedelta) -> int:
     return int(bound.total_seconds() // 60)
 
@@ -853,6 +884,8 @@ async def _run_shard(
     A shard expected to take longer than on-demand would have left after a full spot wait (`expected_s`)
     goes on-demand first, with the runtime of the whole budget, and to spot only when on-demand has no room:
     on a cluster without spot capacity it would otherwise wait for spot and then always run out.
+    This is the injected-`submit` seam (tests pass one): production calls `_run_lane` with `submit=None`,
+    which goes through `_lane_launcher.run`, the path that applies `LANE_CONCURRENCY`.
     """
     label = f"slow lane: shard {index}/{count}"
     problem = tail = ""
@@ -890,6 +923,15 @@ async def _run_shard(
                 if watch_error is None:
                     raise
                 raise watch_error from ended
+        except LocalQueueTimeout as exc:
+            spec = _lane_spec(knobs.cpus)
+            reason = (
+                f"no {kind} capacity within {bound}; requests: CPU {spec.cpu_request or 'none'}, "
+                f"memory {spec.memory_request or 'none'}, disk {spec.disk or 'none'}; {exc}"
+            )
+            return ShardEnd(index, kind=kind, problem="uncertain", tail=reason)
+        except LaneUncertain as exc:
+            return ShardEnd(index, kind=kind, problem="uncertain", tail=str(exc))
         except flyte.errors.MaxQueuedTimeExceededError:
             print(f"{label}: no {kind} capacity within {bound}", file=sys.stderr)
             problem = "unplaced"
@@ -964,14 +1006,10 @@ async def _run_shard(
     return ShardEnd(index, kind=kind, tail=tail if problem == "setup" else "", problem=problem)
 
 
-def _name_kind(spot: bool) -> str:
-    return "spot" if spot else "on-demand"
-
-
 def _explain_capacity(ends: list[ShardEnd], cpus: int) -> str:
     unplaced = sum(e.problem == "unplaced" for e in ends)
     unreported = sum(e.problem == "unreported" for e in ends)
-    parts = []
+    parts = _lane_report._describe_observed_capacity(ends)
     if unplaced:
         parts.append(
             f"{unplaced} of {len(ends)} shards ({cpus} CPUs) not placed within "
@@ -985,33 +1023,19 @@ def _explain_capacity(ends: list[ShardEnd], cpus: int) -> str:
     short = [e for e in ends if e.problem == "short"]
     if short:
         parts.append(f"{len(short)} of {len(ends)} shards ({cpus} CPUs) " + _explain_short(short[0]))
-    late = sum(e.problem == "no time left" for e in ends)
-    if late:
-        parts.append(
-            f"{late} of {len(ends)} shards had no budget left for a retry after waiting for capacity"
-        )
-    return "no capacity: " + "; ".join(parts)
-
-
-def _explain_short(end: ShardEnd) -> str:
-    """Say how long a shard's retry had, and after what, for a shard that ran out of it."""
-    before = "on-demand" if end.kind == "spot" else "spot"
-    after = {
-        "unreported": f"its {before} child failed before reporting",
-        "setup": f"its {before} child could not set up the lane",
-    }.get(end.first, f"no {before} capacity")
-    return f"ran out of the {end.runtime_s}s {end.kind} left after {after}"
-
-
-def _name_files(files: Sequence[str], most: int = 3) -> str:
-    """Name a shard's files for a line of output: the first `most`, then how many more."""
-    named = " ".join(files[:most])
-    return named + (f" and {len(files) - most} more" if len(files) > most else "")
+    parts += _lane_report._describe_capacity_waits(ends)
+    spec = _lane_spec(cpus)
+    requests = (
+        f"requests: CPU {spec.cpu_request or 'none'}, memory {spec.memory_request or 'none'}, "
+        f"disk {spec.disk or 'none'}"
+    )
+    return "no capacity: " + "; ".join(parts) + "; " + requests
 
 
 def _explain_not_run(end: ShardEnd, cpus: int) -> str:
     """Say why a shard did not report pytest's result, for the line that names it."""
     return {
+        "observed capacity": "observed queued until the queue bound; terminal abort confirmed",
         "unplaced": f"not placed within {_count_minutes(QUEUE_BOUND)}m spot + "
         f"{_count_minutes(ON_DEMAND_QUEUE_BOUND)}m on-demand",
         "unreported": f"no report, even on a retry {end.kind}",
@@ -1020,33 +1044,24 @@ def _explain_not_run(end: ShardEnd, cpus: int) -> str:
         "out of memory": f"ran out of its {end.memory} memory in its own {cpus}-CPU child",
         "short": _explain_short(end),
         "no time left": "no budget left for a retry after waiting for capacity",
+        "no slot": end.tail,
     }.get(end.problem, end.problem)
 
 
-def _find_marker(pytest_args: Sequence[str]) -> str:
-    """Return the lane's marker expression: the last `-m`, as pytest takes it, else "slow"."""
-    marker = "slow"
-    for flag, value in zip(pytest_args, pytest_args[1:], strict=False):
-        if flag == "-m":
-            marker = value
-    return marker
+class LanePlan(NamedTuple):
+    """The shard selections and estimates fixed for one lane invocation."""
+
+    shards: tuple[tuple[str, ...], ...]
+    selections: tuple[tuple[str, ...], ...]
+    expected_seconds: tuple[float, ...]
+    where: tuple[str, ...]
+    lane: str
+    file_count: int
+    total_seconds: float
 
 
-def _combine_lane_codes(codes: list[int]) -> int:
-    """Return pytest's code for shards that ended with `codes`: the highest but 5 ("nothing selected")."""
-    real = [c for c in codes if c != 5]
-    return max(real) if real else 5
-
-
-async def _run_lane(
-    junit: Path | None, pytest_args: list[str], submit: Submit | None, result: Path | None, knobs: Knobs
-) -> int:
-    budget = Budget(knobs.budget_s)
+def _plan_lane(pytest_args: list[str], knobs: Knobs, budget: Budget) -> LanePlan:
     root = Path.cwd()
-    if submit is None:
-        tree, history = await _upload_lane(root)
-        submit = _make_child_submit(knobs.cpus, budget, tree, history)
-
     files = _lane_shards.discover_test_files(root)
     lane = _find_marker(pytest_args)
     durations = {**_lane_shards.read_seed_durations(root, lane), **_lane_shards.read_durations(root, lane)}
@@ -1056,45 +1071,119 @@ async def _run_lane(
         files, _lane_shards.weigh_files(root, files, durations), budget.runtime_s(False) * _lane_shards.FILL
     )
     count = _lane_shards.count_shards(sum(weights.values()), knobs.cpus, knobs.target_s, knobs.max_shards)
-    # No test file found (a tree without `tests/`): one shard that leaves pytest to its own defaults.
     shards = _lane_shards.plan_shards(units, weights, count) or [[]]
+    named = any(not a.startswith("-") and (root / a.split("::")[0]).exists() for a in pytest_args)
+    return LanePlan(
+        tuple(tuple(shard) for shard in shards),
+        tuple(tuple(selection) for selection in _lane_shards.build_shard_args(shards)),
+        tuple(_lane_shards.estimate_shard_seconds(shard, weights, knobs.cpus) for shard in shards),
+        ("tests",) if files and not named else (),
+        lane,
+        len(files),
+        sum(weights.values()),
+    )
+
+
+async def _run_lane(
+    junit: Path | None, pytest_args: list[str], submit: Submit | None, result: Path | None, knobs: Knobs
+) -> int:
+    budget = Budget(knobs.budget_s)
+    root = Path.cwd()
+    if submit is None:
+        from flyte_agent_factory import _lane_launcher
+
+        return await _lane_launcher.run(junit, pytest_args, result, knobs)
+
+    plan = _plan_lane(pytest_args, knobs, budget)
+    shards = [list(shard) for shard in plan.shards]
     print(
-        f"slow lane: {len(files)} test files, about {sum(weights.values()):.0f}s, in {len(shards)} shards of "
+        f"slow lane: {plan.file_count} test files, about {plan.total_seconds:.0f}s, "
+        f"in {len(shards)} shards of "
         f"{knobs.cpus} CPUs (budget {knobs.budget_s}s)",
         file=sys.stderr,
     )
-    # Collected from `tests/` as the local run is, unless the caller named what to run: a project without
-    # `testpaths` would otherwise be collected from its whole tree in a shard.
-    named = any(not a.startswith("-") and (root / a.split("::")[0]).exists() for a in pytest_args)
-    where = ["tests"] if files and not named else []
-    ends = await asyncio.gather(
-        *(
+    tasks = [
+        asyncio.create_task(
             _run_shard(
                 i,
                 len(shards),
                 shard,
-                [*where, *selection],
+                [*plan.where, *selection],
                 pytest_args,
                 submit,
                 knobs,
                 budget,
-                _lane_shards.estimate_shard_seconds(shard, weights, knobs.cpus),
-            )
-            for i, (shard, selection) in enumerate(
-                zip(shards, _lane_shards.build_shard_args(shards), strict=True), 1
+                expected_seconds,
             )
         )
-    )
+        for i, (shard, selection, expected_seconds) in enumerate(
+            zip(shards, plan.selections, plan.expected_seconds, strict=True), 1
+        )
+    ]
+    pending = asyncio.gather(*tasks)
+    try:
+        ends = await asyncio.shield(pending)
+    finally:
+        error = sys.exception()
+        if error is not None:
+            # The first gather may finish after its shield was cancelled.
+            pending.add_done_callback(lambda future: None if future.cancelled() else future.exception())
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            collection = asyncio.gather(*tasks, return_exceptions=True)
+            cancelled = isinstance(error, asyncio.CancelledError)
+            while not collection.done():
+                try:
+                    await asyncio.shield(collection)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleaned = collection.result()
+            ends = []
+            for i, end in enumerate(cleaned, 1):
+                if isinstance(end, ShardEnd):
+                    ends.append(end)
+                elif isinstance(end, BaseException) and isinstance(end.__cause__, LaneUncertain):
+                    ends.append(ShardEnd(i, problem="uncertain", tail=str(end.__cause__)))
+                else:
+                    ends.append(ShardEnd(i, problem="setup", tail=str(end)))
+            defect = (
+                error
+                if isinstance(error, Exception)
+                else next((end for end in cleaned if isinstance(end, Exception)), None)
+            )
+            for end in ends:
+                if end.problem != "uncertain":
+                    continue
+                # Record once; report a recording failure without hiding the original defect.
+                recorded = False
+                try:
+                    _end_lane(ends, shards, junit, result, knobs)
+                    recorded = True
+                finally:
+                    if not recorded:
+                        traceback.print_exc()
+                        original = defect if defect is not None else error
+                        raise original from original.__cause__
+                break
+            if defect is not None:
+                raise defect from defect.__cause__
+            if cancelled:
+                raise asyncio.CancelledError from None
 
     code = _end_lane(ends, shards, junit, result, knobs)
     # Only a lane that every shard ran to a pass says anything about how long its files take.
     if all(not e.problem and e.code not in range(1, 5) for e in ends):
-        _lane_shards.record_durations(_lane_shards.merge_junit(e.junit for e in ends), root, lane)
+        _lane_shards.record_durations(_lane_shards.merge_junit(e.junit for e in ends), root, plan.lane)
     return code
 
 
 def _end_lane(
-    ends: list[ShardEnd], names: list[list[str]], junit: Path | None, result: Path | None, knobs: Knobs
+    ends: list[ShardEnd],
+    names: list[list[str]],
+    junit: Path | None,
+    result: Path | None,
+    knobs: Knobs,
 ) -> int:
     """Settle the lane, then print its verdict last: a log kept only by its end still says why it failed."""
     code = _settle_lane(ends, names, junit, result, knobs)
@@ -1109,7 +1198,8 @@ def _print_verdict(ends: Sequence[ShardEnd], code: int, knobs: Knobs) -> None:
     for e in ends:
         where = f"shard {e.index}/{len(ends)} ({e.kind or 'not placed'}, child action {e.action or '?'})"
         if e.problem:
-            print(f"{where}: did not run: {_explain_not_run(e, knobs.cpus)}")
+            label = _lane_report._label_problem(e.problem)
+            print(f"{where}: {label}: {_explain_not_run(e, knobs.cpus)}")
             continue
         *failures, summary = _lane_shards.summarize_tail(e.tail) or ["no pytest summary"]
         print(f"{where}: exit {e.code}: {summary}")
@@ -1133,14 +1223,22 @@ def _settle_lane(
         for e, shard in zip(ends, names, strict=True):
             if e.problem:
                 named_files = f" ({_name_files(shard)})" if shard else ""
+                label = _lane_report._label_problem(e.problem)
                 print(
-                    f"slow lane: shard {e.index}/{len(ends)}{named_files} did not run: "
+                    f"slow lane: shard {e.index}/{len(ends)}{named_files} {label}: "
                     f"{_explain_not_run(e, knobs.cpus)}",
                     file=sys.stderr,
                 )
+    uncertain = [e.tail for e in ends if e.problem == "uncertain"]
+    if uncertain:
+        # A different shard's failure cannot establish that this child has stopped.
+        print(f"slow lane: {'; '.join(uncertain)}", file=sys.stderr)
+        _write_outcome(result, "uncertain", UNCERTAIN, "; ".join(uncertain))
+        _write_junit(junit, reported)
+        _print_tails(reported, len(ends))
+        return UNCERTAIN
     if failed:
-        # A test that failed is the change, whatever else kept other shards from running: the lane fails
-        # with pytest's code and the cases that ran, not as capacity.
+        # Preserve pytest's failure even if another shard could not run.
         code = _combine_lane_codes([e.code for e in reported])
         _write_result(result, code)
         _write_junit(junit, reported)
@@ -1191,10 +1289,22 @@ async def _run_command_lane(
     """Run a command as a lane of one shard: the ladder, the outcomes and the records of a pytest lane."""
     budget = Budget(knobs.budget_s)
     if submit is None:
-        tree, history = await _upload_lane(Path.cwd())
-        submit = _make_child_submit(knobs.cpus, budget, tree, history, MODE_COMMAND)
+        from flyte_agent_factory import _lane_launcher
+
+        return await _lane_launcher.run(junit, [], result, knobs, command)
     name = shlex.join(command)
-    end = await _run_shard(1, 1, [name], [], command, submit, knobs, budget)
+    try:
+        end = await _run_shard(1, 1, [name], [], command, submit, knobs, budget)
+    except BaseException as exc:
+        if isinstance(exc.__cause__, LaneUncertain):
+            _end_lane(
+                [ShardEnd(1, problem="uncertain", tail=str(exc.__cause__))], [[name]], junit, result, knobs
+            )
+        raise
+    task = asyncio.current_task()
+    if end.problem == "uncertain" and task is not None and task.cancelling():
+        _end_lane([end], [[name]], junit, result, knobs)
+        raise asyncio.CancelledError
     return _end_lane([end], [[name]], junit, result, knobs)
 
 
@@ -1242,9 +1352,44 @@ def _run_remote(
     """Run the lane (or the `command`) in child actions; return its exit code. Nothing falls back to here."""
     knobs = read_knobs()
     try:
-        if command:
-            return asyncio.run(_run_command_lane(junit, command, submit, result, knobs))
-        return asyncio.run(_run_lane(junit, pytest_args, submit, result, knobs))
+
+        async def run() -> int:
+            loop = asyncio.get_running_loop()
+            task = asyncio.current_task()
+            terminated = False
+
+            def stop() -> None:
+                nonlocal terminated
+                terminated = True
+                if task is not None:
+                    task.cancel()
+
+            main_thread = threading.current_thread() is threading.main_thread()
+            previous_handler = signal.getsignal(signal.SIGTERM) if main_thread else None
+            if main_thread:
+                loop.add_signal_handler(signal.SIGTERM, stop)
+            try:
+                if command:
+                    return await _run_command_lane(junit, command, submit, result, knobs)
+                return await _run_lane(junit, pytest_args, submit, result, knobs)
+            except Exception as exc:
+                if terminated:
+                    print("slow lane cleanup failed:", type(exc).__name__, file=sys.stderr)
+                    return 128 + signal.SIGTERM
+                raise
+            except asyncio.CancelledError:
+                if terminated:
+                    pending = asyncio.all_tasks() - {asyncio.current_task()}
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    return 128 + signal.SIGTERM
+                raise
+            finally:
+                if main_thread:
+                    loop.remove_signal_handler(signal.SIGTERM)
+                    signal.signal(signal.SIGTERM, previous_handler)
+
+        return asyncio.run(run())
     except UploadFailed as exc:
         # Nothing was submitted, and a lane whose tree could not reach the cluster does not move to the
         # shared pod either.
@@ -1255,7 +1400,9 @@ def _run_remote(
         return UPLOAD_FAILED
 
 
-def main(argv: Sequence[str] | None = None, submit: Submit | None = None) -> int:
+def main(
+    argv: Sequence[str] | None = None, submit: Submit | None = None, *, missing_image: bool = False
+) -> int:
     """Run the `python -m flyte_agent_factory._slow_lane` command line; return pytest's exit status."""
     parser = argparse.ArgumentParser(prog="python -m flyte_agent_factory._slow_lane")
     parser.add_argument("--junit", type=Path, help="where to write the lane's junit XML")
@@ -1273,8 +1420,7 @@ def main(argv: Sequence[str] | None = None, submit: Submit | None = None) -> int
         help="accepted and ignored: a shard without spot capacity always goes on-demand now",
     )
     argv = list(sys.argv[1:] if argv is None else argv)
-    # Everything after `--` is a command to run instead of pytest; argparse would hand it back mixed in with
-    # the pytest arguments.
+    # Arguments after `--` are a command, not pytest arguments.
     command: list[str] = []
     if "--" in argv:
         split = argv.index("--")
@@ -1290,16 +1436,25 @@ def main(argv: Sequence[str] | None = None, submit: Submit | None = None) -> int
         _locate_capacity_file(args.junit).unlink(missing_ok=True)
     if args.result is not None:
         args.result.unlink(missing_ok=True)
+    if missing_image:
+        reason = "the run's image could not be looked up, so this lane is not run in a child action, nor here"
+        print(f"test lane: {reason}", file=sys.stderr)
+        _write_outcome(args.result, "infrastructure", 70, reason)
+        return NOT_RUN
     if os.environ.get(ENV_VAR) == "child":
         try:
             _attach()
         # No run context, no controller extension in this interpreter, or no API key: each means run here.
+        # Nothing was uploaded or submitted yet, so no child exists that a local run could race with.
         except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            if args.no_local:
+                # The caller decided, so nothing runs here (and nothing was submitted).
+                print(f"slow lane: no attach ({exc}); --no-local, so it was not run here", file=sys.stderr)
+                return NOT_RUN
             print(f"slow lane: running locally, cannot attach to a Flyte run ({exc})", file=sys.stderr)
         else:
             return _run_remote(args.junit, pytest_args, submit, args.result, command)
     if args.no_local:
-        # The message above says "running locally", the default; with this flag the caller decides.
         print(f"slow lane: --no-local, so it was not run here (exit {NOT_RUN})", file=sys.stderr)
         return NOT_RUN
     if command:
