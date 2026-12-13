@@ -314,7 +314,7 @@ async def test_a_policy_pin_selects_the_engine(choose, monkeypatch):
 async def test_an_unknown_engine_pin_is_refused(choose):
     """An unknown engine pin is refused."""
     with pytest.raises(ValueError, match="engine must be"):
-        await choose(pin="gemini")
+        await choose(pin="unknown")
 
 
 async def test_a_codex_only_slot_never_routes_the_author_to_claude(choose, tmp_path, monkeypatch):
@@ -1197,3 +1197,15 @@ async def test_an_ordinary_codex_crash_still_retries(project, monkeypatch):
     monkeypatch.setattr(_supervise, "_pump", _idle_pump)
     with pytest.raises(RuntimeError, match="Codex exited with status 3; retrying from the last checkpoint"):
         await agent.project.func("brief", browser=False)
+
+
+async def test_gemini_coordinator_does_not_require_claude_login(project, monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_ACCOUNT", "account-a")
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_SECRET", "agents/gemini-login/token")
+
+    async def stop_at_workspace(**kwargs):
+        raise RuntimeError("reached workspace setup")
+
+    monkeypatch.setattr(_session_setup, "_prepare_workspace", stop_at_workspace)
+    with pytest.raises(RuntimeError, match="reached workspace setup"):
+        await agent.project.func("brief", browser=False, engine="gemini")

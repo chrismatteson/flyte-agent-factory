@@ -541,3 +541,42 @@ def test_every_purpose_routes_to_the_engine_with_quota(engines, purpose, monkeyp
     for _attempt in range(3):
         decision = _usage._route(purpose, None)
         assert decision.engine == "claude", (purpose, decision.row())
+
+
+async def test_gemini_role_pin_and_model_use_injected_availability(engines, monkeypatch):
+    monkeypatch.setattr(_usage, "_author_engines", lambda: ("claude", "codex", "gemini"))
+    monkeypatch.setenv("AGENT_FACTORY_PLANNER_ENGINE", "gemini")
+    monkeypatch.setenv("AGENT_FACTORY_PLANNER_GEMINI_MODEL", "gemini-test")
+    await _reviewer._call_reviewer(purpose="planner", model="opus", effort="high")
+    assert (engines.calls[0]["engine"], engines.calls[0]["model"], engines.calls[0]["effort"]) == (
+        "gemini",
+        "gemini-test",
+        "",
+    )
+
+
+async def test_gemini_fallback_resolves_the_destination_model(engines, monkeypatch):
+    monkeypatch.setattr(_usage, "_author_engines", lambda: ("claude", "codex", "gemini"))
+    monkeypatch.setenv("AGENT_FACTORY_PLANNER_ENGINE", "gemini")
+    monkeypatch.setenv("AGENT_FACTORY_PLANNER_GEMINI_MODEL", "gemini-test")
+    engines.refuse.add("gemini")
+    await _reviewer._call_reviewer(purpose="planner", model="opus", effort="high")
+    assert engines.calls[0]["model"] == "gemini-test"
+    assert engines.calls[1]["engine"] != "gemini"
+    assert engines.calls[1]["model"] != "gemini-test"
+
+
+def test_gemini_builder_pin_does_not_bypass_unavailability(engines, monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_DELEGATE_ENGINE", "gemini")
+    decision = _usage._route("delegate", None)
+    assert decision.deferred and decision.pin == "gemini"
+
+
+@pytest.mark.parametrize("authority,safe", [(False, True), (True, False)])
+def test_gemini_pin_waits_when_authority_or_safety_is_missing(engines, monkeypatch, authority, safe):
+    monkeypatch.setenv("AGENT_FACTORY_DELEGATE_ENGINE", "gemini")
+    monkeypatch.setattr(
+        _usage, "_author_engines", lambda: ("claude", "gemini") if authority and safe else ("claude",)
+    )
+    decision = _usage._route("delegate", None)
+    assert decision.deferred and decision.pin == "gemini"

@@ -2318,8 +2318,16 @@ def _alive(pid: int) -> bool:
     """Whether `pid` runs and is not a zombie; a process reaped between two reads of /proc is gone."""
     try:
         return "Z" not in Path(f"/proc/{pid}/stat").read_text().split()[2]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
+
+
+def test_alive_handles_a_process_disappearing_during_proc_read(monkeypatch):
+    def disappeared(_path):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(Path, "read_text", disappeared)
+    assert not _alive(123)
 
 
 def test_a_deploy_that_reports_nothing_is_a_deploy_error(tmp_path):

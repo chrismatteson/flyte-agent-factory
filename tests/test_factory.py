@@ -1395,3 +1395,18 @@ def test_status_shows_the_github_mode_and_each_union_tier(monkeypatch):
     result = _status_of(monkeypatch, {"schema": 1, "timeline": []})
     assert result["github_mode"] in ("app", "app-read", "deploy-keys") and result["github"]
     assert [row["tier"] for row in result["union"]] == ["project", "session", "queue", "deployer"]
+
+
+def test_status_includes_configured_gemini_safety(monkeypatch):
+    from flyte_agent_factory import _account_safety, _state_bucket, _state_store
+
+    profile = dataclasses.replace(_factory_base.PROFILE, gemini_account="account-a")
+    monkeypatch.setattr(_factory_base, "PROFILE", profile)
+    store = _state_bucket.BucketStore(_state_bucket.open_adapter("memory://"))
+    monkeypatch.setattr(_state_store, "current", lambda: store)
+    _account_safety.observe(store, "account-a", status=403)
+    assert _status_of(monkeypatch, {})["gemini"] == {
+        "account": "account-a",
+        "disabled": True,
+        "rate_limited": False,
+    }

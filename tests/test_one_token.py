@@ -161,9 +161,10 @@ def test_every_environment_mounts_the_one_token_and_no_login(monkeypatch):
         assert [(s.key, s.as_env_var) for s in module.setup_env.secrets] == [
             (profile.union.key_for("project"), _union_identity.KEY_ENV)
         ]
-        # Only the Codex device-code login is back: it holds no credential until you sign in.
+        # Only the Codex device-code login and the Gemini (agy) sign-in are back: each holds no credential
+        # until its owner signs in, and each stores the login as a Union secret rather than mounting one.
         registered = {name for name in dir(module) if "bootstrap_login" in name}
-        assert registered == {"codex_bootstrap_login"}
+        assert registered == {"codex_bootstrap_login", "gemini_bootstrap_login"}
         assert hasattr(module, "gcp_bootstrap")
         assert not hasattr(module, "bootstrap_login")
     finally:
@@ -201,9 +202,9 @@ def test_a_default_session_launch_never_passes_remote_control():
 
 def test_the_replacement_for_a_shared_slot_is_a_profile_dataclass_without_logins():
     fields = {f for f in _profile.Slot.__dataclass_fields__}
-    # A Codex ChatGPT login is a slot's own; there is no Claude login.
-    assert fields == {"env", "subagent_env", "policy", "codex_login"}
-    assert _profile.SHARED_SLOT.codex_login == ""
+    # A Codex ChatGPT login and a Gemini (agy) login are a slot's own; there is no Claude login.
+    assert fields == {"env", "subagent_env", "policy", "codex_login", "gemini_login"}
+    assert _profile.SHARED_SLOT.codex_login == "" and _profile.SHARED_SLOT.gemini_login == ""
     assert replace(_profile.SHARED_SLOT).env == "agent-shared"
 
 

@@ -236,3 +236,18 @@ async def test_a_hard_delegate_pin_defers_instead_of_falling_back(monkeypatch):
         await _reviewer._call_reviewer(purpose="delegate", model="opus", effort="high")
     assert [c["engine"] for c in calls] == ["codex"]
     assert deferred.value.retry_at is not None
+
+
+def test_gemini_models_are_independent_by_role(monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_AUTHOR_GEMINI_MODEL", "gemini-author")
+    monkeypatch.setenv("AGENT_FACTORY_API_REVIEW_GEMINI_MODEL", "gemini-review")
+    assert _policy.resolve_gemini("author") == _policy.Setting("gemini-author", "")
+    assert _policy.resolve_gemini("api-review") == _policy.Setting("gemini-review", "")
+    assert _policy.resolve_gemini("planner") == _policy.Setting("", "")
+
+
+@pytest.mark.parametrize("model", ["-bad", "bad model", "model;command"])
+def test_gemini_rejects_malformed_model(monkeypatch, model):
+    monkeypatch.setenv("AGENT_FACTORY_JUDGE_GEMINI_MODEL", model)
+    with pytest.raises(ValueError, match="JUDGE_GEMINI_MODEL"):
+        _policy.resolve_gemini("judge")

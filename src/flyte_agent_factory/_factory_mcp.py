@@ -149,6 +149,7 @@ CAPACITY = (
 #: for one slot.
 #: Chat may also start a Codex sign-in: it only ever writes a `codex_login*` secret (see the task).
 CODEX_LOGIN_TASK = "factory-setup.codex_bootstrap_login"
+GEMINI_LOGIN_TASK = "factory-setup.gemini_bootstrap_login"
 CHAT_TASKS = (
     "launch",
     "queue_list",
@@ -261,6 +262,8 @@ Prefer /stop over abort_run; abort loses uncheckpointed work.
 run_task(name="{CODEX_LOGIN_TASK}", inputs={{"secret_name": "codex_login_..."}}) signs Codex in to a
 ChatGPT account: list_conditions on its run shows a codex-login prompt with a link and a code for the user to
 open and enter; once they do, the login is stored as that secret.
+run_task(name="{GEMINI_LOGIN_TASK}", inputs={{"secret_name": "gemini_login_..."}}) signs Gemini in.
+Relay the gemini-login link to the account owner and signal_condition with the code they provide.
 run_task(name="factory.rotate_token") (no inputs) makes a replaced token secret reach running projects: the
 owner updates the secret first; this then sends /stop to every live project and queues one resume of each
 with the reason "token rotated", which starts on a new pod from the checkpoint once the old run has

@@ -39,6 +39,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # the real ones are.
 MOUNTED = {
     "CODEX_ACCESS_TOKEN": "codex-access",
+    # The slot's Gemini subscription login: only the adapter (to seed the Secret) and agy may see it.
+    "AGENT_FACTORY_GEMINI_LOGIN": '{"refresh_token": "gemini-login"}',
     "AGENT_FACTORY_REPO_KEYS": '{"r": "GIT_DEPLOY_KEY_R"}',
     "GIT_DEPLOY_KEY": "-----BEGIN OPENSSH PRIVATE KEY-----\nbody\n-----END OPENSSH PRIVATE KEY-----",
     "GIT_DEPLOY_KEY_R": "second-key",
@@ -210,7 +212,10 @@ def test_the_sub_agent_launch_uses_the_fd():
     """The sub agent launch uses the fd."""
     import inspect
 
-    assert "_auth.token_fd(" in inspect.getsource(agent.subagent.func)
+    from flyte_agent_factory import _claude_worker
+
+    assert "_engine.run_worker(" in inspect.getsource(agent.subagent.func)
+    assert "_auth.token_fd(" in inspect.getsource(_claude_worker.run)
 
 
 def test_the_supervisor_goes_non_dumpable_before_anything_else(monkeypatch):

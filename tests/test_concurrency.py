@@ -18,6 +18,17 @@ request: Any = _request
 WORK = TEST_PROFILE.read_text() if hasattr(TEST_PROFILE, "read_text") else open(TEST_PROFILE).read()
 
 
+GEMINI_TEXT = """
+[gemini]
+account = "account-a"
+[gemini.credential]
+backend = "kubernetes"
+namespace = "agents"
+name = "gemini.login"
+key = "token.json"
+"""
+
+
 def token_text(concurrency: str = "") -> str:
     """Return the suite profile as a setup-token deployment: no slots, the Codex token."""
     text = WORK[: WORK.index("[[slots]]")] + WORK[WORK.index("[secrets]") :]
@@ -66,7 +77,7 @@ def test_concurrency_table_is_parsed():
         ('max_projects = "4"', "max_projects must be an integer of at least 1"),
         ("max_projects = 2\nper_engine = { claude = 3 }", "per_engine claude must be an integer from 1 to"),
         ("per_engine = { claude = 0 }", "per_engine claude must be an integer from 1 to"),
-        ("per_engine = { gemini = 1 }", "per_engine names 'gemini'"),
+        ("per_engine = { grok = 1 }", "not one of ('claude', 'codex', 'gemini')"),
         ('per_engine = "claude"', "per_engine must be a table"),
         ("max_project = 3", "unknown key(s): max_project"),
     ],
@@ -75,6 +86,22 @@ def test_invalid_concurrency_is_refused_with_the_key_named(table, message):
     """An invalid `[concurrency]` table is refused with the offending key named."""
     with pytest.raises(_profile.ProfileError, match=re.escape(message)):
         token_profile(f"\n[concurrency]\n{table}\n")
+
+
+def test_a_per_engine_cap_may_name_gemini():
+    """`per_engine` accepts every engine name, gemini included, on a profile that configures Gemini."""
+    profile = _profile.parse(
+        token_text("\n[concurrency]\nmax_projects = 4\nper_engine = { gemini = 1 }\n") + GEMINI_TEXT
+    )
+    assert profile.concurrency == _profile.Concurrency(4, {"gemini": 1})
+
+
+def test_a_per_engine_cap_naming_gemini_is_refused_without_a_gemini_table():
+    """A cap on an engine the profile cannot run is refused, as it was before gemini was an engine."""
+    with pytest.raises(
+        _profile.ProfileError, match=r"per_engine names gemini, but the profile has no \[gemini\]"
+    ):
+        token_profile("\n[concurrency]\nmax_projects = 4\nper_engine = { gemini = 1 }\n")
 
 
 def test_a_token_profile_without_slots_deploys_one_shared_environment():
@@ -172,6 +199,26 @@ def test_the_profiles_author_engine_counts_toward_its_cap(shared_world):
     _factory_base.PROFILE = dataclasses.replace(_factory_base.PROFILE, policy={"COORDINATOR_ENGINE": "codex"})
     assert [factory.launch_project("brief", n)["status"] for n in ("alpha", "bravo")] == ["started", "queued"]
     assert world.created[0]["context"]["labels"][_factory_base.LABEL_ENGINE] == "codex"
+
+
+def test_a_second_gemini_request_waits_for_the_one_account_while_a_run_is_on_it(shared_world):
+    """One Google account serves the factory: a queued Gemini request is held, not launched to fail."""
+    world = shared_world("\n[concurrency]\nmax_projects = 2\n" + GEMINI_TEXT)
+    gemini = {"COORDINATOR_ENGINE": "gemini"}
+    first = factory.launch_project("brief", "alpha", policy=gemini)
+    second = factory.launch_project("brief", "bravo")
+    third = factory.launch_project("brief", "charlie", policy=gemini)
+    assert [r["status"] for r in (first, second, third)] == ["started", "started", "queued"]
+    next(r for r in world.runs.values() if r.name.startswith("bravo-")).phase = "SUCCEEDED"
+    assert json.loads(asyncio.run(factory.sweep.func())) == {
+        "dispatched": []
+    }  # a slot is free; the account is not
+    waiting = next(e for e in factory.queue_view()["queue"] if e["name"] == "charlie")
+    assert waiting["wait"]["code"] == "account_busy"
+    assert "account-a" in waiting["wait_reason"]  # the busy account is named
+    next(r for r in world.runs.values() if r.name.startswith("alpha-")).phase = "SUCCEEDED"
+    [run] = json.loads(asyncio.run(factory.sweep.func()))["dispatched"]
+    assert run.startswith("charlie-1-0-")
 
 
 def test_a_queued_launch_is_admitted_when_a_live_project_ends(shared_world):

@@ -49,7 +49,7 @@ def _is_stop(text: str) -> bool:
 #: `switch to X`. Only the whole message counts, so "please resume on claude when you can" stays ordinary
 #: direction for the session rather than an instruction the harness acts on.
 ENGINE_DIRECTION = re.compile(
-    r"^\s*(?:/engine\s+|/resume\s+(?:on\s+)?|resume\s+(?:now\s+)?on\s+|switch\s+to\s+)(claude|codex)\s*[.!]?\s*$",
+    r"^\s*(?:/engine\s+|/resume\s+(?:on\s+)?|resume\s+(?:now\s+)?on\s+|switch\s+to\s+)(claude|codex|gemini)\s*[.!]?\s*$",
     re.I,
 )
 

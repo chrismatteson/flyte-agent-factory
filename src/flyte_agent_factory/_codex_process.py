@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Required, TypedDict, Unpack, cast
 
 from . import _codex_auth, _meter, _unprivileged
+from ._coordinator_events import CoordinatorEventSink, StreamEvent, UsageLimitSnapshot, publish
 
 _CODEX_LIMIT = _meter._CODEX_LIMIT
 
@@ -85,6 +86,8 @@ class CodexProcess:
         self._cwd = cwd
         self._env = env
         self._on_line = on_line
+        self.event_sink = CoordinatorEventSink()
+        self._event_observer: Callable[[StreamEvent], None] | None = None
         #: The Codex thread, set from the first turn's `thread.started`. The supervisor checkpoints it
         #: and sets it back after a restart so the next turn resumes instead of starting afresh.
         self.thread_id = thread_id
@@ -110,6 +113,12 @@ class CodexProcess:
         self._turn: asyncio.Task[None] | None = None
         self._interrupted = False
         self._submit_lock = asyncio.Lock()
+
+    def set_event_sink(self, sink: Callable[[StreamEvent], None]) -> None:
+        self._event_observer = sink
+
+    def _publish(self, event: StreamEvent) -> None:
+        publish(self.event_sink, self._event_observer, event)
 
     # -- turns -------------------------------------------------------------- #
 
@@ -179,25 +188,37 @@ class CodexProcess:
                 if _codex_auth.is_auth_failure(line):
                     auth_failure = line
             else:
-                with contextlib.suppress(ValueError):
+                try:
                     event = json.loads(line)
-                    if isinstance(event, dict):
-                        # Codex JSON events have these optional fields; other fields belong to the meter.
-                        event = cast(_Event, event)
-                        events.append(event)
-                        self._note(event)
-                        auth_failure = self._auth_failure(event) or auth_failure
-                        # The meter reads the same event objects without changing them.
-                        self.meter = (
-                            cast(Callable[[list[_Event]], _meter.Meter | None], _meter.from_events)([event])
-                            or self.meter
-                        )
-                        if not refusal:
-                            refusal = self._refusal([event])
-                            if refusal:
-                                self.limit_hit_at = time.monotonic()
-                                self.limit_seen_wall = time.time()
-                                self.limit_text = refusal
+                except ValueError:
+                    continue
+                if isinstance(event, dict):
+                    # Codex JSON events have these optional fields; other fields belong to the meter.
+                    event = cast(_Event, event)
+                    events.append(event)
+                    self._note(event)
+                    auth_failure = self._auth_failure(event) or auth_failure
+                    # The meter reads the same event objects without changing them.
+                    self.meter = (
+                        cast(Callable[[list[_Event]], _meter.Meter | None], _meter.from_events)([event])
+                        or self.meter
+                    )
+                    if not refusal:
+                        refusal = self._refusal([event])
+                        if refusal:
+                            self.limit_hit_at = time.monotonic()
+                            self.limit_seen_wall = time.time()
+                            self.limit_text = refusal
+                            self._publish(
+                                StreamEvent(
+                                    kind="limit",
+                                    limit=UsageLimitSnapshot(
+                                        hit_at=self.limit_hit_at,
+                                        seen_wall=self.limit_seen_wall,
+                                        text=refusal,
+                                    ),
+                                )
+                            )
         code = await proc.wait()
         # Adapt the meter's list[dict] annotation, maintained in another chunk.
         self.meter = (
@@ -237,6 +258,7 @@ class CodexProcess:
         if event.get("type") == "item.completed" and isinstance(item, dict):
             if item.get("type") == "agent_message":
                 self.last_message = str(item.get("text") or "")
+                self._publish(StreamEvent(kind="output", text=self.last_message))
 
     @staticmethod
     def _refusal(events: list[_Event]) -> str:
@@ -250,6 +272,12 @@ class CodexProcess:
         return ""
 
     # -- teardown ----------------------------------------------------------- #
+
+    def check_reader(self) -> None:
+        if self._turn is not None and self._turn.done() and not self._turn.cancelled():
+            error = self._turn.exception()
+            if error is not None:
+                raise error
 
     async def wait(self) -> int:
         """Wait for the running turn (if any); its exit code, or 0 when no turn has run."""
@@ -268,6 +296,16 @@ class CodexProcess:
         """Interrupt the turn, bounding the reader even when a detached tool holds stdout."""
         deadline = time.monotonic() + grace
         try:
+            if not self.running and self._proc is not None and self._proc.returncode is None:
+                # A failed reader can leave the child running after its turn task has ended.
+                self._signal(signal.SIGTERM)
+                while self._proc.returncode is None and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                if self._proc.returncode is None:
+                    self._signal(signal.SIGKILL)
+                    kill_deadline = time.monotonic() + 0.2
+                    while self._proc.returncode is None and time.monotonic() < kill_deadline:
+                        await asyncio.sleep(0.01)
             if self.running:
                 self.interrupt()
                 assert self._turn is not None and self._proc is not None
@@ -365,6 +403,12 @@ class CodexAuthor(CodexProcess):
                 self._flush = asyncio.get_running_loop().create_task(
                     self._submit_queued(None), name="codex-queue"
                 )
+
+    async def wait_for_exit(self) -> int:
+        # A successful turn leaves the session idle, ready for the next message.
+        while self.returncode is None:
+            await asyncio.sleep(1)
+        return self.returncode
 
     @staticmethod
     def saved_thread(thread_file: Path) -> str | None:

@@ -59,6 +59,10 @@ CODEX_VERSION = "0.163.0"
 #: sha256 of that release's codex-package-x86_64-unknown-linux-musl.tar.gz (matches GitHub's release digest).
 CODEX_SHA256 = "582646c6bf0561eb0de540f7fc85b9121b0091a826bc6e96830b7f1722122182"
 
+# GitHub release digest for agy_cli_linux_x64.tar.gz; these images target linux/amd64.
+ANTIGRAVITY_VERSION = "1.5.16"
+ANTIGRAVITY_SHA256 = "9bdab234d06bad1a61be2321072652eb06be78baff1acbfae47331da5a090abc"
+
 TAILSCALE_VERSION = "1.82.5"
 # Official tailscale_1.82.5_amd64.tgz.sha256; these images target linux/amd64.
 TAILSCALE_SHA256 = "41a8931fa52055bd7ea4b51df9acff2ba2d4e9000c2380b667539b5b99991464"
@@ -120,6 +124,24 @@ def run_as_flyte(image: flyte.Image) -> flyte.Image:
     /home/flyte.
     """
     return image.with_commands([_CREATE_FLYTE_USER_CMD])
+
+
+def with_antigravity(image: flyte.Image) -> flyte.Image:
+    """Add the pinned Linux x64 Antigravity CLI to an image, without enabling an engine."""
+    # Google's CLI releases page links to this GitHub repository; pin and verify the asset bytes.
+    return image.with_commands(
+        [
+            "curl -fsSL -o /tmp/antigravity.tgz https://github.com/google-antigravity/antigravity-cli/"
+            f"releases/download/{ANTIGRAVITY_VERSION}/agy_cli_linux_x64.tar.gz "
+            f"&& echo '{ANTIGRAVITY_SHA256}  /tmp/antigravity.tgz' | sha256sum -c - "
+            "&& mkdir -p /opt/antigravity "
+            "&& tar xzf /tmp/antigravity.tgz --no-same-owner -C /opt/antigravity "
+            "&& rm /tmp/antigravity.tgz "
+            "&& mv /opt/antigravity/antigravity /opt/antigravity/agy "
+            "&& chmod a+rx /opt/antigravity/agy "
+            "&& /opt/antigravity/agy --version"
+        ]
+    ).with_env_vars({"PATH": "/opt/antigravity:${PATH}"})
 
 
 def _with_tailscale(image: flyte.Image) -> flyte.Image:

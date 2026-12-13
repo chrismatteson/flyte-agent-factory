@@ -540,6 +540,9 @@ class ClaudeProcess:
             self._close_reader()
         return code
 
+    async def wait_for_exit(self) -> int:
+        return await self.wait()
+
     async def stop(self, *, grace: float = 20.0) -> None:
         """Ask the session to exit cleanly, then insist."""
         if self._proc is None or self._proc.returncode is not None:

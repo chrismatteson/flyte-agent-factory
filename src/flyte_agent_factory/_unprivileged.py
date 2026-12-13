@@ -78,9 +78,9 @@ def exit_error(engine: str, status: int, tail: str, proc: object) -> RuntimeErro
     One that exited with a plain failure status before it ever drew its input prompt (a refused flag, a
     broken install, no login) fails the same way on every retry. Anything else, a crash mid-conversation or a
     kill, resumes from the last checkpoint. Codex has no input prompt (one process per turn), so its exit is
-    always retried; so is any process that does not say whether it reached one.
+    always retried; so is any process that does not say whether it reached one (Gemini's).
     """
-    what = "Codex" if engine == "codex" else "Claude Code"
+    what = {"codex": "Codex", "gemini": "Gemini"}.get(engine, "Claude Code")
     reached_prompt = engine == "codex" or getattr(proc, "reached_prompt", True)
     if 0 < status < _SIGNAL_EXIT and not reached_prompt:
         return flyte.errors.NonRecoverableError(

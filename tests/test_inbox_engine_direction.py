@@ -18,6 +18,10 @@ from tests._wait import wait_for
     [
         ("/engine claude", "claude"),
         ("/engine Codex", "codex"),
+        ("/engine Gemini", "gemini"),
+        ("/resume on gemini", "gemini"),
+        ("resume now on GEMINI.", "gemini"),
+        ("switch to gemini!", "gemini"),
         ("/resume claude", "claude"),
         ("/resume on codex", "codex"),
         ("resume on claude", "claude"),

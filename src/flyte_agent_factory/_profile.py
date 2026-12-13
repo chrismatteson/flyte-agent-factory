@@ -27,6 +27,7 @@ from typing import Any, TypedDict, cast
 
 from . import (
     _capacity,
+    _gemini_target,
     _git,
     _github,
     _names,
@@ -42,8 +43,12 @@ from . import (
     _state_store,
 )
 from ._policy import ENGINE_KEYS, NUMERIC_POLICY, POLICY_KEYS, suggest_nearest_key
+from ._profile_browser import Browser as Browser
+from ._profile_browser import BrowserIdentity as BrowserIdentity
+from ._profile_policy import ENGINES as ENGINES
 from ._profile_policy import Gardening as Gardening
 from ._profile_policy import JudgementPolicy as JudgementPolicy
+from ._profile_policy import normalize_engine as normalize_engine
 from ._profile_state import State as State
 from ._profile_telemetry import telemetry_env as telemetry_env
 
@@ -106,6 +111,7 @@ class Slot:
     #: A ChatGPT login (`codex login --device-auth`'s `auth.json`) stored as a secret, for this slot only. It
     #: refreshes and rotates, so no two slots may share one; on this slot it takes the place of `codex_token`.
     codex_login: str = ""
+    gemini_login: str = ""
 
     @property
     def task(self) -> str:
@@ -117,14 +123,6 @@ class Slot:
 DEFAULT_MAX_PROJECTS = 4
 #: The one environment of a token profile without `[[slots]]`; every project runs on it, so names are fixed.
 SHARED_SLOT = Slot(env="agent-shared", subagent_env="agent-shared-sub")
-ENGINES = ("claude", "codex")
-
-
-def normalize_engine(value: str) -> str:
-    """Return an engine name as `ENGINES` spells it (a pin may be written ` Codex `)."""
-    return value.strip().lower()
-
-
 #: `[secrets]` keys `_fields` may leave out. `deploy_key` is required there, and `claude_token` right after.
 OPTIONAL_SECRETS = ("gateway_key", "api_key", "claude_token", "codex_token")
 
@@ -228,47 +226,6 @@ LEGACY_IDENTITY = "personal"
 
 
 @dataclass(frozen=True)
-class BrowserIdentity:
-    """One signed-in personal browser: its own app, token secret and profile archive."""
-
-    name: str
-    profile_uri: str
-    exit_node: str | None = None  # None inherits `[browser] exit_node`; "" is direct egress
-
-    @property
-    def app(self) -> str:
-        return f"claude-browser-{self.name}"
-
-    @property
-    def token_secret(self) -> str:
-        return f"browser_{self.name.replace('-', '_')}_token"
-
-    @property
-    def token_env(self) -> str:
-        return self.token_secret.upper()
-
-
-@dataclass(frozen=True)
-class Browser:
-    """`[browser]`: the in-pod browser's exit node and the named personal browser identities."""
-
-    exit_node: str = ""  # the in-pod browser's, and every identity's default
-    tailscale_secret: str = ""
-    profile_uri: str = ""  # legacy `personal = true` only: becomes the `personal` identity
-    personal_env: str = ""  # deprecated: accepted and ignored, no longer grants a slot anything
-    tailscale_tag: str = "tag:k8s"
-    identities: tuple[BrowserIdentity, ...] = ()  # ordered by name
-
-    @property
-    def personal(self) -> bool:
-        """Whether the profile has at least one personal browser identity."""
-        return bool(self.identities)
-
-    def identity(self, name: str) -> BrowserIdentity | None:
-        return next((i for i in self.identities if i.name == name), None)
-
-
-@dataclass(frozen=True)
 class Bench:
     """The factory benchmark (`_bench_flow`): a repository of its own; its cases run on the work token."""
 
@@ -303,6 +260,11 @@ class Profile:
     cap: int
     secrets: Secrets
     policy: Mapping[str, str]  # AGENT_FACTORY_<key> -> value
+    gemini_account: str = ""  # [gemini] reporting identifier, never a credential or an engine switch
+    gemini_target: _gemini_target.Target | None = None
+    gemini_mode: str = "subscription"
+    gemini_project: str = ""
+    gemini_location: str = ""
     # Set when there are no `[[slots]]`: `slots` is then `SHARED_SLOT` alone and `cap` is its max_projects.
     concurrency: Concurrency | None = None
     mcp: Mcp | None = None
@@ -454,6 +416,16 @@ class Profile:
         env.update(_browser_exit_node.deploy_env(self))
         if codex := self.codex_secret(slot):
             env["AGENT_FACTORY_CODEX_TOKEN_SECRET"] = codex
+        if self.gemini_account and (target := self.gemini_target):
+            # Off unless `[gemini]` names both the account and its credential Secret.
+            env["AGENT_FACTORY_GEMINI_ACCOUNT"] = self.gemini_account
+            env["AGENT_FACTORY_GEMINI_SECRET"] = f"{target.namespace}/{target.name}/{target.key}"
+            # Alternate auth is opt-in: only an explicit `[gemini] mode` reaches the pod.
+            if self.gemini_mode != "subscription":
+                env["AGENT_FACTORY_GEMINI_MODE"] = self.gemini_mode
+            if self.gemini_mode == "adc":
+                env["AGENT_FACTORY_GEMINI_PROJECT"] = self.gemini_project
+                env["AGENT_FACTORY_GEMINI_LOCATION"] = self.gemini_location
         if self.repo_keys:
             env[_git.REPO_KEYS_ENV_VAR] = json.dumps(self.repo_key_vars)
         env.update(self.policy_env_for(slot))
@@ -494,6 +466,8 @@ def _policy(table: Mapping[str, Any], section: str, where: str) -> Mapping[str, 
             raise ProfileError(f"{where}: [{section}] {key} must be a string")
         if key in ENGINE_KEYS and value and normalize_engine(value) not in ENGINES:
             raise ProfileError(f"{where}: [{section}] {key} = {value!r} must be one of {ENGINES}")
+        if problem := _profile_policy.find_gemini_problem(key, value):
+            raise ProfileError(f"{where}: [{section}] {key} = {value!r} {problem}")
         if key == "ENGINE_FALLBACK" and value.strip().lower() not in ("", "allow", "wait"):
             raise ProfileError(f'{where}: [{section}] {key} = {value!r} must be "allow" or "wait"')
         if key in NUMERIC_POLICY:
@@ -632,15 +606,6 @@ _NO_CLAUDE_TOKEN = (
 )
 
 
-def _check_pinned_engine(merged: Mapping[str, str], slot: Slot, secrets: Secrets, where: str) -> None:
-    """Refuse a slot whose policy pins the Codex coordinator engine when the profile has no Codex token."""
-    if merged.get("COORDINATOR_ENGINE") == "codex" and not (secrets.codex_token or slot.codex_login):
-        raise ProfileError(
-            f"{where}: [[slots]] {slot.env} pins COORDINATOR_ENGINE=codex but has no codex_login "
-            "and the profile has no codex_token"
-        )
-
-
 def _warn_legacy(key: str, where: str) -> None:
     _warn_once(f"{where}: {key} is no longer used and is ignored: set {_LEGACY_KEYS[key]} instead")
 
@@ -652,12 +617,17 @@ def _slot(table: Any, where: str) -> Slot:
     policy = _policy(_table(table, "policy", where, required=False), "slots.policy", where)
     if "claude_login" in own:
         _warn_legacy("[[slots]] claude_login", where)
-    fields = _fields(own, "slots", where, ("env", "subagent_env"), ("claude_login", "codex_login"))
+    fields = _fields(
+        own, "slots", where, ("env", "subagent_env"), ("claude_login", "codex_login", "gemini_login")
+    )
+    if fields.get("gemini_login") and not fields["gemini_login"].startswith("gemini_login"):
+        raise ProfileError(f"{where}: [[slots]] gemini_login must start with gemini_login")
     return Slot(
         env=fields["env"],
         subagent_env=fields["subagent_env"],
         policy=policy,
         codex_login=fields.get("codex_login", ""),
+        gemini_login=fields.get("gemini_login", ""),
     )
 
 
@@ -750,6 +720,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
             "concurrency",
             "secrets",
             "policy",
+            "gemini",
             "mcp",
             "gcp",
             "browser",
@@ -832,7 +803,12 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
     if not secrets.claude_token:
         raise ProfileError(f"{where}: {_NO_CLAUDE_TOKEN}")
     policy = _policy(_table(data, "policy", where, required=False), "policy", where)
-
+    try:
+        gemini_account = _profile_policy.parse_gemini(data)
+        gemini_target = _profile_policy.parse_gemini_target(data)
+        gemini_mode, gemini_project, gemini_location = _profile_policy.parse_gemini_mode(data, gemini_target)
+    except _profile_policy.PolicyError as exc:
+        raise ProfileError(f"{where}: {exc}") from exc
     raw_slots = data.get("slots")
     concurrency = None
     if raw_slots is None:
@@ -843,6 +819,8 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
                 f"{where}: cap needs [[slots]]: without them [concurrency] max_projects is the cap"
             )
         concurrency = _parse_concurrency(_table(data, "concurrency", where, required=False), where)
+        if "gemini" in concurrency.per_engine and not (gemini_account and gemini_target):
+            raise ProfileError(f"{where}: {_profile_policy.NO_GEMINI_FOR_CAP}")
         slots: tuple[Slot, ...] = (SHARED_SLOT,)
         cap = concurrency.max_projects
     else:
@@ -870,6 +848,10 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
                 f"[secrets] codex_token, got {logins}"
             )
 
+        gemini_logins = [s.gemini_login for s in slots if s.gemini_login]
+        if len(set(gemini_logins)) != len(gemini_logins):
+            raise ProfileError(f"{where}: [[slots]] gemini_login must be different on every slot")
+
         cap = data.get("cap", len(slots))
         if not isinstance(cap, int) or isinstance(cap, bool) or not 1 <= cap <= len(slots):
             raise ProfileError(
@@ -877,7 +859,9 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
             )
 
     for s in slots:
-        _check_pinned_engine({**policy, **s.policy}, s, secrets, where)
+        codex, gemini = bool(secrets.codex_token or s.codex_login), bool(gemini_account and gemini_target)
+        if problem := _profile_policy.find_pin_problem({**policy, **s.policy}, s.env, codex, gemini):
+            raise ProfileError(f"{where}: {problem}")
 
     repo_keys = _repo_keys(_table(data, "repo_keys", where, required=False), repo, secrets, where)
 
@@ -929,6 +913,11 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
 
     try:  # also refuses a bucket or archive inside Flyte's own data bucket, when the profile names it
         state = _profile_state.parse(_table(data, "state", where, required=False))
+        if gemini_account and gemini_target and state.backend != "git":
+            raise _profile_state.StateConfigError(
+                "[gemini] credential requires atomic multi-key transactions; use the git state backend "
+                "([state] backend = git)"
+            )
         browser = _browser(data, where, state)
         _profile_state.check_not_flyte_bucket(state, [i.profile_uri for i in browser.identities])
     except _profile_state.StateConfigError as exc:
@@ -1157,6 +1146,11 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
         cap=cap,
         secrets=secrets,
         policy=policy,
+        gemini_account=gemini_account,
+        gemini_target=gemini_target,
+        gemini_mode=gemini_mode,
+        gemini_project=gemini_project,
+        gemini_location=gemini_location,
         concurrency=concurrency,
         mcp=mcp,
         gcp=gcp,

@@ -673,6 +673,50 @@ async def test_submit_to_an_exited_session_returns_false() -> None:
     assert proc._outstanding == 0
 
 
+async def test_observer_error_reaches_reader_without_logging(tmp_path):
+    proc = StreamClaudeProcess([], cwd=tmp_path, env={})
+    failure = ValueError("sensitive observer content")
+
+    def observer(event):
+        raise failure
+
+    proc.set_event_sink(observer)
+    stream = asyncio.StreamReader()
+    stream.feed_data(
+        json.dumps(
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "hello"}]}}
+        ).encode()
+        + b"\n"
+    )
+    stream.feed_eof()
+    with pytest.raises(ValueError) as raised:
+        await proc._read_events(stream)
+    assert raised.value is failure
+    assert all("sensitive observer content" not in line for line in proc.tail)
+
+
+async def test_observer_error_reaches_session_supervisor_and_process_is_stopped(launch, tmp_path):
+    from flyte_agent_factory._author_session import AuthorSession
+
+    proc, _ = await launch()
+    session = AuthorSession(proc, tmp_path / "pending.json")
+    failure = ValueError("sensitive observer content")
+
+    def observer(event):
+        raise failure
+
+    proc.set_event_sink(observer)
+    await session.submit("hello")
+    try:
+        with pytest.raises(ValueError) as raised:
+            await asyncio.wait_for(session.wait_for_exit(), 3)
+        assert raised.value is failure
+    finally:
+        await session.stop(grace=2)
+    assert proc.returncode is not None
+    assert all("sensitive observer content" not in line for line in proc.tail)
+
+
 async def test_result_reports_hook_denials_without_double_counting(monkeypatch: pytest.MonkeyPatch) -> None:
     notices: list[tuple[str, str]] = []
     proc, _ = _detached(monkeypatch, on_notice=lambda emoji, text: notices.append((emoji, text)))

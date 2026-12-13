@@ -152,11 +152,31 @@ def pick_launch_engine(request: _queue.Request) -> str:
     return read_engine_pin(request) or "claude"
 
 
+def word_gemini_busy(account: str) -> str:
+    """Why a Gemini-pinned request waits: the one account, by its non-secret `[gemini] account`, is held."""
+    return f"the Gemini account {account} is in use by a live run; it waits for that run to end"
+
+
+def has_gemini(profile: _profile.Profile) -> bool:
+    """Whether `[gemini]` names the account and its Secret; that one account serves every slot."""
+    return bool(profile.gemini_account and profile.gemini_target)
+
+
 def _has_token(engine: str) -> bool:
     """Whether the profile has a credential for `engine` on any slot (a Codex login is one slot's)."""
-    return bool(
-        _factory_base.PROFILE.secrets.claude_token if engine == "claude" else _factory_base.PROFILE.has_codex
-    )
+    profile = _factory_base.PROFILE
+    if engine == "claude":
+        return bool(profile.secrets.claude_token)
+    if engine == "gemini":
+        return has_gemini(profile)
+    return profile.has_codex
+
+
+def word_no_token_message(engine: str) -> str:
+    """Why `engine` cannot run on this profile, for a refused or waiting pin."""
+    if engine == "gemini":
+        return "no gemini is configured (add [gemini] account and [gemini.credential] to the profile)"
+    return f"no {engine} login is configured"
 
 
 def _pick_run_engine(run: remote.Run, launched: Mapping[str, str] = MappingProxyType({})) -> str:

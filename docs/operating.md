@@ -49,6 +49,7 @@ either.
 | `project_running` | its project's previous run is still live | `holders`: that run (absent before the first pass judges it) | both |
 | `engine_limit` | its engine is at `[concurrency] per_engine` | | dispatcher |
 | `no_token` | it pins an engine whose login is not deployed | | dispatcher |
+| `account_busy` | it pins Gemini and a live run holds the one Gemini account | | both |
 | `no_codex_slot` | it pins Codex and no free slot holds a Codex login | | dispatcher |
 | `loop_budget` | a loop launch whose slot budget says wait | | dispatcher |
 | `no_capacity` | no slot it may use has headroom (a usage reserve or meter) | | both |

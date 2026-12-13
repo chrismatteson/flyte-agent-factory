@@ -321,7 +321,9 @@ def test_checks_sh_runs_both_lanes_at_once_and_leaves_their_junit(tmp_path):
     assert any(f"-m not slow --junitxml {junit}/fast.xml" in c for c in lane_calls)
     assert any(f"-m slow --junitxml {junit}/slow.xml" in c for c in lane_calls)
     assert (junit / "head").read_text().strip() == git(repo, "rev-parse", "HEAD")
-    assert [c.split()[3:5] for c in calls if "ruff" in c] == [["ruff", "check"], ["ruff", "format"]]
+    ruff = ["run", "--locked", "--with", "ruff", "ruff"]
+    ruff_calls = [c.split()[:6] for c in calls if "ruff" in c]
+    assert ruff_calls == [[*ruff, "check"], [*ruff, "format"]], ruff_calls  # locked (finding b)
 
 
 def test_checks_sh_ends_with_each_lanes_verdict_whichever_lane_finished_last(tmp_path):
@@ -514,6 +516,34 @@ def test_checks_sh_with_arguments_narrows_the_run_and_leaves_no_junit(tmp_path):
         ["bash", str(repo / "factory-improvement/checks.sh"), "-k", "x"], cwd=repo, env=env, check=True
     )
     assert "--junitxml" not in (tmp_path / "uv.log").read_text()
+
+
+def test_checks_sh_deselects_the_callers_host_tests_in_both_lanes_and_keeps_the_junit(tmp_path):
+    """AGENT_FACTORY_CHECKS_DESELECT, one node id per line, reaches both lanes and keeps the junit record."""
+    repo = Path(__file__).resolve().parents[1]
+    log = tmp_path / "uv.log"
+    uv = tmp_path / "bin" / "uv"
+    uv.parent.mkdir()
+    uv.write_text(f'#!/bin/bash\necho "$*" >> {log}\n')
+    uv.chmod(0o755)
+    junit = tmp_path / "junit"
+    junit.mkdir()
+    env = {
+        **os.environ,
+        "PATH": f"{uv.parent}{os.pathsep}{os.environ['PATH']}",
+        _gate_tests.PYTEST_JUNIT_ENV: str(junit),
+        "AGENT_FACTORY_RUN_SLOW": "1",
+        "AGENT_FACTORY_CHECKS_DESELECT": "tests/test_a.py::test_one\n\ntests/test_b.py::test_two\n",
+    }
+    subprocess.run(["bash", str(repo / "factory-improvement/checks.sh")], cwd=repo, env=env, check=True)
+    lane_calls = [c for c in log.read_text().splitlines() if "-m pytest" in c]
+    assert len(lane_calls) == 2
+    for lane in ("fast", "slow"):
+        (call,) = [c for c in lane_calls if f"--junitxml {junit}/{lane}.xml" in c]
+        assert call.endswith(" --deselect tests/test_a.py::test_one --deselect tests/test_b.py::test_two"), (
+            call
+        )
+    assert (junit / "head").read_text().strip() == git(repo, "rev-parse", "HEAD")
 
 
 async def test_the_pre_review_sends_the_slow_lane_to_a_child_action(tmp_path):

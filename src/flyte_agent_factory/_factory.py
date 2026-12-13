@@ -440,7 +440,7 @@ def _dispatch_pending(queue: str, waiting: list[_queue.Entry], exclude_run: str)
         engine = None if _factory_base.PROFILE.shared else _factory_policy.read_engine_pin(request)
         if engine in _profile.ENGINES:  # an unknown pin is refused by `_profile._policy`
             if not _factory_policy._has_token(engine):
-                waits.hold(entry, i, admission, "no_token", f"no {engine} login is configured")
+                waits.hold(entry, i, admission, "no_token", _factory_policy.word_no_token_message(engine))
                 continue
             if engine == "codex":  # a Codex login is one slot's: only slots holding a credential qualify
                 profile = _factory_base.PROFILE
@@ -449,6 +449,25 @@ def _dispatch_pending(queue: str, waiting: list[_queue.Entry], exclude_run: str)
                 if not free:
                     waits.hold(entry, i, admission, "no_codex_slot", "no free Codex slot")
                     continue
+        # A pin that outlived the profile's `[gemini]` (a queued request, or a shared profile's policy)
+        # would run on Claude: it waits for the owner to configure the account.
+        if _factory_policy.pick_launch_engine(request) == "gemini" and not _factory_policy._has_token(
+            "gemini"
+        ):
+            waits.hold(entry, i, admission, "no_token", _factory_policy.word_no_token_message("gemini"))
+            continue
+        # One Google account serves every slot and a second Gemini start dies on its lease: the request waits.
+        if _factory_policy.pick_launch_engine(request) == "gemini" and any(
+            _factory_policy._pick_run_engine(r, launched) == "gemini" for r in live
+        ):
+            waits.hold(
+                entry,
+                i,
+                admission,
+                "account_busy",
+                _factory_policy.word_gemini_busy(_factory_base.PROFILE.gemini_account),
+            )
+            continue
         loop_issue = _loop_issue(request)
         if loop_issue:
             free = [s for s in free if _factory_meters._loop_slot_budget(s, demand=demand).action == "run"]
@@ -490,6 +509,7 @@ def _dispatch_pending(queue: str, waiting: list[_queue.Entry], exclude_run: str)
                     **(
                         {_factory_base.LABEL_ENGINE: _factory_policy.pick_launch_engine(request)}
                         if _factory_base.PROFILE.shared
+                        or _factory_policy.pick_launch_engine(request) == "gemini"
                         else {}
                     ),
                 },
@@ -563,10 +583,33 @@ class LaunchPlan(NamedTuple):
 
 
 def _check_author_pin(policy: Mapping[str, str]) -> None:
-    """Refuse a pin to an engine the profile has no token for, rather than run on the other one."""
-    pin = _names.coordinator_engine(policy)
-    if pin in _profile.ENGINES and not _factory_policy._has_token(pin):
-        raise ValueError(f"AGENT_FACTORY_COORDINATOR_ENGINE pins {pin}, but this profile has no {pin} token")
+    """Refuse a coordinator pin to an engine with no token, and any role's Gemini pin without `[gemini]`.
+
+    Otherwise the run would use another engine: the coordinator on the default, a role's Gemini pin dropped by
+    the router as "not configured". Role pins to Claude or Codex keep their behaviour at base.
+    """
+    pins = {"AGENT_FACTORY_COORDINATOR_ENGINE": _names.coordinator_engine(policy)}
+    for key, value in policy.items():
+        name = key.removeprefix(_names.PREFIX)
+        if (
+            name.endswith("_ENGINE")
+            and name
+            not in (
+                "QA_DIFFERENT_ENGINE",
+                "ADMITTED_ENGINE",
+                "AUTHOR_ENGINE",
+            )
+            and _profile.normalize_engine(value) == "gemini"
+        ):
+            pins.setdefault(key, "gemini")
+    for key, pin in pins.items():
+        if pin in _profile.ENGINES and not _factory_policy._has_token(pin):
+            missing = (
+                "this profile has no gemini configured"
+                if pin == "gemini"
+                else f"this profile has no {pin} token"
+            )
+            raise ValueError(f"{key} pins {pin}, but {missing}")
 
 
 def prepare_launch(
@@ -1079,7 +1122,7 @@ async def read_login_meter(account: str, engine: str = "claude") -> str:
 async def usage() -> str:
     """JSON of every Claude credential's observed usage windows and a labelled estimate (`_factory_usage`)."""
     _union_identity.establish()
-    return json.dumps(await asyncio.to_thread(_factory_usage.build_usage_report))
+    return await _factory_usage.usage_json(_factory_base.PROFILE.gemini_account)
 
 
 @env.task

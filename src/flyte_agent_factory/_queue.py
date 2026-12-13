@@ -469,6 +469,7 @@ def read_waits() -> dict[str, dict[str, Any]]:
 
 
 #: The accounts a usage reserve can be set for: the engines, a profile having one login for each.
+# Gemini has no quota window to hold a reserve of; only a recorded 429 limits it.
 RESERVE_ACCOUNTS = ("claude", "codex")
 
 

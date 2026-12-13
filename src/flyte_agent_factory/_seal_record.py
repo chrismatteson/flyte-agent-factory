@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 KINDS = ("author", "subagent", "reviewer", "judge", "delegate", "plain")
+# Not gemini: sealed runs are not built for Gemini (the rejection below names the engines).
 ENGINES = ("claude", "codex")
 BUNDLE_DIR = ".seal-record"
 _ROLE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")

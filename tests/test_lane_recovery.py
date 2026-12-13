@@ -363,10 +363,10 @@ def test_cancel_wins_against_stale_authorization(tmp_path, monkeypatch, operatio
     assert isinstance(authorizer.store, _state_store.StateStore)
     push = authorizer.store._push
 
-    def pause_push(commit):
+    def pause_push(commit, tip):
         ready.set()
         assert resume.wait(30)
-        return push(commit)
+        return push(commit, tip)
 
     monkeypatch.setattr(authorizer.store, "_push", pause_push)
 

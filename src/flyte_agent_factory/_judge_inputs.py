@@ -83,7 +83,7 @@ _DIFF_TIMEOUT_S = 120.0
 _STATUS_TIMEOUT_S = 60.0
 _CHUNK = 1 << 16
 _ERROR_CHARS = 200
-_PROVIDERS = {"claude": "anthropic", "codex": "openai"}
+_PROVIDERS = {"claude": "anthropic", "codex": "openai", "gemini": "google"}
 #: Environment git gets: no user or system config (so `diff.external`, `color.ui=always` and the like in a
 #: user's own files cannot change the bytes), no pager, no prompt, and no secrets from this process.
 _PASS_ENV = ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SYSTEMROOT")

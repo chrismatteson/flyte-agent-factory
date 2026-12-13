@@ -1,8 +1,8 @@
 """The factory's state: files on an orphan branch of the workspace repository, with compare-and-swap writes.
 
 See `docs/state-store.md`. Every write is one commit whose parent is the tip the writer read, pushed
-without force; git accepts a non-forced push only as a fast-forward, so a push from a stale tip is
-rejected and the writer fetches, re-decides and tries again. That ref update is the only
+with an explicit expected tip, so a push from a stale tip is rejected. The writer fetches, re-decides and
+tries again. That ref update is the only
 compare-and-swap there is, and it is all the dispatch lease needs (`transact`).
 
 The local copy is a bare repository used as a cache, and commits are built without a worktree (a temporary
@@ -196,6 +196,8 @@ class Snapshot:
 class StateStore:
     """One branch of one remote, cached in the bare repository `cache_dir`."""
 
+    # One ref update publishes the entire transaction, including under contention.
+    atomic_multi_key_transactions = True
     conditional_delete = True  # a delete is a commit on the tip, like any write
 
     def __init__(
@@ -313,7 +315,7 @@ class StateStore:
                     continue
                 pushed = False
                 try:
-                    pushed = self._push(commit)
+                    pushed = self._push(commit, snap.tip)
                 finally:
                     if not pushed:
                         self._fetched = float("-inf")
@@ -359,11 +361,14 @@ class StateStore:
         parent = ["-p", tip] if tip else []  # no parent: the first commit makes the branch an orphan
         return self._git("commit-tree", tree, *parent, "-m", message, env=identity).decode().strip()
 
-    def _push(self, commit: str) -> bool:
-        """Push `commit` as the new tip, without force. False when someone else moved the branch first."""
+    def _push(self, commit: str, tip: str) -> bool:
+        """Push `commit` only if the remote still has `tip`; return False on a race."""
         _git.install_deploy_key(self.remote)
-        # No `+` and no --force: a non-fast-forward rejection IS the compare-and-swap.
-        proc = self._run("push", "--quiet", "--porcelain", "origin", f"{commit}:refs/heads/{self.branch}")
+        # An explicit lease also detects a remote rewind, which a fast-forward check would accept.
+        ref = f"refs/heads/{self.branch}"
+        proc = self._run(
+            "push", "--quiet", "--porcelain", f"--force-with-lease={ref}:{tip}", "origin", f"{commit}:{ref}"
+        )
         if proc.returncode == 0:
             return True
         out = (proc.stdout + proc.stderr).decode(errors="replace")

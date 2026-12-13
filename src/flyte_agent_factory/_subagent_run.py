@@ -11,7 +11,7 @@ import os
 import subprocess
 import tempfile
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -106,7 +106,13 @@ async def _read_direct_meters() -> dict[str, _meter.Meter | None]:
     global _direct_meters
     async with _direct_meters_lock:
         if _direct_meters and time.time() - _direct_meters[0] < _meter.MIN_INTERVAL_S:
-            return dict(_direct_meters[1])
+            cached = dict(_direct_meters[1])
+            try:
+                if meter := _usage._gemini_shared_meter():
+                    cached["gemini"] = meter
+            except _usage._METER_ERRORS as exc:
+                _timeline._log_line(f"[meter] gemini: {type(exc).__name__}", err=True)
+            return cached
         readers: dict[str, Callable[[], Awaitable[_meter.Meter]]] = {}
         token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
         if token:
@@ -122,19 +128,27 @@ async def _read_direct_meters() -> dict[str, _meter.Meter | None]:
                 found[name] = await read()
             except _usage._METER_ERRORS as exc:
                 _timeline._log_line(f"[meter] {name}: {type(exc).__name__}", err=True)
-        _direct_meters = (time.time(), found)
+        _direct_meters = (time.time(), dict(found))
+        try:
+            if meter := _usage._gemini_shared_meter():
+                found["gemini"] = meter
+        except _usage._METER_ERRORS as exc:
+            _timeline._log_line(f"[meter] gemini: {type(exc).__name__}", err=True)
         return dict(found)
 
 
 def _available_engines() -> tuple[str, ...]:
     """Return the engines whose credential this process holds now."""
-    return tuple(
-        name
-        for name, variable in (
-            ("claude", "CLAUDE_CODE_OAUTH_TOKEN"),
-            ("codex", _session_config.CODEX_TOKEN_ENV_VAR),
-        )
-        if os.environ.get(variable, "").strip()
+    return (
+        *(
+            name
+            for name, variable in (
+                ("claude", "CLAUDE_CODE_OAUTH_TOKEN"),
+                ("codex", _session_config.CODEX_TOKEN_ENV_VAR),
+            )
+            if os.environ.get(variable, "").strip()
+        ),
+        *(("gemini",) if _session_config._gemini_deployed() else ()),
     )
 
 
@@ -178,9 +192,15 @@ async def _route_direct_subagent(
     if not decision.deferred:
         if refusals or decision.engine != (engine or "claude"):
             setting = (
-                _policy.resolve_codex(purpose) if decision.engine == "codex" else _policy.DEFAULTS["author"]
+                _policy.resolve_codex(purpose)
+                if decision.engine == "codex"
+                else _policy.resolve_gemini(purpose)
+                if decision.engine == "gemini"
+                else _policy.DEFAULTS["author"]
             )
             model, effort = setting.model, setting.effort
+        if decision.engine == "gemini":
+            model, effort = _policy.resolve_gemini(purpose)
         if decision.engine == "codex" and _policy.is_claude_model(model):
             model, effort = _policy.resolve_codex(purpose)
         decision = replace(decision, model=model, effort=effort)
@@ -641,6 +661,27 @@ def _subagent_memory(answer_only: bool = False) -> str:
     )
 
 
+def _prepare_work(work: Path, brief: str) -> None:
+    """Prepare the workspace shared by delegated engine sessions."""
+    _session_setup._exclude_harness(work)
+    brief_file = work / _session_config._BRIEF_FILE
+    brief_file.parent.mkdir(parents=True, exist_ok=True)
+    brief_file.write_text(brief.strip() + "\n")
+
+
+@contextlib.asynccontextmanager
+async def _worker_bridge(work: Path, bridge_dir: Path, brief: str) -> AsyncIterator[Bridge]:
+    _prepare_work(work, brief)
+    bridge = Bridge(ensure_dirs(bridge_dir))
+    _session_setup._install_bridge_commands()
+    task = asyncio.create_task(bridge.run(), name="subagent-bridge")
+    try:
+        yield bridge
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def _run_codex_session(
     work: Path,
     base: Path,
@@ -659,13 +700,7 @@ async def _run_codex_session(
     The same setup as the Claude path before Codex starts. Returning without it left Codex with no brief,
     or a parent's stale one, and no `ask-human` (found by Codex reviewing this very change).
     """
-    _session_setup._exclude_harness(work)
-    (work / _session_config._BRIEF_FILE).parent.mkdir(parents=True, exist_ok=True)
-    (work / _session_config._BRIEF_FILE).write_text(brief.strip() + "\n")
-    bridge = Bridge(ensure_dirs(bridge_dir))
-    _session_setup._install_bridge_commands()
-    bridge_task = asyncio.create_task(bridge.run(), name="subagent-bridge")
-    try:
+    async with _worker_bridge(work, bridge_dir, brief):
         return await _run_codex(
             work,
             base,
@@ -682,9 +717,6 @@ async def _run_codex_session(
                 "AGENT_FACTORY_BRIDGE_DIR": str(bridge_dir),
             },
         )
-    finally:
-        bridge_task.cancel()
-        await asyncio.gather(bridge_task, return_exceptions=True)
 
 
 async def _report_claude_meter(events: list[dict[str, Any]], payload: dict[str, Any]) -> None:

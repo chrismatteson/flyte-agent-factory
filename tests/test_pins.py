@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from flyte_agent_factory import _pins, _profile, _session_config, _usage
+from flyte_agent_factory import _author, _meter, _pins, _profile, _session_config, _usage
 
 _KEYS = (
     "AGENT_FACTORY_COORDINATOR_ENGINE",
@@ -67,7 +67,7 @@ def test_a_direction_is_hard_even_when_fallback_is_allowed_and_survives_a_restar
 def test_a_garbled_direction_file_is_no_direction():
     path = Path(_session_config.STATE_ROOT / "engine-direction.json")
     path.parent.mkdir(parents=True)
-    for junk in ("not json", '["claude"]', '{"engine": "gemini"}'):
+    for junk in ("not json", '["claude"]', '{"engine": "unknown"}'):
         path.write_text(junk)
         assert _pins.direction_pin() == ""
 
@@ -93,7 +93,7 @@ def test_the_admitted_engine_is_not_a_pin(monkeypatch):
 
 
 def test_a_nonsense_engine_is_no_pin(monkeypatch):
-    monkeypatch.setenv("AGENT_FACTORY_COORDINATOR_ENGINE", "gemini")
+    monkeypatch.setenv("AGENT_FACTORY_COORDINATOR_ENGINE", "nonsense")
     assert _pins.author_pin().engine == ""
 
 
@@ -127,3 +127,29 @@ def test_a_slot_policy_overrides_the_profile_policy_for_the_key():
     slot = next(s for s in profile.slots if s.env == "agent-a")
     assert profile.policy_env_for(slot)["AGENT_FACTORY_ENGINE_FALLBACK"] == "allow"
     assert profile.policy_env_for(None)["AGENT_FACTORY_ENGINE_FALLBACK"] == "wait"
+
+
+def test_gemini_is_a_builder_role_pin(monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_COORDINATOR_ENGINE", "gemini")
+    monkeypatch.setenv("AGENT_FACTORY_DELEGATE_ENGINE", "Gemini")
+    assert _pins.author_pin() == _pins.Pin("gemini", True, "COORDINATOR_ENGINE")
+    assert _pins.delegate_pin() == _pins.Pin("gemini", True, "DELEGATE_ENGINE")
+
+
+def test_gemini_input_and_direction_pins(monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_COORDINATOR_ENGINE", "claude")
+    monkeypatch.setenv("AGENT_FACTORY_ENGINE_FALLBACK", "allow")
+    assert _author._engine_input_pin(" Gemini ") == _pins.Pin("gemini", False, "engine input")
+    _pins.set_direction_pin("Gemini")
+    assert _pins.direction_pin() == "gemini"
+    assert _pins.author_pin() == _pins.Pin("gemini", True, "direction")
+
+
+def test_gemini_author_account_and_meter_do_not_use_codex(monkeypatch):
+    monkeypatch.setattr(
+        _usage, "_limit_account", lambda engine: {"codex": "codex login", "gemini": ""}[engine]
+    )
+    gemini_meter = _meter.Meter("gemini", "test", 0)
+    monkeypatch.setattr(_usage, "_child_meter", lambda engine: gemini_meter if engine == "gemini" else None)
+    assert _author._author_account("gemini") == ""
+    assert _author._author_meter("gemini") is gemini_meter

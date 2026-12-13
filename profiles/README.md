@@ -48,6 +48,88 @@ or `AGENT_FACTORY_PROFILE=<path>`. To select private profiles by name instead, s
 up there rather than in `profiles/`. Any `*.toml` here other than `example.toml` is one
 deployment's own profile and does not belong in a published copy.
 
+## Gemini
+
+
+An operator can run `factory-setup.gemini_bootstrap_login` from chat, passing a
+`secret_name` beginning with `gemini_login`. With exactly one slot naming a
+`gemini_login`, the name may be omitted. Relay the sign-in link to the owner of
+the Google AI Pro account. The owner signs in and pastes the code shown on the
+callback page back into the `gemini-login` prompt. Name a different secret on
+each slot with `gemini_login = "gemini_login_<slot>"` and redeploy. The slot
+mounts it as `AGENT_FACTORY_GEMINI_LOGIN`. If the `[gemini.credential]` Secret holds the placeholder
+`slot-login`, the first Gemini turn on that slot seeds the Secret from it (see `docs/engines.md`, "Seed the
+Secret from the slot login").
+
+The single-use authorization code passes through the HITL answer (and chat once).
+It expires in minutes and cannot be redeemed without the PKCE verifier held by
+the task's `agy` process. The token itself leaves the task only into the Union
+secret. The factory's sealed-credential path (`fgc1`, `_grant_seal`) is not used:
+it seals to a live project supervisor's key published in its run report, travels
+through that project's `direct-` inbox, and accepts only the `aws` kind. A setup
+task has none of these; extending that path would add security surface. The
+owner-local bootstrap described below remains an alternative.
+
+Gemini is off by default; the profile enables it with a `[gemini]` table and then a role pins it (below).
+API-key use is an opt-in deployment route (see [Alternate auth routes](../docs/engines.md#alternate-auth-routes)); the default consumer Google AI Pro path uses the official,
+unmodified `agy` and requires one process per account across the factory. Do not share its token
+with another client. Keep authentication files private, out of profiles and version control; the token
+lives in the Kubernetes Secret named below. Ask the owner before live testing.
+
+Google's current Antigravity terms permit running the unmodified harness through its supported interfaces,
+including calling it as a subagent from another harness and using its headless mode, and prohibit using its
+credentials outside the official runtime, proxying its model for an external agent loop, and sharing, pooling or
+reselling an entitlement. The `gemini_login_*` secrets and the `[gemini]` account are the deploying owner's own
+Google AI Pro entitlement, for that owner's projects only. See [account risk](../docs/engines.md#gemini-engine)
+for owner-side sign-in and the refusal kill switch.
+
+`[gemini] account` identifies the reporting and lease account. A credential target configures the deployment
+(the names are not credentials). The deployed adapter is wired to the descendant-containment authority
+(`_gemini.descendants_contained`, see `_gemini_containment.py`) and admits work only while it can prove
+descendants are contained; see [engine guidance](../docs/engines.md#gemini-engine).
+
+```toml
+[gemini]
+account = "account-a"
+[gemini.credential]
+backend = "kubernetes"
+namespace = "agents"
+name = "gemini-login"
+key = "token"
+```
+
+All four credential fields are required when the table is present. Provision the Secret and its lease fields as
+described in [engines.md](../docs/engines.md); `key` names the credential data entry and must not be
+`state`, `holder`, `operation` or `expires`. With it, a deploy (Union or OSS) adds the
+`agy` CLI and the Kubernetes client to the slot and sub-agent images and gives their pods the account and
+Secret names (`AGENT_FACTORY_GEMINI_ACCOUNT`, `AGENT_FACTORY_GEMINI_SECRET`); the pods' service account needs
+get and patch on that Secret. Then select it per role, which changes no default:
+
+```toml
+[policy]
+JUDGE_ENGINE = "gemini"            # or COORDINATOR_ENGINE, DELEGATE_ENGINE, <ROLE>_ENGINE
+DELEGATE_GEMINI_MODEL = "..."      # <ROLE>_GEMINI_MODEL (agy --model; slug from `agy models`)
+AUTHOR_GEMINI_MODEL = "..."        # the coordinator's key (not COORDINATOR_GEMINI_MODEL), like AUTHOR_CODEX_MODEL
+JUDGE_GEMINI_MODEL = "..."         # each judge concern (CORRECTNESS_, COMPLETENESS_, CRAFT_) falls back to this
+DELEGATE_GEMINI_THINKING = "high"  # <ROLE>_GEMINI_THINKING (agy --effort): low, medium, high, xhigh, max
+                                   # "Extra High" is xhigh (expected; NOT VERIFIED live)
+```
+
+Without `[gemini.credential]` the account only enables offline status and usage reporting, and a Gemini pin (the coordinator's or any role's) is
+refused when the profile is parsed or at launch, or held in the queue ("no gemini is configured",
+`_factory_policy.word_no_token_message`). Never put
+token contents in the profile.
+
+A Gemini coordinator keeps its instructions in the workspace `GEMINI.md` (git-excluded; the project's `AGENTS.md`
+is untouched), runs without the browser MCP, asks the human through `ask-human` instead of `PushNotification`, and
+is never compacted (`COMPACT_BETWEEN_ROUNDS` is Claude-only). Sealed runs refuse it, and Gemini workers have no
+turn limit or turn-limit hand-back. `[concurrency] per_engine` accepts `gemini` (`per_engine = { gemini = 1 }`) only on a profile
+that has `[gemini]`; elsewhere it is refused. Gemini is used only by work pinned to it (never as a default or
+when Claude is exhausted), and the planner offers one Gemini capacity per configured account while no live run
+is on Gemini: one live Gemini run at a time. Work pinned to Gemini waits for the account (`account_busy`) instead
+of moving to another engine, and a pod that finds the account busy waits and retries, whatever `ENGINE_FALLBACK` says. Details:
+[engine guidance](../docs/engines.md#gemini-engine).
+
 ## How values reach a pod
 
 A pod's code bundle carries `.py` modules, not data files, so a pod cannot read `profiles/`.
@@ -76,12 +158,13 @@ deployed task. Environment variables that already existed (`OPERATE_PROJECT`, `O
 | `[[slots]]` `env`, `subagent_env` | no; without any, the profile deploys one shared environment (see "Shared environment: `[concurrency]`") | Agent environment name (its task is `<env>.project`) and its sub-agent environment. Each must be unique across slots. Every slot runs on `[secrets] claude_token` (and `codex_token` when set); a slot carries no credential of its own. |
 | `[slots.policy]` | no | This slot's own role policy, merged over `[policy]` when the slot is deployed. |
 | `cap` | no | Projects live at once; 1 to the number of slots (default: the number of slots). |
-| `[concurrency]` `max_projects`, `per_engine` | no | Only for a profile without `[[slots]]`; refused together with them. `max_projects` (integer, at least 1; default 4) is how many projects are live at once on the one shared environment; `per_engine` (`{ claude = N, codex = M }`, each from 1 to `max_projects`) also caps the projects whose author runs on that engine. See "Shared environment: `[concurrency]`". |
+| `[concurrency]` `max_projects`, `per_engine` | no | Only for a profile without `[[slots]]`; refused together with them. `max_projects` (integer, at least 1; default 4) is how many projects are live at once on the one shared environment; `per_engine` (`{ claude = N, codex = M }`, each from 1 to `max_projects`; `gemini` only with `[gemini]`) also caps the projects whose author runs on that engine. See "Shared environment: `[concurrency]`". |
 | `[secrets]` `deploy_key` | yes | Single-repo deploy key secret for the workspace repository: the session push credential while `[github] push = "deploy_key"` (the default) or the isolation canary does not report `isolated`. |
 | `[secrets]` `claude_token` | yes | The Flyte secret holding a `claude setup-token` token; every Claude session runs on it (see "Claude setup-token"). |
 | `[repo_aliases]` `<repo key> = ["<old URL>", ...]` | no | Earlier URLs of a `[repo]` entry, e.g. `factory = ["git@github.com:you/old-name.git"]` after a GitHub rename. A launch, resume or queued request that names an old URL (ssh and https spellings match) is treated as the entry's current URL, and the slot's `AGENT_FACTORY_REPO_KEYS` maps each old URL to the entry's deploy key. Each key must name a `[repo]` key; an old URL may not be a current `[repo]` URL or be listed under two keys. |
 | `[repo_keys]` `<repo key> = "<secret>"` | no | A deploy key secret for another `[repo]` entry **only where the GitHub App is not installed** (a private repository the App is installed on is read with a contents-read App token, so it needs no key; not `project`, which uses `[secrets] deploy_key`), e.g. `factory = "my_factory_deploy_key"`. Each must name a `[repo]` key and differ from `[secrets] deploy_key`. A slot mounts it as `GIT_DEPLOY_KEY_<KEY>` and gets `AGENT_FACTORY_REPO_KEYS` (JSON, repo URL to variable). The pod installs the key for the repo the project was launched on (the default key for any other), then removes every `GIT_DEPLOY_KEY*` variable, so a project holds exactly one key, as a file. The `pre-push` hook refuses a push to any URL other than the launch repository's and checks nothing else. |
 | `[secrets]` `gateway_key`, `api_key`, `codex_token` | no | LLM gateway key; a project's Anthropic key (mounted as `PROJECT_ANTHROPIC_API_KEY`); Codex access token (see "Codex access token"). |
+| `[gemini]` `account` | no | Nonsecret reporting identifier shared with the Gemini safety store: lowercase letters, digits and hyphens, starting with a letter, at most 64 characters. Alone it only enables offline status and usage reporting; with `[gemini.credential]` it also deploys Gemini (see "Gemini"). Quota windows and spend remain unknown, and a recorded 429 is historical. Never put a credential here. |
 | `[policy]` `<KEY> = "<value>"` | no | Deployed as `AGENT_FACTORY_<KEY>`, e.g. `AUTHOR_MODEL = "opus"`. Applies over the same variable in the deploy shell. A key is `A-Z`, `0-9` and `_`, with no `AGENT_FACTORY_` prefix and not starting with `PROFILE`. Only the keys the code reads are accepted ([Policy keys](../docs/architecture.md#policy-keys)); any other is refused at load, naming the closest one (`unknown key in [policy]: COORDINATR_ENGINE (did you mean COORDINATOR_ENGINE?)`), so a typo cannot silently do nothing. `AUTHOR_ENGINE` is the deprecated old name of `COORDINATOR_ENGINE`: it still loads, with a warning, and will be removed. |
 | `[policy]` `LANE_CONCURRENCY` | no | Whole number, 1 or more, limiting concurrent test shards across both lanes of one checks run (not cluster-wide); `"1"` runs them one at a time. Omit for the default fan-out. Deployed as `AGENT_FACTORY_LANE_CONCURRENCY`. See [test lanes](../docs/test-lanes.md#lane-concurrency-cap). |
 | `[browser]` `personal`, `profile_uri`, `personal_env`, `exit_node`, `tailscale_secret` | no | For the in-pod browser, set `exit_node` and `tailscale_secret` together to enable [browser-only exit-node egress](../docs/browser-exit-node.md). For the personal browser, `personal = true` needs `profile_uri` (optional when `[state] bucket` or `volume` is set: it then defaults to `<bucket>/browser/<identity>/profile.tar.gz`, or the volume's path) and `personal_env` is deprecated and ignored, with a warning, and will be removed (identities are `[browser.identities.<name>]`). `[self_agent]` was retired (self-improvement is an ordinary workspace project, imported and promoted: [Promotion](../docs/architecture-repos.md#promotion)) and a profile that still has it is accepted with a warning and the table is ignored (pods deployed before the retirement carry it). |

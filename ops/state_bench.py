@@ -75,9 +75,9 @@ class _DelayedGitStore(_state_store.StateStore):
         time.sleep(self.delay)
         super()._fetch()
 
-    def _push(self, commit: str) -> bool:
+    def _push(self, commit: str, tip: str) -> bool:
         time.sleep(self.delay)
-        return super()._push(commit)
+        return super()._push(commit, tip)
 
 
 @dataclass

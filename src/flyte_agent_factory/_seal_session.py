@@ -51,6 +51,9 @@ def begin(seal: str, engine: str, push_store: Path) -> _seal_role.SealedRole:
     """
     global _stack, _role, _config_dir
     end()
+    if engine == "gemini":
+        # Nothing contains an `agy` session the way the sealed role contains the others.
+        raise flyte.errors.NonRecoverableError("a sealed run cannot use the Gemini coordinator engine")
     spec = SealSpec.from_json(seal)
     _config_dir = _session_config.CODEX_HOME_DIR if engine == "codex" else _session_config.CONFIG_DIR
     stack = contextlib.ExitStack()

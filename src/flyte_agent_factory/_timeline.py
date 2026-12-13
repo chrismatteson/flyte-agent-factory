@@ -8,6 +8,7 @@ import json
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,17 @@ from flyte_agent_factory._delegation import ActiveJob, Delegations, EndedJob
 from flyte_agent_factory._errors import REMOTE_ERRORS
 from flyte_agent_factory._grants import GrantStore
 from flyte_agent_factory._process import ClaudeProcess
+
+
+def _when(at: float) -> str:
+    """Return `at` as a person reads a reset that may be days away, e.g. `Mon 16 Nov 00:40 UTC`."""
+    return f"{datetime.fromtimestamp(at, timezone.utc):%a %d %b %H:%M} UTC"
+
+
+def _clock(at: float) -> str:
+    """Return `at` as the router rows show a retry time, e.g. `22:40 UTC`."""
+    return f"{datetime.fromtimestamp(at, timezone.utc):%H:%M} UTC"
+
 
 #: Rows that mean something went wrong. ERROR is the subset that ended, or
 #: could have ended, the run; WARN is a thing that degraded.

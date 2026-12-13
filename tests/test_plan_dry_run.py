@@ -61,7 +61,7 @@ def test_the_dry_run_prints_the_proposal_as_json_and_submits_nothing(monkeypatch
     blocked = _planner.BoardItem("I2", 2, "example/repo", status="Ready", body="## Files\n- a")
     facts = _planner.Facts(
         items=(item, blocked),
-        capacity=(_planner.Capacity("claude", "login"), _planner.Capacity("gemini", "odd")),
+        capacity=(_planner.Capacity("claude", "login"), _planner.Capacity("grok", "odd")),
         now=NOW,
     )
     monkeypatch.setattr(flyte, "with_runcontext", lambda **kw: 1 / 0)  # any submission fails

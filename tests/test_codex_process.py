@@ -206,3 +206,68 @@ async def test_streamed_refusal_keeps_its_identity_when_stdout_closes(tmp_path):
             signal.pidfd_send_signal(child_fd, signal.SIGKILL)
             os.close(child_fd)
         await proc.stop(grace=0.1)
+
+
+async def test_observer_value_error_propagates_from_turn_without_logging(tmp_path):
+    proc = make(tmp_path)
+    failure = ValueError("sensitive observer content")
+
+    def observer(event):
+        raise failure
+
+    proc.set_event_sink(observer)
+    await proc.submit("hello")
+    try:
+        with pytest.raises(ValueError) as raised:
+            await asyncio.wait_for(proc.wait(), 30)
+        assert raised.value is failure
+    finally:
+        await proc.stop(grace=1)
+    assert all("sensitive observer content" not in line for line in proc.tail)
+
+
+async def test_stop_reaps_process_after_observer_failure(tmp_path):
+    proc = CodexProcess(
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin"},
+        command=(
+            sys.executable,
+            "-u",
+            "-c",
+            'import json,time; print(json.dumps({"type":"item.completed","item":'
+            '{"type":"agent_message","text":"hello"}}), flush=True); time.sleep(60)',
+        ),
+    )
+    failure = ValueError("sensitive observer content")
+
+    def observer(event):
+        raise failure
+
+    proc.set_event_sink(observer)
+    await proc.submit("hello")
+    with pytest.raises(ValueError):
+        await asyncio.wait_for(proc.wait(), 3)
+    await proc.stop(grace=1)
+    assert proc._proc is not None and proc._proc.returncode is not None
+    assert all("sensitive observer content" not in line for line in proc.tail)
+
+
+async def test_observer_error_reaches_session_supervisor(tmp_path):
+    from flyte_agent_factory._author_session import AuthorSession
+
+    proc = make(tmp_path)
+    session = AuthorSession(proc, tmp_path / "pending.json")
+    failure = ValueError("sensitive observer content")
+
+    def observer(event):
+        raise failure
+
+    proc.set_event_sink(observer)
+    await session.submit("hello")
+    try:
+        with pytest.raises(ValueError) as raised:
+            await asyncio.wait_for(session.wait_for_exit(), 3)
+        assert raised.value is failure
+    finally:
+        await session.stop(grace=1)
+    assert all("sensitive observer content" not in line for line in proc.tail)

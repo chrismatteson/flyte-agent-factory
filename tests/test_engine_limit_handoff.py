@@ -1430,3 +1430,127 @@ async def test_a_handover_to_an_engine_that_refuses_again_keeps_its_limit(tmp_pa
     await tick(0.1)
     assert store.latest["codex"].limited_until == CODEX_WEEKLY
     await finish(stop2, pump2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["disabled", "bad_credential"])
+async def test_gemini_refusal_hands_off_pending_work(tmp_path, monkeypatch, refusal):
+    from flyte_agent_factory import _coordinator_events, _engine, _gemini
+
+    _clock(monkeypatch, WALL0)
+    rig = _rig(tmp_path, monkeypatch, engine="gemini")
+    monkeypatch.setattr(_usage, "_author_engines", lambda: ("claude", "gemini"))
+    rig.proc._queued = ["interrupted", "next"]
+    rig.proc._queue_lock = asyncio.Lock()
+    rig.proc._save_pending = lambda: None
+    rig.proc.coordinator_turn_pending = True
+    rig.proc.returncode = 1
+    rig.session.adapter = _gemini.GeminiAdapter()
+
+    async def stop_adapter(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(rig.session.adapter, "stop", stop_adapter)
+    monkeypatch.setattr(
+        _engine, "read_coordinator_event", lambda *_: _coordinator_events.CoordinatorEvent(refusal=refusal)
+    )
+    rig.session.on_limit = rig.handoff
+
+    # The exit watcher must leave the refusal to the pump even if it observes the exit first.
+    watcher = asyncio.create_task(rig.session.wait_for_exit())
+    await asyncio.sleep(0)
+    assert not watcher.done()
+    rig.proc.coordinator_refusal = refusal
+    rig.proc.coordinator_turn_pending = False
+    await asyncio.sleep(0)
+    assert not watcher.done()
+    stop, pump = await _start_pump(rig)
+    with pytest.raises(_author.AuthorHandoffRestart):
+        await asyncio.wait_for(pump, 5)
+    (record,) = rig.records()
+    assert record["pending"] == ["interrupted", "next"]
+    assert record["to"] == "claude"
+    assert rig.checkpoints
+    watcher.cancel()
+    await asyncio.gather(watcher, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_gemini_refusal_under_hard_pin_checkpoints_without_retry(tmp_path, monkeypatch):
+    from flyte_agent_factory import _coordinator_events, _engine, _gemini
+
+    _clock(monkeypatch, WALL0)
+    rig = _rig(tmp_path, monkeypatch, engine="gemini")
+    monkeypatch.setattr(_usage, "_author_engines", lambda: ("claude", "gemini"))
+    monkeypatch.setattr(_pins, "author_pin", lambda: _pins.Pin("gemini", True, "test"))
+    rig.proc._queued = ["interrupted"]
+    rig.proc._queue_lock = asyncio.Lock()
+    rig.proc._save_pending = lambda: None
+    rig.session.adapter = _gemini.GeminiAdapter()
+    rig.session.on_limit = rig.handoff
+    monkeypatch.setattr(
+        _engine,
+        "read_coordinator_event",
+        lambda *_: _coordinator_events.CoordinatorEvent(refusal="bad_credential"),
+    )
+    stop, pump = await _start_pump(rig)
+    with pytest.raises(RuntimeError, match="operator action required"):
+        await asyncio.wait_for(pump, 5)
+    assert rig.session.pending == ["interrupted"]
+    assert rig.checkpoints
+    assert not rig.records()
+
+
+@pytest.mark.parametrize(
+    "diagnostic,refusal", [("403 PERMISSION_DENIED", "disabled"), ("401 UNAUTHENTICATED", "bad_credential")]
+)
+@pytest.mark.parametrize("hard_pin", [False, True])
+async def test_live_gemini_alert_failure_preserves_work_without_switching(
+    tmp_path, monkeypatch, capsys, diagnostic, refusal, hard_pin
+):
+    from flyte_agent_factory import _account_safety, _engine
+    from tests.test_gemini_hardening import adapter_for, agy, memory_store, start
+
+    _clock(monkeypatch, WALL0)
+    rig = _rig(tmp_path, monkeypatch, engine="gemini")
+    monkeypatch.setattr(_usage, "_author_engines", lambda: ("claude", "gemini"))
+    if hard_pin:
+        monkeypatch.setattr(_pins, "author_pin", lambda: _pins.Pin("gemini", True, "test"))
+    store = memory_store()
+
+    def fail_alert(text, timeout):
+        raise OSError("private alert details")
+
+    adapter = adapter_for(store, notify_owner=fail_alert)
+    monkeypatch.setitem(_engine.ADAPTERS, "gemini", adapter)
+    process = await start(adapter, rig.timeline, tmp_path, agy(tmp_path, stderr=diagnostic))
+    rig.session.current = process
+    rig.session.adapter = adapter
+    rig.session.on_limit = rig.handoff
+    try:
+        assert await rig.session.submit("interrupted")
+        assert await rig.session.submit("next")
+        await adapter._tasks[process]
+        # The alert was not queued (b7cdb5e90): no refusal is surfaced for routing, only the stop.
+        assert process.coordinator_refusal is None
+        assert process.failure_reason == "Gemini owner alert failed; operator action required"
+        assert process.returncode == 1
+        assert (
+            not _account_safety.admit(store, "account-a")
+            if refusal == "disabled"
+            else _account_safety.credential_bad(store, "account-a")
+        )
+        error_log = capsys.readouterr().err
+        assert "owner alert failed" in error_log
+        assert "private alert details" not in error_log
+        assert rig.rows("Gemini owner alert failed")
+        stop, pump = await _start_pump(rig)
+        # Pinned or not, an unalerted refusal never switches engines: the work stays, checkpointed, for the
+        # operator (a silent fallback would leave the owner unaware the account was stopped).
+        with pytest.raises(RuntimeError, match="operator action required"):
+            await asyncio.wait_for(pump, 5)
+        assert json.loads(rig.session._pending_file.read_text()) == ["interrupted", "next"]
+        assert not rig.records()
+        assert rig.checkpoints
+    finally:
+        await adapter.stop(process)

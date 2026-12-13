@@ -10,7 +10,9 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +21,7 @@ from flyte_agent_factory import (
     _gate_base,
     _gate_scope,
     _gates,
+    _gemini_target,
     _git,
     _meter,
     _names,
@@ -341,7 +344,7 @@ def _load_usage() -> None:
             _usage[key] = {k: float(v) for k, v in row.items() if isinstance(v, (int, float))}
             if isinstance(row.get("modelUsage"), dict):
                 _usage[key]["modelUsage"] = row["modelUsage"]
-            for field in ("models", "efforts", "engines", "call_ids"):
+            for field in ("models", "requested_models", "efforts", "engines", "call_ids"):
                 if isinstance(row.get(field), list):
                     _usage[key][field] = [v for v in row[field] if isinstance(v, str)]
 
@@ -444,6 +447,49 @@ CODEX_TOKEN_SECRET = _names.getenv("AGENT_FACTORY_CODEX_TOKEN_SECRET", "").strip
 
 def _codex_deployed() -> bool:
     return bool(CODEX_TOKEN_SECRET)
+
+
+#: Gemini is deployed when the deploy gave the pod both the `[gemini]` account and its Kubernetes Secret
+#: (`_profile.Profile.deploy_env`): "<namespace>/<name>/<key>". Read per call, not at import, because the
+#: Gemini engine's authority and routing both ask and a pod's environment is complete before either does.
+GEMINI_ACCOUNT_ENV = "AGENT_FACTORY_GEMINI_ACCOUNT"
+GEMINI_SECRET_ENV = "AGENT_FACTORY_GEMINI_SECRET"
+
+
+def _gemini_secret_target() -> _gemini_target.Target | None:
+    """Return the deployed Gemini credential's Secret, or None when this pod was not given one."""
+    namespace, _, rest = _names.getenv(GEMINI_SECRET_ENV).strip().partition("/")
+    name, _, key = rest.partition("/")
+    if not _gemini_target.valid(namespace, name, key):
+        return None
+    return _gemini_target.Target("kubernetes", namespace, name, key)
+
+
+def _gemini_deployed() -> bool:
+    return bool(_names.getenv(GEMINI_ACCOUNT_ENV).strip()) and _gemini_secret_target() is not None
+
+
+#: The opt-in authentication route (`[gemini] mode`); unset means the subscription login.
+GEMINI_MODE_ENV = "AGENT_FACTORY_GEMINI_MODE"
+GEMINI_PROJECT_ENV = "AGENT_FACTORY_GEMINI_PROJECT"
+GEMINI_LOCATION_ENV = "AGENT_FACTORY_GEMINI_LOCATION"
+GEMINI_MODES = ("subscription", "api_key", "adc")
+
+
+def gemini_auth(env: Mapping[str, str] | None = None) -> tuple[str, str, str]:
+    """Return the deployed (mode, project, location); raise on anything malformed, never guess."""
+    mode = _names.getenv(GEMINI_MODE_ENV, "", env).strip() or "subscription"
+    if mode not in GEMINI_MODES:
+        raise ValueError("AGENT_FACTORY_GEMINI_MODE is not subscription, api_key or adc")
+    if mode != "adc":
+        return mode, "", ""
+    project = _names.getenv(GEMINI_PROJECT_ENV, "", env).strip()
+    location = _names.getenv(GEMINI_LOCATION_ENV, "", env).strip()
+    if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project) or not re.fullmatch(
+        r"[a-z][a-z0-9-]{0,62}", location
+    ):
+        raise ValueError("Gemini adc mode needs a valid project and location")
+    return mode, project, location
 
 
 #: Meter account of the setup-token, taken while the token is in the environment.
@@ -603,6 +649,7 @@ SLOT_INCLUDE = (
     "_factory_status.py",
     "_factory_usage.py",
     "_grants_cli.py",
+    "gemini_lease.py",
     "_lane_launcher.py",
     "_lane_controller.py",
     "_lane_admission.py",

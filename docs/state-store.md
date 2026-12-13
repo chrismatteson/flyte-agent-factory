@@ -163,8 +163,8 @@ Tree layout (the same keys the old Flyte-bucket layout used; migration is a thre
 
 ## How concurrency is made safe (git backend)
 
-Every write is a commit whose parent is the branch tip the writer read, pushed without force. Git
-(and GitHub) accept a non-forced push only as a fast-forward, so a push whose parent is no longer the
+Every write is a commit whose parent is the branch tip the writer read. An explicit Git
+force-with-lease requires the remote tip to still equal that parent, so a push whose parent is no longer the
 tip is rejected: **a ref update is a compare-and-swap on the tip commit.** On a rejection the writer
 fetches the new tip, re-reads, re-decides and tries again (bounded; then it fails loudly).
 

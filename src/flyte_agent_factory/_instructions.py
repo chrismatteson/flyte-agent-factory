@@ -363,7 +363,30 @@ def _project_memory(
         "process, sharing this container and workspace. Right for reading, reviewing and parallel "
         "edits, and free. " + roles_note + "Run **several `verify` at once** on different aspects. "
     )
-    team_note = codex_note if engine == "codex" else claude_team_note
+    # An agy session has no `.claude/agents`, no `PushNotification` and no slash commands: `delegate`,
+    # `ask-human` and `flyte-note` are shell commands it runs.
+    gemini_note = (
+        "**You are a Gemini session, and Gemini has no subagent roles here.** There is no "
+        "`.claude/agents/` for you: the roles `scope`, `discover`, `prototype`, `shape`, `build` and "
+        "`verify` do not exist as threads of your process, there is no `PushNotification` tool (where "
+        "a message asks for one, use `ask-human`), and slash commands such as `/compact` are not "
+        "available. `delegate`, `ask-human` and `flyte-note` are shell commands: run them. "
+        + (
+            "Get what the roles give by `delegate`: a worker per role-sized chunk, with the role's job "
+            'written into its brief, and `delegate --answer "<question>"` for read-only review. '
+            "Run **several reviewers at once** on different aspects. "
+            if delegation_available
+            else "This project has no repository to delegate from, so plan and review yourself. "
+        )
+    )
+    team_note = {"codex": codex_note, "gemini": gemini_note}.get(engine, claude_team_note)
+    tell_human = (
+        "Put one line on what was delivered at the top of your `ask-human` message, with the summary "
+        "and anything they should decide."
+        if engine == "gemini"
+        else "Send a `PushNotification` -- one line, what was delivered -- which reaches their phone, "
+        "and then `ask-human` with the summary and anything they should decide."
+    )
     browser_note = (
         "- **A real Chromium runs beside you**, as the `browser` MCP server. Use it for anything "
         "needing a live page: checking that a UI you built actually looks right, reading a "
@@ -553,10 +576,8 @@ def _project_memory(
         "- **Never weaken a test, an assertion or a criterion to get past review.** This is the "
         "single most common way agent QA loops produce garbage, it is checked for against git "
         "history, and it is the one thing here that is treated as dishonest rather than wrong.\n"
-        "- **When you pass, tell the human in person.** Send a `PushNotification` -- one line, "
-        "what was delivered -- which reaches their phone, and then `ask-human` with the summary "
-        "and anything they should decide. A run that finished silently is a run nobody knows "
-        "finished.\n"
+        f"- **When you pass, tell the human in person.** {tell_human} A run that finished silently is "
+        "a run nobody knows finished.\n"
         "- Do not invent extra scope. After a pass the run stays up for about half an hour "
         "so a human can read what you did and send you more; if nobody does, the project is "
         "released (snapshotted, ended, its slot freed) and more work arrives by launching the "

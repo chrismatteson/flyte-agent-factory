@@ -53,7 +53,7 @@ async def _call_reviewer(
     engine = kwargs.pop("engine", None)
     # A pre-routed Codex delegation passes Codex settings, which cannot run on Claude.
     claude_setting: dict[str, Any] = (
-        {} if engine == "codex" else {k: kwargs[k] for k in ("model", "effort") if k in kwargs}
+        {} if engine in ("codex", "gemini") else {k: kwargs[k] for k in ("model", "effort") if k in kwargs}
     )
     # A role whose static engine is Claude keeps its Claude effort when the router moves it to Codex.
     preferred_engine = engine or _usage._engine_for(purpose)
@@ -68,6 +68,9 @@ async def _call_reviewer(
                 claude_effort=kwargs.get("effort", "") if preferred_engine != "codex" else "",
                 warn=timeline.row if timeline else lambda icon, message: _timeline._log_line(message),
             )
+            kwargs.update(model=setting.model, effort=setting.effort)
+        elif target == "gemini":
+            setting = _policy.resolve_gemini(purpose)
             kwargs.update(model=setting.model, effort=setting.effort)
         else:
             for k in ("model", "effort"):
@@ -89,12 +92,16 @@ async def _call_reviewer(
                 f"{kwargs.get('model') or 'default'}/{kwargs.get('effort') or 'default'}",
             )
 
-    if engine and (not _usage._engine_exhausted(engine) or _usage.holds_probe_grant(engine)):
+    if (
+        engine
+        and (engine != "gemini" or engine in _usage._author_engines())
+        and (not _usage._engine_exhausted(engine) or _usage.holds_probe_grant(engine))
+    ):
         # A delegation may have waited on its snapshot/upload since choosing this engine. One routed as
         # the engine's probe holds its claim, which makes the engine read exhausted: it makes that call.
         _usage.claim_probe(engine)
-        if engine == "codex":
-            settle("codex")
+        if engine in ("codex", "gemini"):
+            settle(engine)
     else:
         decision = _usage._route(purpose, timeline, pin=engine or "", setting=settle)
         if decision.deferred:
@@ -114,6 +121,8 @@ async def _call_reviewer(
             purpose in _usage._QA_ROLES
             and _usage._qa_differs()
             and engine != builder
+            # A Gemini call is always a pin (the router never picks it), and a pin is not re-run elsewhere.
+            and engine != "gemini"
             and not _usage._hard_pins
         )
         if not limited and (

@@ -264,6 +264,7 @@ def _under(keys: Mapping[str, object] | builtins.list[str], prefix: str) -> buil
 class BucketStore:
     """The state store over an `Adapter`: the compare-and-swap logic for every object backend."""
 
+    atomic_multi_key_transactions = False
     conditional_delete = False
 
     def __init__(

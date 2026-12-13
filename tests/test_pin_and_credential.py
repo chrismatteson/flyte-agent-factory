@@ -28,6 +28,7 @@ from flyte_agent_factory import (
     _pins,
     _planner,
     _planner_facts,
+    _profile,
     _queue,
     _session_config,
     _timeline,
@@ -760,3 +761,170 @@ async def test_a_pinned_resume_on_the_other_engine_delivers_the_briefing_as_its_
         "engine": "claude",
         "thread": "claude-session-1",
     }
+
+
+def test_gemini_engine_input_is_a_pin():
+    pin = _author._engine_input_pin("gemini")
+    assert pin.engine == "gemini"
+    assert pin.source == "engine input"
+
+
+async def test_gemini_pin_without_deployment_fails_closed():
+    with pytest.raises(flyte.errors.NonRecoverableError, match="pinned to gemini"):
+        await _author._choose_author_engine(
+            _pins.Pin("gemini", True, "engine input"), (), False, _timeline._Timeline()
+        )
+
+
+GEMINI_TEXT = """
+[gemini]
+account = "account-a"
+[gemini.credential]
+backend = "kubernetes"
+namespace = "agents"
+name = "gemini.login"
+key = "token.json"
+"""
+
+
+def test_a_gemini_pin_is_refused_early_unless_gemini_is_configured(monkeypatch):
+    """A gemini pin names what is missing before launch; a configured profile admits it."""
+    with pytest.raises(ValueError, match="pins gemini, but this profile has no gemini configured"):
+        _factory._check_author_pin({PIN: "gemini"})
+    configured = _profile.parse(_factory_base.PROFILE.text + GEMINI_TEXT)
+    monkeypatch.setattr(_factory_base, "PROFILE", configured)
+    _factory._check_author_pin({PIN: "gemini"})
+
+
+def test_planner_capacity_has_one_gemini_entry_only_for_a_configured_account():
+    """Every slot could take Gemini, but the one account lease makes it a single entry."""
+    base = _factory_base.PROFILE
+    assert len(base.slots) > 1
+    assert not [c for c in _planner_facts.free_capacity(base, [], {}) if c.engine == "gemini"]
+    profile = _profile.parse(base.text + GEMINI_TEXT)
+    found = [c for c in _planner_facts.free_capacity(profile, [], {}) if c.engine == "gemini"]
+    assert [(c.login, c.reserve) for c in found] == [("account-a", 0.0)]
+
+
+def _live_run(task: str, engine: str | None) -> Any:
+    labels = {_factory_base.LABEL_ENGINE: engine} if engine else {}
+    return SimpleNamespace(name=f"run-{task}", task_name=task, pb2=SimpleNamespace(labels=labels))
+
+
+@pytest.mark.parametrize(
+    ("engine", "offered"),
+    [("gemini", False), ("claude", True), (None, True)],
+    ids=["gemini", "claude", "legacy"],
+)
+def test_planner_offers_no_gemini_while_a_live_run_is_on_it(monkeypatch, engine, offered):
+    """A live Gemini run holds the factory's one account, so a second project is not sent there."""
+    profile = _profile.parse(_factory_base.PROFILE.text + GEMINI_TEXT)
+    monkeypatch.setattr(_factory_base, "_task_name", lambda run: run.task_name)
+    monkeypatch.setattr(_factory_base, "cap", lambda: len(profile.slots))
+    live = [_live_run(profile.slots[0].task, engine)]
+    found = _planner_facts.free_capacity(profile, cast(list[remote.Run], live), {})
+    assert bool([c for c in found if c.engine == "gemini"]) is offered
+    assert [c for c in found if c.engine == "claude"], "the other slots still take Claude"
+
+
+def _gemini_facts(pin: str = "", author_engine: str = "claude", claude: Any = None) -> _planner.Facts:
+    item = _planner.ManualRequest("m", "team/repo", files=("a",))
+    return _planner.Facts(
+        manual_requests=(item,),
+        capacity=(
+            _planner.Capacity("claude", "claude-login", claude, slot="s"),
+            _planner.Capacity("gemini", "account-a", None, slot="s"),
+        ),
+        pins={"m": pin} if pin else {},
+        author_engine=author_engine,
+        now=NOW,
+    )
+
+
+def test_gemini_is_not_an_exhaustion_fallback_for_unpinned_work():
+    """Claude exhausted and Gemini free: unpinned work waits for Claude instead of starting on Gemini."""
+    limited = _meter.Meter("claude t", "cli-headers", NOW, limited_until=NOW + 3600)
+    result = _planner.plan(_gemini_facts(claude=limited))
+    assert not result.launches
+    assert result.waiting[0].reason.code == "no_capacity"
+
+
+def test_gemini_is_never_the_default_for_unpinned_work():
+    result = _planner.plan(_gemini_facts())
+    assert [launch.engine for launch in result.launches] == ["claude"]
+
+
+@pytest.mark.parametrize(("pin", "author_engine"), [("gemini", "claude"), ("", "gemini")])
+def test_work_pinned_to_gemini_is_launched_on_it(pin, author_engine):
+    """The item's pin, or the profile's coordinator engine, is what offers it Gemini capacity."""
+    limited = _meter.Meter("claude t", "cli-headers", NOW, limited_until=NOW + 3600)
+    result = _planner.plan(_gemini_facts(pin, author_engine, claude=limited))
+    assert [(launch.engine, launch.login) for launch in result.launches] == [("gemini", "account-a")]
+
+
+def test_a_gemini_pin_waits_while_the_account_is_held(runtime):
+    """With no Gemini capacity (a live run holds it) a gemini-pinned request is not started elsewhere."""
+    launched, submitted = runtime(_caps(), {PIN: "gemini"})
+    assert launched == [] and submitted == []
+
+
+@pytest.mark.parametrize(("pin", "author_engine"), [("gemini", "claude"), ("", "gemini")])
+@pytest.mark.parametrize(("busy", "code"), [(True, "account_busy"), (False, "pin_unconfigured")])
+def test_gemini_pinned_work_waits_instead_of_moving_to_another_engine(pin, author_engine, busy, code):
+    """The item's pin and the profile's COORDINATOR_ENGINE are both hard in the pod: neither moves."""
+    facts = replace(
+        _gemini_facts(pin, author_engine),
+        capacity=(_planner.Capacity("claude", "claude-login", None, slot="s"),),
+        gemini_busy=busy,
+    )
+    result = _planner.plan(facts)
+    assert not result.launches
+    assert result.waiting[0].reason.code == code
+
+
+def test_a_busy_gemini_wait_names_the_account_and_does_not_fall_back():
+    facts = replace(_gemini_facts("gemini"), gemini_busy=True, gemini_account="account-a")
+    facts = replace(facts, capacity=(_planner.Capacity("claude", "claude-login", None, slot="s"),))
+    result = _planner.plan(facts)
+    assert not result.launches
+    reason = result.waiting[0].reason
+    assert (reason.code, reason.with_identity) == ("account_busy", "gemini account account-a")
+
+
+def test_a_gemini_pass_does_not_start_a_second_gemini_item_on_the_same_account():
+    """One launch takes the account; the next gemini-pinned item waits as busy, not unconfigured."""
+    first = _planner.ManualRequest("m", "team/repo", files=("a",))
+    second = _planner.ManualRequest("n", "team/repo", files=("b",))
+    facts = replace(
+        _gemini_facts("gemini"), manual_requests=(first, second), pins={"m": "gemini", "n": "gemini"}
+    )
+    facts = replace(
+        facts,
+        capacity=(
+            _planner.Capacity("claude", "claude-login", None, slot="s"),
+            _planner.Capacity("claude", "claude-login", None, slot="t"),
+            _planner.Capacity("gemini", "account-a", None, slot="s"),
+        ),
+    )
+    result = _planner.plan(facts)
+    assert [launch.engine for launch in result.launches] == ["gemini"]
+    assert [(w.reason.code) for w in result.waiting] == ["account_busy"]
+
+
+def test_a_gemini_launch_is_labelled_so_the_next_pass_sees_the_account_held(runtime):
+    capacity = [_planner.Capacity("gemini", "account-a", slot="slot")]
+    _, submitted = runtime(capacity, {PIN: "gemini"})
+    assert submitted[0]["labels"][_factory_base.LABEL_ENGINE] == "gemini"
+
+
+def test_a_claude_launch_carries_no_engine_label(runtime):
+    _, submitted = runtime(_caps(), {})
+    assert submitted and _factory_base.LABEL_ENGINE not in submitted[0]["labels"]
+
+
+def test_an_unknown_engine_is_refused_naming_the_three():
+    """An unknown engine in a policy key lists every engine."""
+    with pytest.raises(_profile.ProfileError, match=r"\('claude', 'codex', 'gemini'\)"):
+        _profile.parse(
+            _factory_base.PROFILE.text.replace("[policy]\n", '[policy]\nAUTHOR_ENGINE = "grok"\n', 1)
+        )

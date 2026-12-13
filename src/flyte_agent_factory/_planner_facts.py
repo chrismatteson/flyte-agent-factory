@@ -11,11 +11,27 @@ from typing import TYPE_CHECKING
 
 from flyte import remote
 
-from . import _board, _deploy, _factory, _factory_base, _factory_meters, _github, _loop, _planner, _queue
+from . import (
+    _board,
+    _deploy,
+    _factory,
+    _factory_base,
+    _factory_meters,
+    _factory_policy,
+    _github,
+    _loop,
+    _planner,
+    _queue,
+)
 from ._meter import Meter
 
 if TYPE_CHECKING:
     from ._profile import Profile
+
+
+def is_gemini_busy(live: list[remote.Run]) -> bool:
+    """Whether a live run holds the one Gemini account (LABEL_ENGINE is written by every Gemini launch)."""
+    return any(_factory_policy._pick_run_engine(run) == "gemini" for run in live)
 
 
 def free_capacity(
@@ -24,7 +40,7 @@ def free_capacity(
     meters: dict[str, list[Meter]],
     reserves: Mapping[str, float] | None = None,
 ) -> list[_planner.Capacity]:
-    """Each free slot's Claude and Codex tokens, tagged with the slot so it takes one launch.
+    """Each free slot's Claude and Codex tokens and the one Gemini account, tagged with the slot.
 
     `meters` is `_factory_meters.slot_meters`: the readings in each slot's newest run's report.
     `reserves` is each engine's reserve constant (`_queue.read_reserves`).
@@ -49,6 +65,11 @@ def free_capacity(
                 replace(newest, limited_until=until) if until > (newest.limited_until or 0) else newest
             )
     found: list[_planner.Capacity] = []
+    # One Google account serves the whole factory (the account lease allows one process at a time), so
+    # Gemini is one entry on the first free slot however many slots exist. It has no quota window: only a
+    # recorded 429 (`limited_until`) makes it unavailable, so there is no reserve.
+    # A live Gemini run holds the account (a second start dies on the lease): none is offered meanwhile.
+    gemini = _factory_policy.has_gemini(profile) and not is_gemini_busy(live)
     for slot in free:
         claude = _factory_meters.match_claude_meter(profile, slot, readings, meters)
         found.append(
@@ -61,6 +82,11 @@ def free_capacity(
             found.append(
                 _planner.Capacity("codex", codex_secret, codex, slot.task, reserves.get("codex", 0.0))
             )
+        if gemini:
+            found.append(
+                _planner.Capacity("gemini", profile.gemini_account, readings.get("gemini"), slot.task)
+            )
+            gemini = False
     return found
 
 
@@ -148,5 +174,7 @@ def read_facts(profile: Profile) -> _planner.Facts:
         active_runs=(*facts.active_runs, *live_children(profile)),
         loop_enabled=profile.loop.enabled,
         loop_killed=profile.loop.enabled and _loop.killed(profile, app),
+        gemini_busy=_factory_policy.has_gemini(profile) and is_gemini_busy(live),
+        gemini_account=profile.gemini_account,
         author_engine=profile.policy.get("COORDINATOR_ENGINE", "").strip().lower() or "claude",
     )

@@ -682,7 +682,8 @@ def test_every_package_module_loads_with_the_agent():
     # `_bootstrap*` is the setup command (ops/bootstrap.py) run from an engine checkout on a person's machine.
     # `_seal_launch` is `_factory`'s (the slot env's `include`); `_seal_report` is the operator's report tool.
     # `_grant_page` is `_factory_mcp`'s (the factory side); `_grants_cli` is the `credential-grant` command,
-    # run by name in the session, so it is in the slot env's `include` too.
+    # run by name in the session, so it is in the slot env's `include` too, as is `gemini_lease`, the
+    # `gemini-lease` command of a slot where Gemini is deployed.
     # `_image_user` is the deploy children's root-image check, run from the engine checkout that deploys.
     # `_deploy_reads` is the deployer's (what a direction commit must touch to deploy); `_code_closure` is
     # the factory deploy child's (factory-mcp's code digest).
@@ -698,7 +699,7 @@ def test_every_package_module_loads_with_the_agent():
         "_factory_status,_factory_usage,_grant_page,_grants_cli,_image_user,_isolation_canary,_lane_admission,_lane_claims,_lane_controller,_lane_dynamic_remote,"
         "_lane_launcher,_lane_permit,_lane_recovery,_lane_remote,_lane_report,_lane_script,_lane_snapshot,_loop,_loop_flow,"
         "_mcp_budget,_mcp_redact,_oss_follow,_planner,_planner_facts,_planner_runtime,_promote,_reconcile,_seal_launch,_seal_report,_slow_lane,_state_bucket,_state_volume,_tick_guard,"
-        "_timefmt,_webhook,voice"
+        "_timefmt,_webhook,gemini_lease,voice"
     )
 
 

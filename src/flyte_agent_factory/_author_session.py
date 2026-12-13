@@ -4,11 +4,78 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol, cast
 
 from ._bridge import _write_atomic
+
+
+def _write_durable(path: Path, payload: Any) -> None:
+    # The shared atomic writer prevents torn JSON, but does not persist a rename across a crash.
+    _write_atomic(path, payload)
+    with path.open("rb") as handle:
+        os.fsync(handle.fileno())
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def recover_handoff_queue(pending_file: Path) -> None:
+    # The journal brackets the queue replacement, so either side of a crash is recognizable
+    # even when later messages have the same text as the batch.
+    owner_file = pending_file.parent / "author-conversation.json"
+    try:
+        owner = json.loads(owner_file.read_text())
+    except FileNotFoundError:
+        return
+    except (ValueError, UnicodeError) as exc:
+        raise RuntimeError("Invalid author handoff record; inspect it before restarting") from exc
+    if not isinstance(owner, dict):
+        raise RuntimeError("Invalid author handoff record; inspect it before restarting")
+    transition = owner.get("handoff_queue_transition")
+    if transition is None:
+        return
+    if not isinstance(transition, dict):
+        raise RuntimeError("Invalid author handoff queue transition")
+    before, after = transition.get("before"), transition.get("after")
+    delivery = transition.get("delivery")
+    if (
+        not isinstance(before, list)
+        or not isinstance(after, list)
+        or not all(isinstance(item, str) for item in before + after)
+        or delivery not in ("accepted", "pending")
+    ):
+        raise RuntimeError("Invalid author handoff queue transition")
+    try:
+        pending = json.loads(pending_file.read_text())
+    except FileNotFoundError:
+        pending = []
+    if pending == before:
+        _write_durable(pending_file, after)
+    elif pending != after:
+        raise RuntimeError("Invalid author handoff queue transition")
+    owner["handoff_delivery"] = delivery
+    batch = owner.get("handoff_pending")
+    batch_id = owner.get("handoff_batch_id")
+    # Retain proof of this batch's removal after the transition journal is cleared;
+    # later queue entries may have identical text.
+    if (
+        delivery == "accepted"
+        and isinstance(batch_id, str)
+        and batch_id
+        and isinstance(batch, list)
+        and batch
+        and before == batch + after
+    ):
+        owner["handoff_queue_removed"] = batch_id
+    else:
+        owner.pop("handoff_queue_removed", None)
+    del owner["handoff_queue_transition"]
+    _write_durable(owner_file, owner)
 
 
 class AuthorProcess(Protocol):
@@ -16,6 +83,13 @@ class AuthorProcess(Protocol):
     def returncode(self) -> int | None: ...
     async def submit(self, text: str, *, label: str = "") -> bool: ...
     async def stop(self, *, grace: float = 20.0) -> None: ...
+
+
+class ProcessLifecycle(Protocol):
+    async def preserve_interrupted(self, session: Any, interrupted: str) -> None: ...
+    async def send(self, process: Any, text: str, *, label: str = "") -> bool: ...
+    async def resume(self, process: Any, text: str, *, label: str = "") -> bool: ...
+    async def stop(self, process: Any, *, grace: float | None = None) -> None: ...
 
 
 class AuthorSession:
@@ -37,8 +111,11 @@ class AuthorSession:
     #: Set by a `resume on <engine>` direction while paused: the supervisor re-routes at once.
     reroute_requested: bool
 
-    def __init__(self, current: AuthorProcess, pending_file: Path) -> None:
+    def __init__(
+        self, current: AuthorProcess, pending_file: Path, *, adapter: ProcessLifecycle | None = None
+    ) -> None:
         self.current = current
+        self.adapter = adapter
         self._pending_file = pending_file
         self._paused = False
         self._switching = False
@@ -47,6 +124,7 @@ class AuthorSession:
             str
         ] = []  # what the last resume took out of `pending`, until it is known to be accepted
         self._lock = asyncio.Lock()
+        recover_handoff_queue(self._pending_file)
         try:
             self.pending: list[str] = json.loads(pending_file.read_text())
         except FileNotFoundError:
@@ -56,9 +134,17 @@ class AuthorSession:
     def __getattr__(self, name: str) -> Any:
         return getattr(self.current, name)
 
+    @property
+    def _submitted_since_limit(self) -> bool:
+        return bool(cast(Any, self.current)._submitted_since_limit)
+
+    @_submitted_since_limit.setter
+    def _submitted_since_limit(self, value: bool) -> None:
+        cast(Any, self.current)._submitted_since_limit = value
+
     def _save(self) -> None:
         self._pending_file.parent.mkdir(parents=True, exist_ok=True)
-        _write_atomic(self._pending_file, self.pending)
+        _write_durable(self._pending_file, self.pending)
 
     def pause(self) -> None:
         self._paused = True
@@ -73,9 +159,29 @@ class AuthorSession:
         # A resume the engine refused never delivered what it drained; put it back ahead of anything
         # queued since. Clearing `_drained` makes a second call a no-op.
         if self._drained:
+            owner_file = self._pending_file.parent / "author-conversation.json"
+            try:
+                owner = json.loads(owner_file.read_text())
+            except FileNotFoundError:
+                owner = {}
+            if owner.get("handoff_delivery") == "accepted" and owner.get("handoff_pending") == self._drained:
+                owner["handoff_queue_transition"] = {
+                    "before": self.pending,
+                    "after": [*self._drained, *self.pending],
+                    "delivery": "pending",
+                }
+                _write_durable(owner_file, owner)
+                recover_handoff_queue(self._pending_file)
+                self.pending = json.loads(self._pending_file.read_text())
+                self._drained = []
+                return
             self.pending[:0] = self._drained
+            try:
+                self._save()
+            except BaseException:
+                del self.pending[: len(self._drained)]
+                raise
             self._drained = []
-            self._save()
 
     async def submit(self, text: str, *, label: str = "") -> bool:
         """Return whether the message was taken: sent on, or queued in `author-pending.json`."""
@@ -86,18 +192,28 @@ class AuthorSession:
                 self.pending.append(text)
                 self._save()
                 return True
+            if self.adapter is not None:
+                return await self.adapter.send(self.current, text, label=label)
             return await self.current.submit(text, label=label)
 
     async def replace(self, current: AuthorProcess, handoff: str) -> None:
         async with self._lock:
             self._switching = True
             try:
-                await self.current.stop()
+                await self.stop()
                 self.current = current
                 self._resumed_hit = None
                 self._drained = []
                 messages = self._join_pending()
-                await current.submit("\n\n".join([handoff, messages]))
+                message = "\n\n".join([handoff, messages])
+                taken = (
+                    await self.adapter.send(current, message)
+                    if self.adapter is not None
+                    else await current.submit(message)
+                )
+                if not taken:
+                    self._paused = True
+                    return
                 self.pending.clear()
                 self._save()
                 self._paused = False
@@ -119,22 +235,59 @@ class AuthorSession:
             messages = f"Queued messages (read the full file): {artifact.name}\n\n{messages[:16000]}"
         return messages
 
-    async def resume(self, text: str, *, label: str = "") -> None:
+    async def resume(
+        self,
+        text: str,
+        *,
+        label: str = "",
+        before_send: Callable[[list[str], str], tuple[list[str], str]] | None = None,
+        after_send: Callable[[bool], None] | None = None,
+    ) -> None:
         async with self._lock:
             self._resumed_hit = getattr(self.current, "limit_hit_at", None)
-            await self.current.submit("\n\n".join([text, self._join_pending()]), label=label)
-            self._drained = list(self.pending)
-            self.pending.clear()
-            self._save()
+            message = "\n\n".join([text, self._join_pending()])
+            batch = list(self.pending)
+            if before_send is not None:
+                batch, message = before_send(batch, message)
+            taken = (
+                await self.adapter.resume(self.current, message, label=label)
+                if self.adapter is not None
+                else await self.current.submit(message, label=label)
+            )
+            if after_send is not None:
+                after_send(taken)
+            if not taken:
+                self._paused = True
+                return
+            self._drained = batch
+            owner_file = self._pending_file.parent / "author-conversation.json"
+            if before_send is not None and owner_file.exists():
+                recover_handoff_queue(self._pending_file)
+                self.pending = json.loads(self._pending_file.read_text())
+            else:
+                del self.pending[: len(batch)]
+                self._save()
             self._paused = False
 
     async def stop(self, **kwargs: float) -> None:
-        await self.current.stop(**kwargs)
+        if self.adapter is not None:
+            await self.adapter.stop(self.current, **kwargs)
+        else:
+            await self.current.stop(**kwargs)
 
     async def wait_for_exit(self) -> int:
         # Codex is normally idle between turns. Both process types expose a returncode only
         # when the supervisor should end the project, so polling also survives a replacement.
         while True:
-            if not self._switching and self.current.returncode is not None:
+            if not self._switching and not getattr(self.current, "coordinator_refusal", None):
+                check_reader = getattr(self.current, "check_reader", None)
+                if check_reader is not None:
+                    check_reader()
+            if (
+                not self._switching
+                and not getattr(self.current, "coordinator_refusal", None)
+                and not getattr(self.current, "coordinator_turn_pending", False)
+                and self.current.returncode is not None
+            ):
                 return self.current.returncode
             await asyncio.sleep(0.1)

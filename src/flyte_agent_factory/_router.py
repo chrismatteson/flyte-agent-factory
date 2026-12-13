@@ -1,4 +1,4 @@
-"""Engine router: which engine (Claude or Codex) takes a call.
+"""Engine router: which engine takes a call.
 
 Pure: no I/O, no clock, no environment. The caller reads the meters (`_meter`), passes them
 in with the time, and acts on the `Decision`. There is no LLM here and no reserve.
@@ -58,6 +58,12 @@ class RouterDeferred(RuntimeError):
         self.probe_at = probe_at
 
 
+#: Gemini has no official headless quota window to read: the only evidence is a refusal that was seen.
+GEMINI_NO_QUOTA_NOTE = (
+    "No official headless Gemini quota meter is known; a 429 is a past observation, not a current window."
+)
+
+
 @dataclass(frozen=True)
 class Candidate:
     """One engine as the meters see it at decision time."""
@@ -85,6 +91,8 @@ class Candidate:
         if self.state == "unavailable":
             return f"{self.engine} not configured"
         if self.state == "unknown":
+            if self.engine == "gemini":
+                return "gemini has no official headless quota window; only a 429 limits it"
             return f"{self.engine} meter unavailable"
         if self.state == "probe":
             return f"{self.engine} limit due a re-check"
@@ -250,14 +258,18 @@ def route(
 ) -> Decision:
     """Pick the engine for one call.
 
-    `available` is the engines with a login configured, in profile order. `preferred` is the
+    `available` is the engines with a login configured, in profile order; Gemini stays in it only for
+    a call whose `pin` is Gemini. `preferred` is the
     caller's static choice (ties and no-meter fallback); `pin` is an explicit pin from policy
     or the caller. `hard_pin` waits for that engine instead of moving. `builders` is the engines
     that wrote the work, given only for a QA judge.
     `exclude` is engines that just refused this call: they are out whatever their meter says,
     which is how a retry asks again without calling an engine it knows cannot answer.
     """
-    candidates = tuple(_candidate(e, meters.get(e), e in available, now) for e in ("claude", "codex"))
+    # Gemini is never a default or an exhaustion fallback: only a call pinned to it may use the account.
+    available = [e for e in available if e != "gemini" or pin == "gemini"]
+    engines = tuple(dict.fromkeys(("claude", "codex", *available)))
+    candidates = tuple(_candidate(e, meters.get(e), e in available, now) for e in engines)
     # Profile order, not alphabetical: `available` says which engine comes first.
     order = {e: i for i, e in enumerate(available)}
     refused = tuple(e for e in exclude if e in order)
@@ -315,8 +327,12 @@ def route(
         notes = [n for n in notes if not n.endswith(" exhausted")]
         if refused:
             notes.extend(f"{e} exhausted" for e in order if e not in refused)
+        elif len(order) == 1:
+            notes.append(f"{next(iter(order))} exhausted")
+        elif len(order) == 2:
+            notes.append("both engines exhausted")
         else:
-            notes.append("both engines exhausted" if len(order) > 1 else f"{next(iter(order))} exhausted")
+            notes.append("all engines exhausted")
         probes = [c.probe_at for c in candidates if c.engine in order and c.probe_at is not None]
         return decide(
             None,
@@ -350,7 +366,7 @@ def route(
     if not any(c.state in ("usable", "probe") for c in usable):
         # Nothing measured: the choice is the policy's alone, which it is anyway unless there is a tie.
         return _best(decide, usable, preferred, order, [*notes, "meters unavailable, static choice"])
-    if len(usable) == 1:
+    if len(usable) == 1 and usable[0].state == "usable":
         notes.append(f"only {usable[0].engine} has headroom")
     return _best(decide, usable, preferred, order, notes)
 
@@ -409,8 +425,13 @@ class Paused:
 _FIX = {
     "claude": "replace CLAUDE_CODE_OAUTH_TOKEN",
     "codex": "replace the [secrets] codex_token secret",
+    "gemini": "check the [gemini.credential] Secret and the account's safety state",
 }
-_ADD = {"claude": "add the [secrets] claude_token secret", "codex": "add the [secrets] codex_token secret"}
+_ADD = {
+    "claude": "add the [secrets] claude_token secret",
+    "codex": "add the [secrets] codex_token secret",
+    "gemini": "add [gemini] account and [gemini.credential] to the profile",
+}
 
 
 def _reset_text(at: float) -> str:
@@ -482,12 +503,12 @@ def paused(
 def _unblock(c: Candidate, pin: str, cands: Mapping[str, Candidate], pin_fix: str) -> str:
     """One engine's line of the human-needed text: why it is out and what would unblock it."""
     if c.state == "unavailable":
-        fix = f"no credential -- {_ADD[c.engine]}"
+        fix = f"no credential -- {_ADD.get(c.engine, 'configure its credential')}"
         if c.engine == pin and any(o.state != "unavailable" for e, o in cands.items() if e != pin):
             fix += f", or {pin_fix} to use the other engine"
         return f"{c.engine}: {fix}"
     if c.state == "exhausted" and c.error:
-        return f"{c.engine}: login rejected ({c.error}) -- {_FIX[c.engine]}"
+        return f"{c.engine}: login rejected ({c.error}) -- {_FIX.get(c.engine, 'replace its credential')}"
     if pin and c.engine != pin:
         return f"{c.engine}: not used, pinned to {pin} -- {pin_fix} to use it"
     return f"{c.engine}: {c.describe()}"

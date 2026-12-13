@@ -316,7 +316,7 @@ def test_forty_items_against_fifty_thousand_tracked_paths_is_fast(monkeypatch):
 
 
 def test_unusable_engine_slot_is_skipped_and_recorded():
-    capacity = (p.Capacity("gemini", "g"), p.Capacity("claude", "c"))
+    capacity = (p.Capacity("grok", "g"), p.Capacity("claude", "c"))
     result = p.plan(replace(facts(item(1, ["a"]), item(2, ["b"])), capacity=capacity))
     assert launched(result) == [1]
     assert result.waiting[0].reason.code == "no_capacity"

@@ -303,7 +303,7 @@ ADMITTED_KEY = "AGENT_FACTORY_ADMITTED_ENGINE"
 NOTE_KEY = "AGENT_FACTORY_ADMISSION_NOTE"
 
 #: Engines supported by the project author runners.
-AUTHOR_ENGINES = ("claude", "codex")
+AUTHOR_ENGINES = ("claude", "codex", "gemini")
 
 
 def _loop_may_launch(profile: Profile, app: _github.GithubApp, slot: str, *, log_name: str) -> bool:
@@ -462,6 +462,12 @@ def execute(
                 "factory-work": identity,
                 _factory_base.LABEL_PROJECT: name,
                 _factory_base.LABEL_GEN: str(gen),
+                # Read back by `_planner_facts.free_capacity`: a live run on Gemini holds its one account.
+                **(
+                    {_factory_base.LABEL_ENGINE: "gemini"}
+                    if "gemini" in (launch.engine, policy.get(PIN_KEY))
+                    else {}
+                ),
                 **({"factory-issue": _issues.issue_label(issue)} if issue else {}),
             },
         )

@@ -45,8 +45,8 @@ def slot_meters(slots: Sequence[str]) -> dict[str, list[_meter.Meter]]:
 def clear_limit(engine: str) -> dict[str, str]:
     """Publish a person's reset of `engine`'s usage limit to every pod (`_limit_share`)."""
     engine = engine.strip().lower()  # `/clear-limit` ignores case too
-    if engine not in ("claude", "codex"):
-        raise ValueError(f"unknown engine {engine!r}; the engines are claude, codex")
+    if engine not in ("claude", "codex", "gemini"):
+        raise ValueError(f"unknown engine {engine!r}; the engines are claude, codex, gemini")
     if not _limit_share.LimitShare().clear_engine(engine):
         return {
             "engine": engine,
@@ -203,6 +203,9 @@ def _engine_meters(
         meters["codex"] = cached.get(codex) or next(
             (m for m in reports.get(binding.task, []) if m.account == codex), None
         )
+    if _factory_base.PROFILE.gemini_account and _factory_base.PROFILE.gemini_target:
+        # No official quota window exists: None until a 429 is noted (`_router.GEMINI_NO_QUOTA_NOTE`).
+        meters["gemini"] = cached.get("gemini")
     return meters
 
 
