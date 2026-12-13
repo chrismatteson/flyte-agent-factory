@@ -139,6 +139,45 @@ def test_podman_probe_is_guarded_and_runs_on_the_slot_image():
     assert "podman build" in source and "podman run" in source
 
 
+def test_antigravity_install_is_opt_in_and_checks_the_archive(tmp_path):
+    import hashlib
+    import os
+    import subprocess
+    import tarfile
+
+    binary = tmp_path / "antigravity"
+    binary.write_text('#!/bin/sh\n[ "$1" = "--version" ] && echo "agy stub"\n')
+    binary.chmod(0o755)
+    archive = tmp_path / "release.tgz"
+    with tarfile.open(archive, "w:gz") as tar:
+        tar.add(binary, arcname="antigravity")
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    curl = fake_bin / "curl"
+    curl.write_text(f'#!/bin/sh\ncp "{archive}" "$3"\n')
+    curl.chmod(0o755)
+
+    image = _images.with_antigravity(_images.agent_image())
+    commands = _layer_values(image, "commands")
+    command = next(c for c in commands if "agy_cli_linux_x64.tar.gz" in c)
+    assert _images.ANTIGRAVITY_VERSION in command
+    assert _images.ANTIGRAVITY_SHA256 in command
+    assert not any("agy_cli_linux_x64.tar.gz" in c for c in _layer_values(_images.agent_image(), "commands"))
+    assert not any(
+        "agy_cli_linux_x64.tar.gz" in c for c in _layer_values(_images.browser_image(), "commands")
+    )
+
+    command = command.replace(_images.ANTIGRAVITY_SHA256, digest)
+    command = command.replace("/tmp/antigravity.tgz", str(tmp_path / "download.tgz"))
+    command = command.replace("/opt/antigravity", str(tmp_path / "installed"))
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    result = subprocess.run(command, shell=True, env=env, capture_output=True, text=True, check=True)
+    assert "agy stub" in result.stdout
+    command = command.replace(digest, "0" * 64)
+    assert subprocess.run(command, shell=True, env=env, capture_output=True).returncode != 0
+
+
 def test_claude_cli_uses_reviewed_stable_release():
     assert _images.CLAUDE_VERSION == "2.1.326"
 

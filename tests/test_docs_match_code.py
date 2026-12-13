@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from flyte_agent_factory import _factory_mcp, _names, _policy, _review
+from flyte_agent_factory import _factory_mcp, _names, _policy, _profile_policy, _queue, _review, _seal_record
 from flyte_agent_factory._roles import ROLE_ALIASES
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -230,3 +230,40 @@ def test_relative_links_resolve(page):
         elif anchor and resolved.suffix == ".md" and anchor not in _anchors(resolved):
             problems.append(f"{target}: no heading with that anchor")
     assert not problems, f"{page.name} has broken links:\n" + "\n".join(problems)
+
+
+def _engines_in(text: str) -> set[str]:
+    """Return the engine names among the code spans of `text` (`claude`, `codex`, `gemini`)."""
+    return {name for name in _CODE_SPAN.findall(text) if name in ("claude", "codex", "gemini")}
+
+
+def test_the_documented_engine_lists_match_the_code():
+    """docs/engines.md names the engines the profile accepts and the registries Gemini is left out of."""
+    text = " ".join(_prose(ROOT / "docs" / "engines.md").split())
+    accepted = re.search(r"`\[concurrency\] per_engine` accepts ([^(]*)\(`_profile_policy\.ENGINES`\)", text)
+    assert accepted, "docs/engines.md no longer says what `_profile_policy.ENGINES` holds"
+    assert _engines_in(accepted.group(1)) == set(_profile_policy.ENGINES)
+
+    reserves = re.search(r"`RESERVE_ACCOUNTS` \(`_queue\.py`\) is ([^;.]*) only", text)
+    assert reserves, "docs/engines.md no longer says what `_queue.RESERVE_ACCOUNTS` holds"
+    assert _engines_in(reserves.group(1)) == set(_queue.RESERVE_ACCOUNTS)
+
+    # "Four things are not built for Gemini": the registries it is left out of are the others' list.
+    left_out = set(_profile_policy.ENGINES) - {"gemini"}
+    assert set(_seal_record.ENGINES) == left_out == set(_queue.RESERVE_ACCOUNTS)
+    assert "`_seal_record`, `_seal_audit`) and `_bootstrap --engine` leave Gemini out" in text
+
+
+@pytest.mark.parametrize(
+    "page",
+    [ROOT / "docs" / "gemini-cli-flags.md", ROOT / "docs" / "engines.md", ROOT / "profiles" / "README.md"],
+    ids=lambda page: page.name,
+)
+def test_each_gemini_thinking_page_says_which_effort_spelling_is_extra_high(page):
+    """Each page listing the efforts says which agy spelling carries the owner's "Extra High"."""
+    text = page.read_text()
+    assert "Extra High" in text, f"{page.name} never says which agy --effort spelling is Extra High"
+    at = text.index("Extra High")
+    window = text[max(0, at - 400) : at + 400]
+    assert "xhigh" in _policy.GEMINI_THINKING
+    assert "xhigh" in window, window

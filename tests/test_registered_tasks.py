@@ -49,7 +49,11 @@ EXPECTED = {
     "factory-issues": ["factory-issues.process", "factory-issues.wake_loop"],
     "factory-loop": ["factory-loop.generate_backlog", "factory-loop.loop_run"],
     "factory-reconcile": ["factory-reconcile.reconcile"],
-    "factory-setup": ["factory-setup.codex_bootstrap_login", "factory-setup.gcp_bootstrap"],
+    "factory-setup": [
+        "factory-setup.codex_bootstrap_login",
+        "factory-setup.gcp_bootstrap",
+        "factory-setup.gemini_bootstrap_login",
+    ],
     "gardening-scan": ["gardening-scan.list_targets", "gardening-scan.scan_target"],
     "test-lanes": ["test-lane"],
     "test-lanes-on-demand": ["test-lane-on-demand"],
@@ -72,5 +76,11 @@ def test_the_package_registers_exactly_these_tasks():
 
 
 def test_only_the_codex_bootstrap_login_task_is_back():
+    # The Gemini sign-in (#124) is the one login task added since; any other would be a regression.
     names = {task for tasks in _registered().values() for task in tasks}
-    assert {name for name in names if "bootstrap_login" in name} == {"factory-setup.codex_bootstrap_login"}
+    logins = {name for name in names if "bootstrap_login" in name} - {"factory-setup.gemini_bootstrap_login"}
+    assert logins == {"factory-setup.codex_bootstrap_login"}
+
+
+def test_the_gemini_bootstrap_login_task_is_registered_in_setup():
+    assert "factory-setup.gemini_bootstrap_login" in _registered()["factory-setup"]

@@ -47,6 +47,8 @@ import flyte.sandbox
 import httpx
 from flyte.io import Dir
 
+# Gemini's modules are reached through `_engine` or lazily (`_gemini_worker`); import them for the bundle.
+from flyte_agent_factory import _account_safety as _account_safety
 from flyte_agent_factory import (
     _auth,
     _author,
@@ -54,12 +56,13 @@ from flyte_agent_factory import (
     _browser_exit_node,
     _checkpoint,
     _codex_login,
-    _context_guard,
     _demo_checks,
     _done_ingress,
     _done_journal,
+    _engine,
     _gates,
     _gcp,
+    _gemini_login,
     _git,
     _github,
     _grants_supervisor,
@@ -98,10 +101,22 @@ from flyte_agent_factory import (
     _usage,
     _workspace_repair,
 )
+from flyte_agent_factory import _gemini as _gemini
+from flyte_agent_factory import _gemini_coordinator as _gemini_coordinator
+from flyte_agent_factory import _gemini_credentials as _gemini_credentials
+from flyte_agent_factory import _gemini_refusal as _gemini_refusal
+from flyte_agent_factory import _gemini_runtime as _gemini_runtime
+from flyte_agent_factory import _gemini_secret as _gemini_secret
+from flyte_agent_factory import _gemini_worker as _gemini_worker
+from flyte_agent_factory import _secret_account_lease as _secret_account_lease
+from flyte_agent_factory import _secret_credentials as _secret_credentials
+from flyte_agent_factory import _secret_operation_journal as _secret_operation_journal
 from flyte_agent_factory._auth import (
     assert_claude_available,
     mark_trusted,
-    write_settings,
+)
+from flyte_agent_factory._auth import (
+    write_settings as write_settings,
 )
 from flyte_agent_factory._author_session import AuthorProcess, AuthorSession
 from flyte_agent_factory._bridge import (
@@ -122,7 +137,7 @@ from flyte_agent_factory._delegation import (
     usable_repo,
 )
 from flyte_agent_factory._errors import REMOTE_ERRORS
-from flyte_agent_factory._images import VOICE_PACKAGES, agent_image
+from flyte_agent_factory._images import VOICE_PACKAGES, agent_image, with_antigravity
 from flyte_agent_factory.child import write_context
 
 # Kept for ops/model_eval, which grades prompts with the verdict pattern; the review loop owns it now.
@@ -162,6 +177,27 @@ def _codex_token_secret_env() -> dict[str, str]:
         if _session_config.CODEX_TOKEN_SECRET
         else {}
     )
+
+
+def _gemini_env() -> dict[str, str]:
+    """Return the `[gemini]` account and credential Secret for pods; {} unless the deploy configured both."""
+    if not _session_config._gemini_deployed():
+        return {}
+    return {
+        name: _names.getenv(name)
+        for name in (_session_config.GEMINI_ACCOUNT_ENV, _session_config.GEMINI_SECRET_ENV)
+    }
+
+
+def _with_gemini(image: flyte.Image) -> flyte.Image:
+    """Add the Antigravity CLI and the Kubernetes client to `image` when the deploy configured Gemini.
+
+    The credential is a Kubernetes Secret read through the API (`_gemini_secret`), not a mounted Flyte secret,
+    so there is nothing to add to `secrets=`; the pod's service account needs get and patch on it.
+    """
+    if not _session_config._gemini_deployed():
+        return image
+    return with_antigravity(image.with_pip_packages("kubernetes>=31.0.0"))
 
 
 def _credentials_secret() -> list[flyte.Secret]:
@@ -228,12 +264,13 @@ _session_secrets, _session_env_vars = _union_identity.pod_for(_session_config._P
 env = flyte.TaskEnvironment(
     name=_ENV_NAME,
     **_state_pod.environment_kwargs(_session_config._PROFILE, "factory"),
-    # Modules reached lazily (`_factory` and its deps; the `credential-grant` command) must ship explicitly.
+    # Modules reached lazily (`_factory` and its deps; the `credential-grant` and `gemini-lease` commands)
+    # must ship explicitly.
     include=_session_config.SLOT_INCLUDE,
     # The voice stack rides along with the browser: a session asked to narrate
     # cannot usefully install 3GB of wheels mid-recording, and a browser-less
     # project has nothing to record anyway.
-    image=(
+    image=_with_gemini(
         agent_image(
             browser=True, tailscale=bool(_browser_exit_node.settings()["tailscale_secret"])
         ).with_pip_packages(*VOICE_PACKAGES)
@@ -255,6 +292,11 @@ env = flyte.TaskEnvironment(
     # Unpacked into a fresh list so it takes `TaskEnvironment`'s `list[str | Secret]` (lists are invariant).
     secrets=[
         *_secrets(),
+        *(
+            [flyte.Secret(key=_PROFILE_SLOT.gemini_login, as_env_var="AGENT_FACTORY_GEMINI_LOGIN")]
+            if _PROFILE_SLOT and _PROFILE_SLOT.gemini_login
+            else []
+        ),
         *_project_secrets,
         # Every slot carries every identity's token, for the supervisor only (`_secret_env.session_env`).
         *(
@@ -276,6 +318,7 @@ env = flyte.TaskEnvironment(
         # A sub-agent launched from the pod must be the one deployed beside this environment.
         "AGENT_FACTORY_SUBAGENT_ENV_NAME": _SUBAGENT_ENV_NAME,
         **_codex_token_secret_env(),
+        **_gemini_env(),
         # Which mounted deploy key belongs to which repo (`_profile.Profile.deploy_env`);
         # `_git.install_deploy_key` reads it in the pod.
         **{k: v for k, v in os.environ.items() if k == _git.REPO_KEYS_ENV_VAR and v},
@@ -298,7 +341,11 @@ env._declaring_file = os.path.abspath(__file__)
 # and no volume -- they do not touch a project's state.
 setup_env = flyte.TaskEnvironment(
     name="factory-setup",
-    image=agent_image(),
+    image=(
+        with_antigravity(agent_image())
+        if _session_config._PROFILE and _session_config._PROFILE.gemini_account
+        else agent_image()
+    ),
     resources=_resources.for_component(_session_config._PROFILE, "setup").to_flyte(),
     secrets=[*_project_secrets],
     env_vars={"PYTHONUNBUFFERED": "1", **_project_env, **_profile.pod_env()},
@@ -310,7 +357,7 @@ setup_env = flyte.TaskEnvironment(
 # arrives as a typed input and leaves as a typed output.
 subagent_env = flyte.TaskEnvironment(
     name=_SUBAGENT_ENV_NAME,
-    image=agent_image(),
+    image=_with_gemini(agent_image()),
     resources=_resources.for_component(_session_config._PROFILE, "subagent").to_flyte(),
     secrets=[*_credentials_secret(), *_session_secrets],  # see `env` above: typed as `list[str | Secret]`
     env_vars={
@@ -321,6 +368,10 @@ subagent_env = flyte.TaskEnvironment(
         "AGENT_FACTORY_CHOSEN_AUTHOR_ENGINE": _names.getenv("AGENT_FACTORY_CHOSEN_AUTHOR_ENGINE", "claude"),
         **_token_secret_env(),
         **_codex_token_secret_env(),
+        **_gemini_env(),
+        # TODO(codex-everywhere): a Gemini worker keeps its account safety state and journal in the state
+        # store, which needs the profile in the pod; Codex workers need none.
+        **(_profile.pod_env() if _session_config._gemini_deployed() else {}),
     },
     # Spot by default: a swarm is the bulk of the compute, it is discounted, and spot is a separate pool from
     # the on-demand nodes this cluster has exhausted -- so it is both cheaper and likelier to be placed. A
@@ -502,7 +553,15 @@ async def project(
     os.environ["AGENT_FACTORY_CHOSEN_AUTHOR_ENGINE"] = author_engine
     if previous_owner := _author._record_author_choice(author_engine, state.resumed, timeline):
         await _author._queue_resume_handoff(previous_owner, author_engine, brief, timeline)
+    owner_file = _session_config.STATE_ROOT / "author-conversation.json"
+    reconciled_handoff = (
+        state.resumed
+        and owner_file.is_file()
+        and json.loads(owner_file.read_text()).get("handoff_reconciled") is True
+    )
     _seal_session.end()  # the seal of an earlier project run by this process
+    if author_engine == "gemini":
+        browser = _gemini_coordinator.turn_browser_off(browser, timeline)
     if seal:
         browser = False  # a browser is a way out
         _seal_session.begin(seal, author_engine, _session_setup._push_token_path())
@@ -519,6 +578,16 @@ async def project(
         _author._prepare_codex_home()  # fails here, before any workspace work, when the token is missing
         if not state.resumed:
             _author._CODEX_THREAD_FILE.unlink(missing_ok=True)
+    elif author_engine == "gemini":
+        setting = _policy.resolve_gemini("author")
+        model = (
+            explicit_model
+            if explicit_model and not _policy.is_claude_model(explicit_model)
+            else setting.model
+        )
+        effort = explicit_effort if explicit_effort in _policy.GEMINI_THINKING else setting.effort
+        timeline.header("engine", "gemini")
+        timeline.header("model", f"{model or 'gemini default'} ({effort or 'default effort'})")
     else:
         assert_claude_available()
         if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():
@@ -587,11 +656,7 @@ async def project(
 
     delegation_available = usable_repo(_session_config.WORKSPACE)
     _session_setup._write_managed_block(
-        # Codex reads `$CODEX_HOME/AGENTS.md` as its own standing instructions; a managed block in the
-        # workspace's AGENTS.md would show up in the project's diff.
-        _session_config.WORKSPACE / "CLAUDE.md"
-        if author_engine == "claude"
-        else _session_config.CODEX_HOME_DIR / "AGENTS.md",
+        _gemini_coordinator.choose_memory_file(author_engine),
         _instructions._project_memory(
             browser,
             console_token=console_token,
@@ -603,15 +668,15 @@ async def project(
             default_branch=_session_setup._default_branch,
             branch_problem=_session_setup._branch_sync_problem,
             engine=author_engine,
-            personal_browsers=gate.identities if gate else (),
+            personal_browsers=gate.identities if gate and author_engine != "gemini" else (),
             sealed=_session_config._seal,
         ),
     )
-    if author_engine == "codex":
+    if author_engine in ("codex", "gemini"):
         timeline.row(
             "ℹ️",
-            "codex coordinator: no .claude/agents sub-agent roles (use delegate), no PushNotification "
-            "(use ask-human), no /compact between rounds",
+            f"{author_engine} coordinator: no .claude/agents sub-agent roles (use delegate), no "
+            "PushNotification (use ask-human), no /compact between rounds",
         )
 
     ensure_dirs(BRIDGE_DIR)
@@ -631,11 +696,17 @@ async def project(
 
     # After a handoff this start is the new author taking over, not a fresh start that lost the work.
     taking_over = _author._takeover_row(author_engine)
+    candidates: list[list[str]] = []
     if author_engine == "codex":
         # The thread the checkpoint saved, if any. `_start_codex_author` reads the same file.
         resume = state.resumed and CodexAuthor.saved_thread(_author._CODEX_THREAD_FILE) is not None
         if state.resumed and not resume:
             timeline.row("ℹ️", taking_over or "restored state holds no Codex thread; starting fresh")
+    elif author_engine == "gemini":
+        resume = _author._resume_gemini_conversation(state.resumed)
+        _author._prepare_gemini_conversation(resume)
+        if state.resumed and not resume:
+            timeline.row("ℹ️", taking_over or "restored state holds no Gemini conversation; starting fresh")
     else:
         argv = _author._author_argv(project_name, mode, model, effort)
         if browser:
@@ -654,9 +725,13 @@ async def project(
             argv += ["--mcp-config", str(_session_config.WORKSPACE / ".mcp.json"), "--strict-mcp-config"]
         # Resume the conversation rather than starting a second one in the same
         # project -- but only when there is one, and with a plain start as fallback.
-        resume = state.resumed and _author.has_conversation(_session_config.CONFIG_DIR)
+        resume = _author._resume_claude_conversation(author_engine, state.resumed, _session_config.CONFIG_DIR)
         owner_file = _session_config.STATE_ROOT / "author-conversation.json"
-        if owner_file.is_file() and json.loads(owner_file.read_text()).get("fresh"):
+        if (
+            author_engine == "claude"
+            and owner_file.is_file()
+            and json.loads(owner_file.read_text()).get("fresh")
+        ):
             resume = False
             planned = json.loads(owner_file.read_text()).get("thread")
             if planned and any(
@@ -725,59 +800,65 @@ async def project(
     # Start the session before the other background tasks: they hold a reference to
     # `proc`, and `_start_session` may discard a process and start another.
     try:
-        if author_engine == "codex":
-            proc = _author._start_codex_author(timeline, model=model, effort=effort, extra_env=grant_env)
-        else:
-            starting = asyncio.ensure_future(
-                _author._start_session(
-                    candidates,
-                    env={
-                        **_session_setup._session_env(_session_setup._export_runtime_env()),
-                        **_context_guard.session_env(),
-                        **grant_env,
-                    },
-                    timeline=timeline,
-                )
-            )
-            stopper = asyncio.ensure_future(stop.wait())
+        while True:
             try:
-                await asyncio.wait({starting, stopper}, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                stopper.cancel()
-                if not starting.done():
-                    # Stopped while starting, or this task was cancelled: either way the start ends, and
-                    # `_start_session` stops the process it had begun on the way out.
-                    starting.cancel()
-                    await asyncio.gather(starting, return_exceptions=True)
-            if starting.cancelled():
-                proc = _author._NoSession()
-            else:
-                proc = starting.result()
+                proc = await _engine.start_author(
+                    author_engine,
+                    candidates=candidates,
+                    timeline=timeline,
+                    model=model,
+                    effort=effort,
+                    grant_env=grant_env,
+                    stop=stop,
+                )
+                break
+            except (_gemini.GeminiUnavailable, _secret_account_lease.LeaseError) as caught:
+                refusal = _gemini_coordinator.classify_refusal(caught, author_engine, timeline)
+                if refusal is None or refusal.outcome not in (
+                    _gemini_runtime.Outcome.DISABLED,
+                    _gemini_runtime.Outcome.BAD_CREDENTIAL,
+                    _gemini_runtime.Outcome.RATE_LIMITED,
+                    _gemini_runtime.Outcome.LEASE_LOST,
+                    _gemini_runtime.Outcome.ACCOUNT_BUSY,
+                ):
+                    raise
+                if not await _author._startup_refusal(refusal, state, timeline, stop):
+                    proc = _author._NoSession()
+                    break
+        owner_file = _session_config.STATE_ROOT / "author-conversation.json"
+        if not isinstance(proc, _author._NoSession) and owner_file.is_file():
+            owner = json.loads(owner_file.read_text())
+            if owner.pop("startup_destination", None) is not None:
+                _write_atomic(owner_file, owner)
     except BaseException:
         inbox.cancel()
         credentials.close()
         done_session.__exit__(*sys.exc_info())
         _seal_session.end()
         raise
-    if len(_usage._author_engines()) > 1:
+    if len(_usage._author_engines()) > 1 or (
+        state.resumed and (_session_config.STATE_ROOT / "author-pending.json").is_file()
+    ):
         if not state.resumed:
             (_session_config.STATE_ROOT / "author-pending.json").unlink(missing_ok=True)
             (_session_config.STATE_ROOT / "author-conversation.json").unlink(missing_ok=True)
         owner_file = _session_config.STATE_ROOT / "author-conversation.json"
         if not owner_file.is_file():
             _write_atomic(owner_file, {"engine": author_engine})
-        proc = AuthorSession(proc, _session_config.STATE_ROOT / "author-pending.json")
+        proc = AuthorSession(
+            proc, _session_config.STATE_ROOT / "author-pending.json", adapter=_engine.adapter(author_engine)
+        )
         saved_owner = json.loads(owner_file.read_text())
         _author._restore_refusal(proc, saved_owner)
         proc.on_limit = _author._author_handoff(proc, state, timeline, brief=brief)
-    timeline.proc = proc
+        timeline.proc = proc
+    else:
+        # Timeline consumers expect the concrete process, including its engine-specific type.
+        timeline.proc = proc
+        proc = _engine.CoordinatorProcess(proc, _engine.adapter(author_engine))
     session.set_result(proc)
     waiter = asyncio.create_task(
-        proc.wait_for_exit()
-        if isinstance(proc, AuthorSession)
-        else proc.wait()
-        if author_engine == "claude"
-        else _author._wait_for_codex_crash(proc),
+        (proc.wait_for_exit() if hasattr(proc, "wait_for_exit") else proc.wait()),
         name=author_engine,
     )
 
@@ -817,7 +898,7 @@ async def project(
                     proc,
                     timeline,
                     stop,
-                    kickoff="" if resume else kickoff,
+                    kickoff="" if resume or reconciled_handoff else kickoff,
                     workspace=_session_config.WORKSPACE,
                     brief=brief,
                     demo_package=demo_package,
@@ -909,7 +990,7 @@ async def project(
             pass  # the pump re-routes the saved refusal before delivering any pending work
         elif isinstance(proc, AuthorSession) and proc.pending:
             await _author._resume_author_pending(proc, author_engine)
-        elif not resume:
+        elif not resume and not reconciled_handoff:
             await proc.submit(kickoff, label="Project kickoff")
 
         stopper = asyncio.create_task(stop.wait(), name="stop")
@@ -1140,122 +1221,20 @@ async def subagent(
     # Each refusal excludes an engine, so this makes at most two CLI attempts.
     while True:
         try:
-            config_dir = sealed.config_dir("claude") if sealed else base / "claude"
-            bridge_dir = base / "bridge"
-
-            if engine == "codex":
-                summary = await _subagent_run._run_codex_session(
-                    work,
-                    base,
-                    bridge_dir,
-                    brief,
-                    sealed=sealed,
-                    role=role,
-                    model=model,
-                    effort=effort,
-                    answer_only=answer_only,
-                    verdict_followup=verdict_followup,
-                )
-                return await _subagent_run._subagent_result(
-                    summary, route_blob, routes=routes, refusals=refusals, unusable=unusable
-                ), await _seal_subagent.result_dir(sealed, work)
-
-            if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():
-                raise RuntimeError(
-                    "no Claude setup-token available for the sub-agent ([secrets] claude_token)"
-                )
-            jail = sealed.open("claude", config_dir) if sealed else None
-            write_settings(
-                config_dir, hold_dialogs=False, extra=_seal_subagent.claude_settings(jail) if jail else None
-            )
-            mark_trusted(config_dir, work)
-
-            _session_setup._exclude_harness(work)
-            (work / _session_config._BRIEF_FILE).parent.mkdir(parents=True, exist_ok=True)
-            (work / _session_config._BRIEF_FILE).write_text(brief.strip() + "\n")
-            _session_setup._write_managed_block(
-                work / "CLAUDE.md", _subagent_run._subagent_memory(answer_only=answer_only)
-            )
-            roles = _session_setup._seed_team(work)
-
-            # `ask-human` works here too, against this child action.
-            bridge = Bridge(ensure_dirs(bridge_dir))
-            _session_setup._install_bridge_commands()
-            bridge_task = asyncio.create_task(bridge.run(), name="subagent-bridge")
-
-            argv = [
-                "claude",
-                "-p",
-                (
-                    f"Read {_session_config._BRIEF_FILE} and carry it out. "
-                    "Your final message is your entire answer: "
-                    "nothing you write to files is kept, so put everything the brief asks for in it."
-                    if answer_only
-                    else f"Read {_session_config._BRIEF_FILE} and carry it out. "
-                    "Finish with a short report of what you did."
-                ),
-                "--output-format",
-                "stream-json",
-                "--verbose",
-                *_policy.argv(_policy.Setting(model, effort)),
-                "--max-turns",
-                str(max_turns),
-                # Nothing here can answer a permission prompt, and a stalled sub-agent
-                # burns its parent's wall clock. `ask-human` is the escape hatch.
-                "--permission-mode",
-                "bypassPermissions",
-            ]
-            if role:
-                if role not in roles:
-                    raise ValueError(f"unknown role {role!r}; available: {', '.join(sorted(roles))}")
-                argv += ["--agent", role]
-
-            env = {
-                **_session_setup._session_env(_session_setup._export_runtime_env()),
-                "CLAUDE_CONFIG_DIR": str(config_dir),
-                "AGENT_FACTORY_WORKSPACE": str(work),
-                "AGENT_FACTORY_BRIDGE_DIR": str(bridge_dir),
-                **(jail.env if jail else {}),
-            }
-
-            try:
-                # The setup-token goes in through a pipe: the sub-agent's Bash calls can print its env.
-                with _auth.token_fd(env, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()) as (
-                    child_env,
-                    pass_fds,
-                ):
-                    proc = await _unprivileged.spawn(
-                        "a Claude Code sub-agent",
-                        *(jail.wrap(argv) if jail else argv),
-                        cwd=str(work),
-                        env=child_env,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                        pass_fds=pass_fds,
-                    )
-                raw, err = await proc.communicate()
-                if sealed:
-                    sealed.exit_code = proc.returncode
-            finally:
-                bridge_task.cancel()
-                await asyncio.gather(bridge_task, return_exceptions=True)
-
-            summary = await _subagent_run._claude_summary(
-                raw,
-                err,
-                proc.returncode,
-                work,
-                argv,
-                env,
+            summary = await _engine.run_worker(
+                engine,
+                work=work,
+                base=base,
+                bridge_dir=base / "bridge",
                 brief=brief,
+                sealed=sealed,
                 role=role,
                 model=model,
                 effort=effort,
-                max_turns=max_turns,
                 answer_only=answer_only,
-                partial_base=partial_base,
-                jail=jail,
                 verdict_followup=verdict_followup,
+                max_turns=max_turns,
+                partial_base=partial_base,
             )
             return await _subagent_run._subagent_result(
                 summary, route_blob, routes=routes, refusals=refusals, unusable=unusable
@@ -1265,7 +1244,19 @@ async def subagent(
             raise  # a RuntimeError too, but never a usage limit to reroute
         except RuntimeError as exc:
             if _usage.USAGE_LIMIT_MARK not in (error := str(exc)):
-                raise
+                clean, trailer = _usage._split_usage(error)
+                if not trailer:
+                    raise
+                # A failed Gemini worker's call still happened: report it as a finished one would, so the
+                # parent counts it, and keep the trailer out of the error text the caller sees.
+                await _subagent_run._subagent_result(
+                    error,
+                    route_blob or {"role": role, "engine": engine, "effort": effort},
+                    routes=routes,
+                    refusals=refusals,
+                    unusable=unusable,
+                )
+                raise RuntimeError(clean) from exc
             # A stale reset (its time already passed) says nothing about now; the fallback does.
             until = _usage._refusal_until(error) or time.time() + _session_config.LIMIT_RETRY_S
             deferred: _router.RouterDeferred | None = None  # an unrouted call with no engine left
@@ -1330,6 +1321,16 @@ async def codex_bootstrap_login(secret_name: str = "", attempts: int = 3) -> str
     _union_identity.establish()
     name, timeline = _codex_login.login_secret(secret_name), _timeline._Timeline()
     return await _codex_login.bootstrap(
+        name, store=_author._replace_secret, timeline=timeline, attempts=attempts
+    )
+
+
+@setup_env.task(report=True)
+async def gemini_bootstrap_login(secret_name: str = "", attempts: int = 3) -> str:
+    """Sign Gemini in and store its login as a slot's `gemini_login` secret."""
+    _union_identity.establish()
+    name, timeline = _gemini_login.login_secret(secret_name), _timeline._Timeline()
+    return await _gemini_login.bootstrap(
         name, store=_author._replace_secret, timeline=timeline, attempts=attempts
     )
 

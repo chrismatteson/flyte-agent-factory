@@ -142,11 +142,11 @@ def _rival_takes_the_lease_first(monkeypatch, world, tmp_path, run: str) -> list
     real_push = _state_store.StateStore._push
     raced: list[str] = []
 
-    def push(self, commit):
+    def push(self, commit, tip):
         if self is store and not raced:  # the rival's own push goes through untouched
             raced.append(commit)
             rival.write({_deployer._build_lease_key(world.profile): record}, "rival")
-        return real_push(self, commit)
+        return real_push(self, commit, tip)
 
     monkeypatch.setattr(_state_store.StateStore, "_push", push)
     backoff: list[float] = []
@@ -247,7 +247,14 @@ def test_the_lease_is_pushed_without_force(world, monkeypatch):
     monkeypatch.setattr(_state_store.StateStore, "_run", run)
     assert _acquire(world, "first")
     (push,) = pushes
-    assert not any(arg.startswith(("+", "--force")) for arg in push) and ":refs/heads/" in push[-1]
+    # Never an unconditional force: the only override allowed is a compare-and-swap on the exact ref,
+    # naming the tip the writer read (empty for the first commit), so a racing or rewound remote rejects it.
+    assert not any(arg.startswith("+") or ":+" in arg for arg in push)
+    assert not any(arg in ("-f", "--force", "--force-with-lease", "--force-if-includes") for arg in push)
+    (lease,) = [arg for arg in push if arg.startswith("--force")]
+    ref = push[-1].split(":", 1)[1]
+    assert ref.startswith("refs/heads/")
+    assert re.fullmatch(rf"--force-with-lease={re.escape(ref)}:(|[0-9a-f]{{40}})", lease)
 
 
 @pytest.mark.parametrize("consistent", [True, False])

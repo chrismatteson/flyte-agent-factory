@@ -35,6 +35,7 @@ from typing import Any, ClassVar
 
 from . import _meter, _permission_policy, _unprivileged
 from ._auth import token_fd
+from ._coordinator_events import CoordinatorEventSink, StreamEvent, UsageLimitSnapshot, publish
 
 #: Flags that make `claude` the structured session. `--verbose` is required with stream-json output;
 #: `--permission-prompt-tool stdio` sends approvals here as control requests instead of denying them.
@@ -107,6 +108,9 @@ class StreamClaudeProcess:
         self._cwd = cwd
         self._env = env
         self._on_line = on_line
+        self.event_sink = CoordinatorEventSink()
+        self._event_observer: Callable[[StreamEvent], None] | None = None
+        self._observer_error: BaseException | None = None
         self._on_notice = on_notice
         self._on_rate_limit = on_rate_limit
         self._policy = policy or _permission_policy.Policy()
@@ -148,6 +152,16 @@ class StreamClaudeProcess:
         self.cost_usd = 0.0
         self.last_result: dict[str, Any] | None = None
         self._ledger = ledger
+
+    def set_event_sink(self, sink: Callable[[StreamEvent], None]) -> None:
+        self._event_observer = sink
+
+    def _publish(self, event: StreamEvent) -> None:
+        try:
+            publish(self.event_sink, self._event_observer, event)
+        except _EVENT_ERRORS as exc:
+            self._observer_error = exc
+            raise
 
     # -- lifecycle ---------------------------------------------------------- #
 
@@ -203,13 +217,23 @@ class StreamClaudeProcess:
             return now
         return self._last_event
 
+    def check_reader(self) -> None:
+        for reader in self._readers:
+            if reader.done() and not reader.cancelled():
+                error = reader.exception()
+                if error is not None:
+                    raise error
+
     async def wait(self) -> int:
         """Wait for the process to exit and for its output to be read to the end."""
         assert self._proc is not None
         code = await self._proc.wait()
         with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.gather(*self._readers, return_exceptions=True), timeout=5)
+            await asyncio.wait_for(asyncio.gather(*self._readers), timeout=5)
         return code
+
+    async def wait_for_exit(self) -> int:
+        return await self.wait()
 
     async def stop(self, *, grace: float = 20.0) -> None:
         """End the session: interrupt a running turn, close stdin so it exits cleanly, then insist."""
@@ -311,9 +335,12 @@ class StreamClaudeProcess:
                 self._log_line(line[:500])
                 continue
             if isinstance(event, dict):
+                self._observer_error = None
                 try:
                     await self.handle(event, size=len(line))
                 except _EVENT_ERRORS as exc:  # one bad event must not end the reader
+                    if exc is self._observer_error:
+                        raise
                     self._log_line(f"[stream] could not handle a {event.get('type')} event: {exc!r}")
 
     async def _read_stderr(self, stream: asyncio.StreamReader) -> None:
@@ -394,6 +421,7 @@ class StreamClaudeProcess:
         for content in message.get("content") or []:
             if content.get("type") == "text" and content.get("text", "").strip():
                 self._log_line(content["text"].strip().splitlines()[0][:300])
+                self._publish(StreamEvent(kind="output", text=content["text"]))
             elif content.get("type") == "tool_use":
                 self._log_line(f"[tool] {content.get('name')} {json.dumps(content.get('input'))[:200]}")
 
@@ -438,6 +466,17 @@ class StreamClaudeProcess:
         self.limit_reset_at = reset_at
         self.limit_text = _describe_reset(reset_at, kind) or detail or "reset time not reported"
         self._submitted_since_limit = False
+        self._publish(
+            StreamEvent(
+                kind="limit",
+                limit=UsageLimitSnapshot(
+                    hit_at=self.limit_hit_at,
+                    seen_wall=self.limit_seen_wall,
+                    text=self.limit_text,
+                    usage=dict(self.usage),
+                ),
+            )
+        )
         self._log_line(f"[limit] usage limit reached: {self.limit_text}")
 
     def _mark_login_expired(self, error: str) -> None:

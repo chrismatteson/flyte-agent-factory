@@ -328,11 +328,13 @@ def test_both_sessions_are_started_through_the_filter():
     """The project session and sub-agents both run Claude Code, so both bill."""
     import inspect
 
-    from flyte_agent_factory import agent
+    from flyte_agent_factory import _claude_worker, _engine, agent
 
     expected = "_session_setup._session_env(_session_setup._export_runtime_env())"
-    assert expected in inspect.getsource(agent.project.func)
-    assert expected in inspect.getsource(agent.subagent.func)
+    assert "_engine.start_author(" in inspect.getsource(agent.project.func)
+    assert "_engine.run_worker(" in inspect.getsource(agent.subagent.func)
+    assert expected in inspect.getsource(_engine.ClaudeAdapter.start)
+    assert expected in inspect.getsource(_claude_worker.run)
 
 
 def test_the_key_is_offered_under_a_name_claude_code_does_not_read(monkeypatch):

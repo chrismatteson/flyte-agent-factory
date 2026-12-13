@@ -28,6 +28,7 @@ from flyte_agent_factory import (
     _timeline,
     _usage_hours,
 )
+from flyte_agent_factory._errors import REMOTE_ERRORS
 
 #: The supervisor's meter record (None outside `project`), and the guard that keeps two
 #: callers from reading at once.
@@ -39,7 +40,7 @@ _METER_EVERY_S = _meter.MIN_INTERVAL_S  # the router counts two of these as stal
 #: writes (OSError), a reading that will not format or encode (ValueError, TypeError; OverflowError
 #: for a reset time too large to display) and a token gone from the environment between the check
 #: and the read (KeyError). Meters must not fail the work; anything else is a bug.
-_METER_ERRORS = (_meter.MeterError, OSError, ValueError, TypeError, OverflowError, KeyError)
+_METER_ERRORS = (*REMOTE_ERRORS, _meter.MeterError, TypeError, OverflowError)
 
 
 def open_meters(root: Path) -> _meter.MeterStore:
@@ -49,6 +50,18 @@ def open_meters(root: Path) -> _meter.MeterStore:
     there is nowhere to share and limits stay in the pod.
     """
     return _meter.MeterStore(root, share=_limit_share.LimitShare() if _session_config._PROFILE else None)
+
+
+def _gemini_shared_meter() -> _meter.Meter | None:
+    """Read the deployed account's observed refusal, without inventing quota windows."""
+    if not _session_config._gemini_deployed():
+        return None
+    from . import _account_safety, _state_store
+
+    account = _account_safety.account_id(_names.getenv(_session_config.GEMINI_ACCOUNT_ENV).strip())
+    now = time.time()
+    until = _account_safety.limited_until(_state_store.current(), account, now=now)
+    return _meter.Meter("gemini", "account-safety", now, limited_until=until) if until else None
 
 
 def read_wall_clock() -> float:
@@ -175,6 +188,8 @@ async def _read_meters(timeline: _timeline._Timeline) -> None:
         if store is None:
             return
         _ingest_statusline(store, timeline)
+        if meter := _gemini_shared_meter():
+            store.update(meter)
         async with _meter_lock:
             if not store.due():
                 return
@@ -356,10 +371,13 @@ def _ingest_route(route: object, timeline: _timeline._Timeline | None) -> None:
             _timeline._log_line(f"[router] {row}")
 
 
-def _record_usage(role: str, round_: int, rec: dict[str, Any]) -> None:
-    """Add one call's usage to the ledger under `role@round` (round 0 = outside review)."""
+def _record_usage(role: str, round_: int, rec: dict[str, Any]) -> bool:
+    """Add one call's usage to the ledger under `role@round` (round 0 = outside review).
+
+    Return False when there was nothing to add or the call id was already recorded.
+    """
     if not rec:
-        return
+        return False
     _session_config._load_usage()
     key = f"{role}@{round_}"
     row = _session_config._usage.setdefault(
@@ -369,7 +387,7 @@ def _record_usage(role: str, round_: int, rec: dict[str, Any]) -> None:
     if call_id:
         calls = row.setdefault("call_ids", [])
         if call_id in calls:
-            return
+            return False
         calls.append(call_id)
     _usage_hours.record_subagent(rec, _session_config._claude_account(), read_wall_clock())
     for f in (*_session_config._USAGE_FIELDS, "cost_usd"):
@@ -393,9 +411,16 @@ def _record_usage(role: str, round_: int, rec: dict[str, Any]) -> None:
         ("engines", [rec["engine"]] if rec.get("engine") else []),
     ):
         row[field] = sorted(set(row.get(field, [])) | set(values))
+    if requested := rec.get("requested_models"):  # only a Gemini worker's: other rows keep their shape
+        row["requested_models"] = sorted(set(row.get("requested_models", [])) | set(requested))
+    # Gemini's own figures; a Claude trailer also carries `turns`, so only a Gemini row sums them.
+    for field in ("thinking_tokens", "turns", "duration_seconds"):
+        if rec.get("engine") == "gemini" and rec.get(field):
+            row[field] = row.get(field, 0) + rec[field]
     with contextlib.suppress(OSError):
         _session_config._usage_path().parent.mkdir(parents=True, exist_ok=True)
         _session_config._usage_path().write_text(json.dumps(_session_config._usage, indent=1))
+    return True
 
 
 def _usage_summary(round_: int | None = None) -> str:
@@ -652,8 +677,10 @@ def _static_engine(purpose: str) -> tuple[str, bool]:
     """
     key = re.sub(r"[^A-Z0-9]", "_", (purpose or "").upper())
     choice = _profile.normalize_engine(_policy.read(f"{key}_ENGINE"))
-    if choice not in ("claude", "codex") and purpose in _QA_ROLES:
+    if choice not in ("claude", "codex", "gemini") and purpose in _QA_ROLES:
         choice = _profile.normalize_engine(_policy.read("JUDGE_ENGINE"))  # every judge at once
+    if choice == "gemini":
+        return choice, True
     if choice in ("claude", "codex"):
         return (
             (choice, True) if choice == "claude" or _session_config._codex_deployed() else ("claude", False)
@@ -756,7 +783,11 @@ def _delegation_engine(timeline: _timeline._Timeline) -> Callable[[], Awaitable[
             "delegate",
             timeline,
             setting=lambda target: (
-                _policy.resolve_codex("delegate") if target == "codex" else _policy.DEFAULTS["author"]
+                _policy.resolve_codex("delegate")
+                if target == "codex"
+                else _policy.resolve_gemini("delegate")
+                if target == "gemini"
+                else _policy.DEFAULTS["author"]
             ),
         )
         if decision.deferred:
@@ -933,7 +964,11 @@ def _ingest_subagent_usage(
         rec.setdefault("effort", effort)
     if call_id:
         rec["call_id"] = call_id
-    _record_usage(purpose or "subagent", round_, rec)
+    # A replayed call (same call id) is neither counted nor shown again.
+    if _record_usage(purpose or "subagent", round_, rec) and rec.get("engine") == "gemini" and timeline:
+        from . import _gemini_turns  # imported here: _gemini_turns imports this module
+
+        timeline.row("🤖", _gemini_turns.format_summary_row(purpose or "subagent", rec))
     return clean
 
 
@@ -1014,10 +1049,14 @@ def _author_engines() -> tuple[str, ...]:
     """Return the engines this slot holds a credential for, Claude first.
 
     Read from what the pod was given, so a slot without `AGENT_FACTORY_CODEX_TOKEN_SECRET` is never
-    offered Codex.
+    offered Codex, nor one without a `[gemini]` credential Gemini.
     """
     claude = (
         os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
         or _names.getenv("AGENT_FACTORY_CLAUDE_TOKEN_SECRET", "").strip()
     )
-    return (*(("claude",) if claude else ()), *(("codex",) if _session_config._codex_deployed() else ()))
+    return (
+        *(("claude",) if claude else ()),
+        *(("codex",) if _session_config._codex_deployed() else ()),
+        *(("gemini",) if _session_config._gemini_deployed() else ()),
+    )

@@ -48,6 +48,14 @@ if [[ -n "${AGENT_FACTORY_PYTEST_JUNIT_DIR:-}" && $# -eq 0 ]]; then
   git rev-parse HEAD >"$AGENT_FACTORY_PYTEST_JUNIT_DIR/head"
 fi
 
+# Tests the caller deselects for its host (seal tests, where the host denies mount in a user namespace), one
+# node id per line. They do not narrow the run, so the junit record above stands.
+if [[ -n ${AGENT_FACTORY_CHECKS_DESELECT:-} ]]; then
+  while IFS= read -r node; do
+    [[ -z $node ]] || set -- "$@" --deselect "$node"
+  done <<<"$AGENT_FACTORY_CHECKS_DESELECT"
+fi
+
 # A background command makes Bash's wait interruptible, so the launcher can finish its own cleanup.
 run_lane_command() {
   "$@" &
@@ -90,7 +98,7 @@ pytest_lane() {
       echo "fast lane: running here, the launcher could not send it to a child action" >&2
       [[ -z $record ]] || junit=(--junitxml "$AGENT_FACTORY_PYTEST_JUNIT_DIR/$lane.xml")
       code=0
-      run_lane_command env PYTHONPATH=src uv run python -m pytest tests -q -m "$marker" ${junit[@]+"${junit[@]}"} "$@" || code=$?
+      run_lane_command env PYTHONPATH=src uv run --locked python -m pytest tests -q -m "$marker" ${junit[@]+"${junit[@]}"} "$@" || code=$?
     fi
     [[ $code -eq 0 || $code -eq 5 ]]
   elif [[ -z $slow_here && -n ${AGENT_FACTORY_TEST_LANE:-} && ${AGENT_FACTORY_SLOW_LANE:-} == child ]]; then
@@ -100,7 +108,7 @@ pytest_lane() {
     run_lane_command "$AGENT_FACTORY_TEST_LANE" ${junit[@]+"${junit[@]}"} "$@" || [[ $? -eq 5 ]]
   else
     [[ -z $record ]] || junit=(--junitxml "$AGENT_FACTORY_PYTEST_JUNIT_DIR/$lane.xml")
-    run_lane_command env PYTHONPATH=src uv run python -m pytest tests -q -m "$marker" ${junit[@]+"${junit[@]}"} "$@" || [[ $? -eq 5 ]]
+    run_lane_command env PYTHONPATH=src uv run --locked python -m pytest tests -q -m "$marker" ${junit[@]+"${junit[@]}"} "$@" || [[ $? -eq 5 ]]
   fi
 }
 
@@ -177,10 +185,10 @@ verdict fast "$fast_code"
 [[ $fast_code -eq 0 && $slow_code -eq 0 ]] || status=1
 [[ $status -eq 0 ]] || exit 1
 
-uv run --with ruff ruff check src tests ops .github
-uv run --with ruff ruff format --check src tests ops .github
+uv run --locked --with ruff ruff check src tests ops .github
+uv run --locked --with ruff ruff format --check src tests ops .github
 # The strict mypy baseline (pyproject [tool.mypy]); ruff check above includes the docstring rule (D, pep257).
-uv run mypy .
+uv run --locked mypy .
 # The chat skills ship as committed zips; a stale one (exit 1) or one with no version line (exit 2) fails here.
-uv run python ops/package_skill.py --check skills/dist/agent-factory.zip
-uv run python ops/package_skill.py --check skills/dist/since.zip
+uv run --locked python ops/package_skill.py --check skills/dist/agent-factory.zip
+uv run --locked python ops/package_skill.py --check skills/dist/since.zip

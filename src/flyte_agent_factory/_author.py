@@ -14,9 +14,8 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import flyte
 import flyte.errors
@@ -26,10 +25,14 @@ import flyte.sandbox
 
 from flyte_agent_factory import (
     _auth,
+    _author_handoff_recovery,
     _checkpoint,
     _codex_auth,
+    _gemini_refusal,
+    _gemini_runtime,
     _inbox,
     _meter,
+    _names,
     _pins,
     _policy,
     _router,
@@ -44,7 +47,7 @@ from flyte_agent_factory import (
     _unprivileged,
     _usage,
 )
-from flyte_agent_factory._author_session import AuthorSession
+from flyte_agent_factory._author_session import AuthorSession, _write_durable, recover_handoff_queue
 from flyte_agent_factory._bridge import (
     DEFAULT_ASK_TIMEOUT_S,
     _write_atomic,
@@ -54,35 +57,26 @@ from flyte_agent_factory._bridge import (
 # a lazy import left `_delegation` out of the bundle (every project died at startup).
 from flyte_agent_factory._codex_process import CodexAuthor
 from flyte_agent_factory._errors import REMOTE_ERRORS
+from flyte_agent_factory._gemini_author_state import _check_gemini_pending as _check_gemini_pending
+from flyte_agent_factory._gemini_author_state import (
+    _prepare_gemini_conversation as _prepare_gemini_conversation,
+)
+from flyte_agent_factory._gemini_author_state import (
+    _resume_gemini_conversation as _resume_gemini_conversation,
+)
 from flyte_agent_factory._process import ClaudeProcess
+from flyte_agent_factory._session_setup import has_conversation as has_conversation
+from flyte_agent_factory._session_setup import session_argv_candidates as session_argv_candidates
 from flyte_agent_factory._stream_process import STREAM_FLAGS, StreamClaudeProcess
+from flyte_agent_factory._timeline import _clock as _clock
+from flyte_agent_factory._timeline import _when as _when
+
+if TYPE_CHECKING:
+    from flyte_agent_factory import _gemini
 
 
-def has_conversation(config_dir: Path) -> bool:
-    """Whether there is actually a transcript for `--continue` to resume.
-
-    Restored state only proves a config dir came back, not that a conversation
-    got far enough to be resumable. Passing `--continue` without one makes
-    Claude Code print "No conversation found to continue" and exit within
-    milliseconds -- which, under `retries`, is a crash loop rather than a
-    failure.
-    """
-    projects = config_dir / "projects"
-    if not projects.is_dir():
-        return False
-    return any(p.stat().st_size > 0 for p in projects.rglob("*.jsonl"))
-
-
-def session_argv_candidates(base: list[str], *, resume: bool) -> list[list[str]]:
-    """Argv variants to try, most-preferred first.
-
-    Resuming is attempted first when there is something to resume, with a plain
-    start as the fallback -- the on-disk transcript layout is a Claude Code
-    internal, so `has_conversation` is a good guess rather than a guarantee.
-    """
-    if resume:
-        return [[*base, "--continue"], list(base)]
-    return [list(base)]
+def _resume_claude_conversation(engine: str, resumed: bool, config_dir: Path) -> bool:
+    return engine == "claude" and resumed and has_conversation(config_dir)
 
 
 # Startup failures worth retrying with a different argv rather than failing the
@@ -223,6 +217,9 @@ class _NoSession:
         await asyncio.Event().wait()  # never exits by itself; the stop that made this ends the run
         return 0
 
+    async def wait_for_exit(self) -> int:
+        return await self.wait()
+
     async def stop(self, **kwargs: object) -> None:
         pass
 
@@ -234,7 +231,7 @@ _CODEX_COMMAND: tuple[str, ...] = ("codex",)
 
 def _author_account(engine: str) -> str:
     """Return the meter account the author session of `engine` runs on; empty for Codex's engine-wide one."""
-    return _session_config._claude_account() if engine == "claude" else _usage._limit_account("codex")
+    return _usage._limit_account(engine)
 
 
 def _author_meter(engine: str) -> _meter.Meter | None:
@@ -289,14 +286,114 @@ def _author_refusal_route(
     )
 
 
-def _when(at: float) -> str:
-    """Return `at` as a person reads a reset that may be days away, e.g. `Mon 16 Nov 00:40 UTC`."""
-    return f"{datetime.fromtimestamp(at, timezone.utc):%a %d %b %H:%M} UTC"
+def _gemini_startup_route(
+    refusal: _gemini.GeminiUnavailable, timeline: _timeline._Timeline | None
+) -> _router.Decision:
+    """Route a Gemini admission refusal before any author process has started."""
+    pin = _pins.author_pin()
+    available = _usage._author_engines()
+    now = time.time()
+    meters = {engine: _author_meter(engine) for engine in available}
+    if refusal.outcome == _gemini_runtime.Outcome.RATE_LIMITED and refusal.retry_at is not None:
+        meter = meters.get("gemini") or _meter.Meter("gemini", "refusal", now)
+        # The admission read is fresh; an old probe timestamp must not undo it.
+        reset = max(refusal.retry_at, meter.limited_until or refusal.retry_at)
+        meters["gemini"] = replace(meter, limited_until=reset, limit_noted_at=None)
+    decision = _router.route(
+        "author",
+        meters,
+        available=available,
+        now=now,
+        preferred=pin.engine or next((engine for engine in available if engine != "gemini"), "gemini"),
+        pin=pin.engine,
+        hard_pin=pin.hard,
+        exclude=("gemini",),
+        retry_s=_session_config.LIMIT_RETRY_S,
+    )
+    _usage._record_route(decision, timeline)
+    return decision
 
 
-def _clock(at: float) -> str:
-    """Return `at` as the router rows show a retry time, e.g. `22:40 UTC`."""
-    return f"{datetime.fromtimestamp(at, timezone.utc):%H:%M} UTC"
+_GEMINI_BUSY_POLL_S = 120.0
+
+
+async def _wait_for_gemini_account(timeline: _timeline._Timeline, stop: asyncio.Event) -> bool:
+    """Wait out a Gemini account held by another live run; the work never moves to another engine."""
+    account = _names.getenv(_session_config.GEMINI_ACCOUNT_ENV).strip() or "the configured account"
+    waiting = f"Gemini account {account} is in use by another live run; waiting, checking every 2 minutes"
+    if timeline._activity != waiting:  # one row when the wait begins; then it is the status line
+        timeline.row("⏸️", waiting)
+    timeline.activity(waiting)
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(stop.wait(), timeout=_GEMINI_BUSY_POLL_S)
+    return not stop.is_set()
+
+
+async def _startup_refusal(
+    refusal: _gemini.GeminiUnavailable, state: Any, timeline: _timeline._Timeline, stop: asyncio.Event
+) -> bool:
+    """Route an admission refusal without starting another engine in this pod."""
+    if refusal.outcome == _gemini_runtime.Outcome.ACCOUNT_BUSY:
+        return await _wait_for_gemini_account(timeline, stop)
+    while True:
+        decision = _gemini_startup_route(refusal, timeline)
+        _, spent = _handoff_allowance(flyte.ctx())
+        if decision.engine and decision.engine != "gemini" and not spent:
+            if stop.is_set():
+                return False
+            owner_file = _session_config.STATE_ROOT / "author-conversation.json"
+            try:
+                owner = json.loads(owner_file.read_text())
+            except FileNotFoundError:
+                owner = {"engine": "gemini"}
+            owner["startup_destination"] = decision.engine
+            _write_atomic(owner_file, owner)
+            handoff_dir = _session_config.STATE_ROOT / "author-handoffs"
+            handoff_dir.mkdir(parents=True, exist_ok=True)
+            ctx = flyte.ctx()
+            record = {
+                "run": ctx.action.run_name if ctx and ctx.action else "local",
+                "from": "gemini",
+                "to": decision.engine,
+                "reason": f"startup {refusal.outcome.value if refusal.outcome else 'unknown'}",
+                "reset_at": refusal.retry_at,
+                "at": time.time(),
+            }
+            path = handoff_dir / f"{len(list(handoff_dir.glob('*.json'))) + 1}.json"
+            _write_atomic(path, record)
+            try:
+                await asyncio.wait_for(
+                    _state.save_checkpoint(state, exclude_private=True), timeout=_HANDOFF_STEP_TIMEOUT_S
+                )
+            except Exception as exc:
+                raise flyte.errors.NonRecoverableError(
+                    "Gemini startup handoff checkpoint failed; restore checkpoint access before retrying"
+                ) from exc
+            raise AuthorHandoffRestart(f"author handoff gemini -> {decision.engine}; restart from {path}")
+        if refusal.outcome != _gemini_runtime.Outcome.RATE_LIMITED:
+            raise flyte.errors.NonRecoverableError(
+                f"Gemini startup refused: {refusal}. Fix the Gemini login or allow another author engine."
+            ) from refusal
+        candidate = next((c for c in decision.candidates if c.engine == "gemini"), None)
+        reset = max(
+            (t for t in (refusal.retry_at, candidate.usable_at if candidate else None) if t is not None),
+            default=None,
+        )
+        if reset is None:
+            raise flyte.errors.NonRecoverableError(
+                "Gemini startup was rate limited without a reset time; check the account before retrying."
+            ) from refusal
+        if reset <= time.time():
+            return True
+        timeline.row("⏸️", f"Gemini startup rate limited; rechecking at {_when(reset)}")
+        try:
+            await asyncio.wait_for(
+                stop.wait(), timeout=min(reset - time.time(), _session_config.LIMIT_RETRY_S)
+            )
+        except TimeoutError:
+            await _usage._read_meters(timeline)
+            continue
+        return False
 
 
 def _pin_why(pin: _pins.Pin) -> str:
@@ -451,6 +548,18 @@ class AuthorHandoffRestart(RuntimeError):
     """A recoverable task failure: only a fresh pod can isolate the next author."""
 
 
+def _handoff_allowance(ctx: Any) -> tuple[int, bool]:
+    """Return this run's switch count and whether its allowance is spent."""
+    run_name = ctx.action.run_name if ctx and ctx.action else "local"
+    count = sum(
+        record.get("run", "local") == run_name for record in _session_config._author_handoff_records()
+    )
+    # A switch spends a retry; leave another for ordinary failures after the restart.
+    attempt = int(getattr(ctx, "attempt_number", 0) or 0)
+    retries_left = project_task.retries.count - attempt
+    return count, count >= _AUTHOR_HANDOFF_MAX_RESTARTS or retries_left < _AUTHOR_HANDOFF_MIN_RETRIES_LEFT
+
+
 def _author_handoff(
     session: AuthorSession, state: Any, timeline: _timeline._Timeline, *, brief: str
 ) -> Callable[..., Awaitable[bool]]:
@@ -503,7 +612,7 @@ def _author_handoff(
 
     session.known_resets = known_resets
 
-    async def handoff(reset_at: float | None, interrupted: bool, reason: str = "usage limit") -> bool:
+    async def handoff(reset_at: float | None, interrupted: str, reason: str = "usage limit") -> bool:
         nonlocal refused_engine, refused_until, refused_known, refused_hit, refused_clears, last_decision
         nonlocal deferred_until
         nonlocal last_paused, allowance_noted
@@ -511,6 +620,9 @@ def _author_handoff(
         await _usage._read_meters(timeline)
         # Read on every call, not once at start: a direction typed while paused changes it.
         pin = _pins.author_pin()
+        if reason == _gemini_refusal.ALERT_FAILED:
+            # The owner was not told of the refusal: stay as if hard-pinned, so the work is checkpointed here.
+            pin = _pins.Pin(_usage._author_engine, True, "owner alert")
         if refused_engine != _usage._author_engine or refused_hit != session.limit_hit_at:
             refused_engine = _usage._author_engine
             refused_hit = session.limit_hit_at
@@ -539,7 +651,9 @@ def _author_handoff(
                     _usage._meters.note_limit(refused_engine, refused_until, _author_account(refused_engine))
                 except _usage._METER_ERRORS as exc:
                     _timeline._log_line(f"[meter] {type(exc).__name__}", err=True)
-            if isinstance(session.current, CodexAuthor):
+            if session.adapter is not None:
+                await session.adapter.preserve_interrupted(session, interrupted)
+            elif isinstance(session.current, CodexAuthor):
                 async with session.current._queue_lock:
                     session.pending[:0] = session.current._queued
                     session._save()
@@ -572,16 +686,8 @@ def _author_handoff(
         decision = _author_refusal_route(pin, timeline, refused_engine, refused_until)
         ctx = flyte.ctx()
         run_name = ctx.action.run_name if ctx and ctx.action else "local"
-        handoff_count = sum(
-            record.get("run", "local") == run_name for record in _session_config._author_handoff_records()
-        )
-        # A handoff spends one Flyte retry. Keep one more for ordinary failures, or the restart
-        # on the last attempt would end the project with nothing left to resume it.
-        attempt = int(getattr(ctx, "attempt_number", 0) or 0)
-        retries_left = project_task.retries.count - attempt
-        if (
-            handoff_count >= _AUTHOR_HANDOFF_MAX_RESTARTS or retries_left < _AUTHOR_HANDOFF_MIN_RETRIES_LEFT
-        ) and decision.engine not in (None, _usage._author_engine):
+        handoff_count, allowance_spent = _handoff_allowance(ctx)
+        if allowance_spent and decision.engine not in (None, _usage._author_engine):
             # Stay on this engine as if hard-pinned: the router then wakes it at its own reset, or polls
             # every LIMIT_RETRY_S when that is unknown, rather than guessing a time (#125).
             pin = _pins.Pin(_usage._author_engine, True, "allowance")
@@ -664,7 +770,7 @@ def _author_handoff(
             # that pod knows what was intended.
             try:
                 old_thread = getattr(session.current, "thread_id", None)
-                await session.current.stop()
+                await session.stop()
                 handoff_dir = _session_config.STATE_ROOT / "author-handoffs"
                 handoff_dir.mkdir(parents=True, exist_ok=True)
                 number = len(list(handoff_dir.glob("*.json"))) + 1
@@ -835,9 +941,76 @@ def _takeover_row(engine: str) -> str:
 
 
 async def _resume_author_pending(session: AuthorSession, engine: str) -> None:
-    await session.resume("Resume the pending work item.", label="Restored author handoff")
     owner_file = _session_config.STATE_ROOT / "author-conversation.json"
     owner = json.loads(owner_file.read_text()) if owner_file.is_file() else {}
+    required = owner.get("handoff_required")
+    if required and (
+        not isinstance(required, dict)
+        or owner.get("engine") != engine
+        or owner.get("handoff_delivery") not in (None, "pending")
+    ):
+        raise RuntimeError("Invalid or ambiguous author handoff transition")
+
+    def before_send(pending: list[str], message: str) -> tuple[list[str], str]:
+        nonlocal owner
+        if required:
+            owner = json.loads(owner_file.read_text())
+            if (
+                owner.get("handoff_required") != required
+                or owner.get("engine") != engine
+                or owner.get("handoff_delivery") not in (None, "pending")
+            ):
+                raise RuntimeError("Invalid or ambiguous author handoff transition")
+            # Retry the refused batch unchanged; later messages belong to a subsequent turn.
+            if owner.get("handoff_delivery") == "pending" and owner.get("handoff_batch_id"):
+                batch = owner.get("handoff_pending")
+                text = owner.get("handoff_text")
+                if not isinstance(batch, list) or pending[: len(batch)] != batch or not isinstance(text, str):
+                    raise RuntimeError("Invalid author handoff batch")
+                pending, message = batch, text
+            # A refusal may be retried; an uncertain submission may only be reconciled by an operator.
+            owner.pop("handoff_queue_removed", None)
+            owner.update(
+                handoff_delivery="sending",
+                handoff_batch_id=(
+                    owner.get("handoff_batch_id")
+                    if owner.get("handoff_batch_id")
+                    and owner.get("handoff_pending") == pending
+                    and owner.get("handoff_text") == message
+                    else str(uuid.uuid4())
+                ),
+                handoff_destination=engine,
+                handoff_pending=pending,
+                handoff_text=message,
+            )
+            _write_durable(owner_file, owner)
+        return pending, message
+
+    def after_send(taken: bool) -> None:
+        if required:
+            owner["handoff_delivery"] = "accepted" if taken else "pending"
+            if taken:
+                batch = owner["handoff_pending"]
+                owner["handoff_queue_transition"] = {
+                    "before": list(session.pending),
+                    "after": session.pending[len(batch) :],
+                    "delivery": "accepted",
+                }
+            _write_durable(owner_file, owner)
+
+    if required:
+        await session.resume(
+            "Resume the pending work item.",
+            label="Restored author handoff",
+            before_send=before_send,
+            after_send=after_send,
+        )
+    else:
+        await session.resume("Resume the pending work item.", label="Restored author handoff")
+    if session._paused:
+        return
+    if required:
+        owner = json.loads(owner_file.read_text())
     owner.update(engine=engine)
     if engine == "codex":
         async with asyncio.timeout(30):
@@ -845,7 +1018,10 @@ async def _resume_author_pending(session: AuthorSession, engine: str) -> None:
                 await asyncio.sleep(0.05)
         owner["thread"] = session.thread_id
     owner.pop("fresh", None)
-    _write_atomic(owner_file, owner)
+    if required:
+        _write_durable(owner_file, owner)
+    else:
+        _write_atomic(owner_file, owner)
     if latest := _latest_handoff():
         path, record = latest
         if record["to"] == engine and "new_thread" not in record:
@@ -860,8 +1036,8 @@ def _engine_input_pin(engine: str) -> _pins.Pin:
     launch rather than quietly run unpinned.
     """
     engine = engine.strip().lower()
-    if engine not in ("", "claude", "codex"):
-        raise ValueError(f"engine must be 'claude' or 'codex', not {engine!r}")
+    if engine not in ("", "claude", "codex", "gemini"):
+        raise ValueError(f"engine must be 'claude', 'codex' or 'gemini', not {engine!r}")
     _pins.engine_input = engine
     return _pins.author_pin()
 
@@ -869,7 +1045,7 @@ def _engine_input_pin(engine: str) -> _pins.Pin:
 async def _choose_author_engine(
     pin: _pins.Pin, available: tuple[str, ...], resumed: bool, timeline: _timeline._Timeline
 ) -> str:
-    """`claude` or `codex` for the author session.
+    """Choose an engine for the author session.
 
     A pin wins (`_pins.author_pin`: a direction, the `engine` input, else `COORDINATOR_ENGINE`). It wins
     over the engine a resumed conversation sits on, so a codex-owned project pinned to Claude goes back to
@@ -882,7 +1058,17 @@ async def _choose_author_engine(
     timeline row like any other. Claude is metered on the setup-token its author session runs on.
     """
     engine = pin.engine
-    if engine and engine not in available and (available or engine == "codex"):
+    if engine != "gemini":  # Gemini coordinates only a project pinned to it, never by default or on resume
+        available = tuple(e for e in available if e != "gemini")
+    if resumed and not pin.hard:
+        try:
+            owner = json.loads((_session_config.STATE_ROOT / "author-conversation.json").read_text())
+        except (OSError, ValueError):
+            owner = {}
+        destination = owner.get("startup_destination")
+        if destination in available:
+            return str(destination)
+    if engine and engine not in available and (available or engine != "claude"):
         # Claude's own sign-in names what is missing when nothing at all is configured.
         raise flyte.errors.NonRecoverableError(
             f"the author is pinned to {engine} (the engine input or AGENT_FACTORY_COORDINATOR_ENGINE), but "
@@ -939,14 +1125,38 @@ def _record_author_choice(engine: str, resumed: bool, timeline: _timeline._Timel
     owner_file = _session_config.STATE_ROOT / "author-conversation.json"
     if not (resumed and owner_file.is_file()):
         return {}
+    recover_handoff_queue(_session_config.STATE_ROOT / "author-pending.json")
     try:
-        owner = json.loads(owner_file.read_text())
-    except ValueError:
-        return {}
+        original = owner_file.read_bytes()
+        owner = json.loads(original)
+    except (ValueError, UnicodeError) as exc:
+        raise RuntimeError("Invalid author handoff record; inspect it before restarting") from exc
+    if not isinstance(owner, dict):
+        raise RuntimeError("Invalid author handoff record; inspect it before restarting")
+    if owner.get("handoff_delivery") not in (None, "pending", "sending", "accepted"):
+        raise RuntimeError("Invalid author handoff record; inspect it before restarting")
+    if owner.get("handoff_delivery") in ("sending", "accepted"):
+        owner = _author_handoff_recovery.recover_author_handoff(owner_file, original, owner, engine)
     if owner.get("engine") == engine:
-        return {}
+        handoff = owner.get("handoff_required", {})
+        if not isinstance(handoff, dict):
+            raise RuntimeError("Invalid author handoff record; inspect it before restarting")
+        return handoff
+    if owner.get("handoff_required"):
+        raise RuntimeError("An author handoff is incomplete; resume its destination before changing engine")
+    if owner.get("engine") == "gemini":
+        _check_gemini_pending()
     previous = {key: owner.pop(key) for key in ("engine", "thread", "fresh") if key in owner}
-    _write_atomic(owner_file, {**owner, "engine": engine, **({"previous": previous} if previous else {})})
+    _write_atomic(
+        owner_file,
+        {
+            **owner,
+            "engine": engine,
+            **({"fresh": True} if engine == "gemini" else {}),
+            **({"previous": previous} if previous else {}),
+            **({"handoff_required": previous} if "gemini" in (engine, previous.get("engine")) else {}),
+        },
+    )
     if not previous.get("engine"):
         return {}
     timeline.row(
@@ -965,19 +1175,30 @@ async def _queue_resume_handoff(
     That is a pin to the other engine, or the owner's credential gone. The new engine resumes its own
     older conversation, or starts fresh, and knows nothing of what the other did since: it gets the
     briefing a usage-limit handoff gives, which `project` delivers through `_resume_author_pending`.
-    Only a slot with both engines keeps pending work (`AuthorSession`).
     """
-    if len(_usage._author_engines()) < 2:
-        return
-    prompt = await _handoff_prompt(
-        previous["engine"], engine, f"resumed on {engine}", brief, timeline, previous.get("thread") or ""
-    )
+    owner_file = _session_config.STATE_ROOT / "author-conversation.json"
+    owner = json.loads(owner_file.read_text())
+    if owner.get("handoff_delivery") not in (None, "pending"):
+        raise RuntimeError("Invalid or ambiguous author handoff transition")
+    # Save the exact briefing before queuing it so either checkpoint boundary can be retried.
+    prompt = owner.get("handoff_prompt")
+    if prompt is None:
+        prompt = await _handoff_prompt(
+            previous["engine"], engine, f"resumed on {engine}", brief, timeline, previous.get("thread") or ""
+        )
+        if owner.get("handoff_required"):
+            owner["handoff_prompt"] = prompt
+            _write_durable(owner_file, owner)
     pending_file = _session_config.STATE_ROOT / "author-pending.json"
     try:
         pending = json.loads(pending_file.read_text())
     except FileNotFoundError:
         pending = []
-    _write_atomic(pending_file, [prompt, *pending])
+    if not pending or pending[0] != prompt:
+        _write_durable(pending_file, [prompt, *pending])
+    if owner.get("handoff_required"):
+        owner["handoff_delivery"] = "pending"
+        _write_durable(owner_file, owner)
 
 
 def _login_with_access_token(home: Path, token: str) -> None:
@@ -1132,16 +1353,6 @@ def _start_codex_author(
     return proc
 
 
-async def _wait_for_codex_crash(proc: CodexAuthor) -> int:
-    """Stand in for `ClaudeProcess.wait()`: a Codex session has no process that ends with the project.
-
-    Between turns nothing runs, so the project ends only when a turn crashes (its exit code).
-    """
-    while proc.returncode is None:
-        await asyncio.sleep(1)
-    return proc.returncode
-
-
 _CODEX_SECRET_UNNAMED = "the Codex secret this slot was deployed with"
 
 
@@ -1199,6 +1410,23 @@ async def _codex_login_dead(proc: CodexAuthor, timeline: _timeline._Timeline) ->
         f"{why}; ending without retries so the login can be replaced ({remedy})",
     )
     raise flyte.errors.NonRecoverableError(f"{remedy_long}\n\nCodex said: {reason[:500]}")
+
+
+def _gemini_login_dead(reason: str, timeline: _timeline._Timeline | None) -> None:
+    """Say on the timeline that the Gemini login was refused as invalid or expired.
+
+    The counterpart of `_codex_login_dead`, but it only reports: the durable bad-credential mark and
+    the owner alert and fallback are the adapter's. It is not the ToS kill switch, so the account is
+    not disabled; storing a fresh login and clearing the mark (`_account_safety.clear_credential`)
+    makes it usable again.
+    """
+    if timeline is not None:
+        timeline.row(
+            "🔐",
+            f"the Gemini login is unusable: {reason[:300]}; sign in to `agy` again, store the new token "
+            "in the `[gemini]` credential Secret and clear the mark. The account is not disabled, "
+            "and is not retried until then",
+        )
 
 
 _LOGIN_EXPIRED_HELP = (

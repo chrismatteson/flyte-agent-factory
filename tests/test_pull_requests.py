@@ -402,8 +402,19 @@ async def test_no_child_environment_holds_either_copy_of_the_key(monkeypatch, tm
 def test_declared_checks_and_sub_agent_processes_start_from_the_filtered_env():
     import inspect
 
-    # Every place the supervisor builds an environment for a child goes through `_session_env`.
-    for func in (agent.subagent.func, _supervise_support._run_declared_checks, agent.project.func):
+    from flyte_agent_factory import _author, _claude_worker, _engine, _gemini, _gemini_worker, _subagent_run
+
+    assert "_engine.run_worker(" in inspect.getsource(agent.subagent.func)
+    assert "_engine.start_author(" in inspect.getsource(agent.project.func)
+    for func in (
+        _claude_worker.run,
+        _subagent_run._run_codex,
+        _gemini_worker.run,
+        _supervise_support._run_declared_checks,
+        _engine.ClaudeAdapter.start,
+        _author._start_codex_author,
+        _gemini.GeminiAdapter.start,
+    ):
         assert "_session_env(" in inspect.getsource(func)
 
 

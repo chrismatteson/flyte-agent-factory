@@ -250,6 +250,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "[state] flyte_bucket); repeat for more than one",
     )
     ap.add_argument("--backend", choices=("union", "oss"), default="union")
+    # Not gemini: bootstrap builds the claude/codex sealed benchmark runs, which are not built for Gemini.
     ap.add_argument("--engine", choices=("claude", "codex"), default="claude")
     ap.add_argument("--no-app", action="store_true", help=f"skip the GitHub App; {base.APP_LOST}")
     ap.add_argument("--no-board", action="store_true", help="skip the Projects board")

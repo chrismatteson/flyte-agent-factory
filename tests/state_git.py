@@ -69,11 +69,11 @@ def rival_wins_first_push(
     real_push = _state_store.StateStore._push
     pushed: list[str] = []
 
-    def push(self, commit):
+    def push(self, commit, tip):
         if self is store and not pushed:  # the rival's own push goes through untouched
             pushed.append(commit)
             rival.write(changes, "rival")
-        return real_push(self, commit)
+        return real_push(self, commit, tip)
 
     monkeypatch.setattr(_state_store.StateStore, "_push", push)
 

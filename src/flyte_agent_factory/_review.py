@@ -772,7 +772,8 @@ def _pick_other_engine(used: str) -> str | None:
     """
     if _usage._hard_pins or not used:
         return None
-    return next((e for e in _usage._author_engines() if e != used and not _usage._engine_exhausted(e)), None)
+    others = (e for e in _usage._author_engines() if e not in (used, "gemini"))  # never a fallback
+    return next((e for e in others if not _usage._engine_exhausted(e)), None)
 
 
 def not_run_reason(error: BaseException | None) -> str:

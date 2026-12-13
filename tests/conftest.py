@@ -165,6 +165,14 @@ CLAUDE_AUTH_VARS = (
 
 
 @pytest.fixture(autouse=True)
+def _no_in_memory_refusal_outlives_its_test():
+    from flyte_agent_factory import _account_safety
+
+    yield
+    _account_safety._refused_in_memory.clear()
+
+
+@pytest.fixture(autouse=True)
 def _suite_profile_survives_every_test():
     """Ops tools select a profile with `os.environ[...] = ...` (`--profile`), which monkeypatch cannot undo.
 
@@ -183,6 +191,9 @@ TEST_ONLY_KNOBS: frozenset[str] = frozenset(
         # the `<ROLE>_CODEX_*` overrides and the judge defaults.
         "API_REVIEW_CODEX_MODEL",
         "API_REVIEW_CODEX_EFFORT",
+        # ... and `resolve_gemini("api-review")`, the same invented role for the Gemini model override.
+        "API_REVIEW_GEMINI_MODEL",
+        "API_REVIEW_GEMINI_THINKING",
         # tests/test_codex_author.py routes the invented purpose `repair` through `_usage._route`.
         "REPAIR_ENGINE",
         # Tests call `_reviewer._call_reviewer` with no purpose (every caller in the source passes one), which
@@ -242,6 +253,15 @@ def _the_pod_is_healthy_whatever_runs_the_tests(monkeypatch):
     from flyte_agent_factory import _proc_health
 
     monkeypatch.setattr(_proc_health, "snapshot", lambda proc=None: _proc_health.ProcHealth(100, 0, "tini"))
+
+
+@pytest.fixture(autouse=True)
+def _the_test_process_stays_dumpable(monkeypatch):
+    """A deployed Gemini adapter makes its process non-dumpable for good; the pytest process must not be
+    (`/proc/self` would turn root-owned). The hardening has tests of its own that run it in a subprocess."""
+    from flyte_agent_factory import _gemini_containment
+
+    monkeypatch.setattr(_gemini_containment, "make_supervisor_undumpable", lambda: None, raising=False)
 
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"

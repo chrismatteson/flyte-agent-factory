@@ -156,7 +156,8 @@ class TriageMixin:
         if prepared is None:
             return
         question, kind, timeout, identity = prepared
-        if self.judge is None or identity:  # a browser grant is the owner's by nature: never judged
+        # Supervisor notifications have no waiting CLI and must reach the owner, not be judged away.
+        if self.judge is None or identity or request.get("owner_notification"):
             await self._service(request, seq)
             return
         request_id = request["id"]

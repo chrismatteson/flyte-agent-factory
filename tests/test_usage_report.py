@@ -741,3 +741,111 @@ def test_the_benchmark_label_matches_the_benchmarks():
     from flyte_agent_factory import _bench_flow
 
     assert _factory_usage._LABEL_BENCH == _bench_flow.LABEL_BENCH
+
+
+def test_gemini_usage_is_unknown_until_a_429_is_observed(factory, monkeypatch):
+    from flyte_agent_factory import _account_safety, _state_bucket, _state_store
+
+    store = _state_bucket.BucketStore(_state_bucket.open_adapter("memory://"))
+    monkeypatch.setattr(_state_store, "current", lambda: store)
+    before = _factory_usage.build_usage_report(NOW, gemini_account="account-a")
+    gemini = before["credentials"][-1]
+    assert gemini["account"] == "gemini account-a"
+    assert gemini["kind"] == "unknown"
+    assert gemini["provider_usage"] == "unavailable"
+    assert gemini["observed"] is None
+    assert gemini["estimate"] is None
+
+    _account_safety.observe(store, "account-a", status=429)
+    after = _factory_usage.build_usage_report(NOW, gemini_account="account-a")["credentials"][-1]
+    assert after["observed"] == {"rate_limited": True, "limited_until": None}
+    assert after["kind"] == "unknown"
+    assert after["estimate"] is None
+    assert (
+        _factory_usage.build_usage_report(NOW, gemini_account="account-b")["credentials"][-1]["observed"]
+        is None
+    )
+
+
+def test_gemini_safety_read_failure_is_not_reported_as_no_429(factory, monkeypatch):
+    from flyte_agent_factory import _state_store
+
+    class BrokenStore:
+        def read(self, key, *, fresh=False):
+            raise OSError("private details")
+
+    monkeypatch.setattr(_state_store, "current", lambda: BrokenStore())
+    result = _factory_usage.build_usage_report(NOW, gemini_account="account-a")
+    assert result["credentials"][-1]["observed"] is None
+    assert result["errors"] == ["Gemini safety state: OSError"]
+
+
+def test_gemini_profile_requires_a_safe_reporting_identifier():
+    text = _factory_base.PROFILE.text
+    assert _profile.parse(text).gemini_account == ""
+    assert _profile.parse(text + '\n[gemini]\naccount = "account-a"\n').gemini_account == "account-a"
+    for value in ('""', '"bad account"', '"../account"', "123", '"' + "a" * 65 + '"'):
+        with pytest.raises(_profile.ProfileError):
+            _profile.parse(text + f"\n[gemini]\naccount = {value}\n")
+    with pytest.raises(_profile.ProfileError):
+        _profile.parse(text + '\n[gemini]\naccount = "account-a"\nenabled = true\n')
+
+
+@pytest.mark.parametrize(
+    ("suffix", "message"),
+    [
+        ("gemini = 1", "[gemini] must be a table"),
+        ("[gemini]\n", "missing key 'account' in [gemini]"),
+        ('[gemini]\naccount = " "', "[gemini] account must be a non-empty string"),
+        ('[gemini]\naccount = "A"', "[gemini] account must be a nonsecret identifier"),
+    ],
+)
+def test_gemini_profile_errors_keep_context(suffix, message):
+    text = _factory_base.PROFILE.text
+    text = suffix + "\n" + text if suffix == "gemini = 1" else text + "\n" + suffix
+    with pytest.raises(_profile.ProfileError) as exc:
+        _profile.parse(text, where="example")
+    assert str(exc.value).startswith("example: " + message)
+
+
+def test_gemini_profile_accepts_maximum_length_and_strips_whitespace():
+    account = "a" + "9" * 63
+    text = _factory_base.PROFILE.text + f'\n[gemini]\naccount = "  {account}  "\n'
+    assert _profile.parse(text).gemini_account == account
+
+
+@pytest.mark.asyncio
+async def test_configured_gemini_is_reported_by_usage_and_status(factory, monkeypatch):
+    from flyte_agent_factory import _account_safety, _factory_status, _state_bucket, _state_store
+
+    profile = _profile.parse(_factory_base.PROFILE.text + '\n[gemini]\naccount = "account-a"\n')
+    monkeypatch.setattr(_factory_base, "PROFILE", profile)
+    store = _state_bucket.BucketStore(_state_bucket.open_adapter("memory://"))
+    monkeypatch.setattr(_state_store, "current", lambda: store)
+    _account_safety.observe(store, "account-a", status=429)
+    _account_safety.observe(store, "account-a", diagnostic="PERMISSION_DENIED private diagnostic")
+    result = json.loads(await _factory.usage.func())
+    gemini = result["credentials"][-1]
+    assert gemini["observed"] == {"rate_limited": True, "limited_until": None}
+    assert gemini["safety"] == {"disabled": True}
+    assert gemini["estimate"] is None and gemini["kind"] == "unknown"
+    status = _factory_status.status_fields(profile, {})["gemini"]
+    assert status == {"account": "account-a", "disabled": True, "rate_limited": True}
+    assert "private diagnostic" not in json.dumps([result, status])
+
+
+def test_gemini_safety_errors_are_unknown_in_both_reports(factory, monkeypatch):
+    from flyte_agent_factory import _factory_status, _state_store
+
+    profile = _profile.parse(_factory_base.PROFILE.text + '\n[gemini]\naccount = "account-a"\n')
+
+    def broken():
+        raise OSError("private details")
+
+    monkeypatch.setattr(_state_store, "current", broken)
+    usage = _factory_usage.build_usage_report(NOW, gemini_account=profile.gemini_account)
+    assert usage["credentials"][-1]["safety"] == {"disabled": None}
+    status = _factory_status.status_fields(profile, {})["gemini"]
+    assert status == {"account": "account-a", "disabled": None, "rate_limited": None, "error": "OSError"}
+    assert "private details" not in json.dumps([usage, status])
+    assert "gemini" not in _factory_status.status_fields(_factory_base.PROFILE, {})

@@ -61,9 +61,9 @@ from flyte_agent_factory._prompt_comparison import _same_prompt as _same_prompt
 def _tell_human_first(what: str) -> str:
     """Return the clause that has the coordinator say `what`, ending where its `ask-human` call begins.
 
-    A Codex coordinator has no `PushNotification` tool, so it puts the line in the `ask-human` message.
+    Only a Claude coordinator has a `PushNotification` tool; the others put the line in `ask-human`.
     """
-    if _usage._author_engine == "codex":
+    if _usage._author_engine != "claude":
         return f"Say {what} in the first line of the message you send with"
     return f"Send a PushNotification saying {what}, then"
 
@@ -592,9 +592,13 @@ async def _compact_between_rounds(
 ) -> bool:
     if _policy.read("COMPACT_BETWEEN_ROUNDS", "").lower() not in ("1", "true", "yes"):
         return True
-    if _usage._author_engine == "codex":
-        # `codex exec` takes no slash commands: "/compact" would reach the model as a prompt.
-        timeline.row("ℹ️", "COMPACT_BETWEEN_ROUNDS skipped: a Codex coordinator cannot be compacted")
+    if _usage._author_engine != "claude":
+        # `codex exec` and `agy` take no slash commands: "/compact" would reach the model as a prompt.
+        timeline.row(
+            "ℹ️",
+            f"COMPACT_BETWEEN_ROUNDS skipped: a {_usage._author_engine.capitalize()} coordinator "
+            "cannot be compacted",
+        )
         return True
     started = time.monotonic()
     baseline = getattr(proc, "output_count", 0)

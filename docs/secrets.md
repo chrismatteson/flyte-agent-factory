@@ -68,3 +68,22 @@ through a new pod.
 4. **Other secrets** are replaced the same way (delete, wait, create). A new deploy key also needs the old one
    removed from the repository. A `codex_login` needs no rotation: the coordinator refreshes it and stores each
    copy. If it is refused, make a new one ([quickstart.md](quickstart.md#codex-sign-in)).
+
+Gemini credential acquisition uses the Secret account lease and operation journal. Configuring a
+`[gemini.credential]` requires the git state backend: deployment validation rejects bucket and volume
+state because neither commits multiple keys atomically. A `[gemini]` account without a credential is
+reporting only and can use any state backend.
+The journal binds each opaque account ID to a caller-supplied stable cluster ID and pinned
+Secret target, binds that target back to the same account, and blocks new operations while any record for that account is pending.
+Legacy account bindings are checked before the reverse binding is created; records without an account binding
+cannot be assigned a cluster safely and block new reservations until explicitly reconciled.
+Cluster IDs must identify the actual cluster consistently; the journal cannot authenticate them.
+Bindings cannot be changed through this API. It does not automatically reconcile pending records:
+current Secret state, elapsed time, and a missing response do not establish whether a request
+can still take effect or whether a process has died. It retains operation IDs,
+account and target identifiers, and finish workflow records indefinitely; a retention and
+access policy is required before use. Every journal reservation requires a store whose transactions
+atomically commit all keys (the git state store); the bucket store writes keys individually
+and the volume store share this limitation. Existing journal records need an explicit migration and reconciliation
+plan before upgrades. A pending operation or interrupted finish requires manual
+reconciliation; timestamps never establish process death or authorize another cleanup.

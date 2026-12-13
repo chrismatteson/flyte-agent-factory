@@ -61,6 +61,7 @@ FULL_SHA = re.compile(r"[0-9a-f]{40}")
 GOLD_FIELDS = ("fix_patch", "test_patch", "shas", "task_project", "forbidden_paths")
 #: A proxy line that was allowed to reach one of these is the seal working; any other route is egress.
 ALLOWED_PROXY_ROUTES = ("model", "index", "files", "push")
+# Not gemini: sealed runs are not built for Gemini.
 ENGINES = ("claude", "codex")
 #: What every role must have; a claude role also needs `guard` (Codex has no hook: `_seal_role.seal_flags`).
 SEAL_FLAGS = ("net", "tools_off", "fs_readonly")

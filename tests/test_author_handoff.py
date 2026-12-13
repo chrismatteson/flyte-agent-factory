@@ -1241,3 +1241,42 @@ def test_a_bridge_that_cannot_reach_the_owner_does_not_stop_the_pause_row():
     texts = [text for _, _, text in timeline._rows]
     assert any("a human needs to look: set ENGINE_FALLBACK" in t for t in texts)
     assert any("could not ask the owner: OSError: socket closed" in t for t in texts)
+
+
+@pytest.mark.parametrize(
+    ("run", "attempt", "records", "expected"),
+    [
+        (None, None, [{}, {"run": "other"}], (1, False)),
+        ("current", 0, [{"run": "current"}] * 7 + [{}], (7, False)),
+        ("current", 0, [{"run": "current"}] * 8 + [{"run": "other"}], (8, True)),
+        ("current", 0, [{"run": "current"}] * 9, (9, True)),
+        ("current", 18, [], (0, False)),
+        ("current", 19, [], (0, True)),
+    ],
+)
+def test_handoff_allowance_counts_current_run_and_preserves_retry_margin(
+    monkeypatch, run, attempt, records, expected
+):
+    action = SimpleNamespace(run_name=run) if run else None
+    monkeypatch.setattr(flyte, "ctx", lambda: SimpleNamespace(action=action, attempt_number=attempt))
+    monkeypatch.setattr(_author, "project_task", SimpleNamespace(retries=SimpleNamespace(count=20)))
+    monkeypatch.setattr(_session_config, "_author_handoff_records", lambda: records)
+    assert _author._handoff_allowance(flyte.ctx()) == expected
+
+
+def test_restore_drained_retains_messages_if_journal_write_fails(tmp_path, monkeypatch):
+    session = AuthorSession(Process(), tmp_path / "pending.json")
+    session.pending = ["new direction"]
+    session._drained = ["interrupted direction"]
+    save = session._save
+
+    def fail_save():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(session, "_save", fail_save)
+    with pytest.raises(OSError, match="disk full"):
+        session.restore_drained()
+    monkeypatch.setattr(session, "_save", save)
+    session.restore_drained()
+    assert session.pending == ["interrupted direction", "new direction"]
+    assert json.loads((tmp_path / "pending.json").read_text()) == session.pending

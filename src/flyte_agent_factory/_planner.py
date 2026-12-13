@@ -29,7 +29,7 @@ LABEL_PROJECT = "factory-project"
 
 log = logging.getLogger(__name__)
 #: Engines the router can place work on; a slot for any other engine cannot take a launch.
-ENGINES = ("claude", "codex")
+ENGINES = ("claude", "codex", "gemini")
 
 
 @dataclass(frozen=True)
@@ -118,6 +118,10 @@ class Facts:
     #: item's node id). Admission keeps a pin unless it is exhausted, and says so in the launch reason; an
     #: engine with no credential waits with a reason rather than launch on the other.
     pins: Mapping[str, str] = field(default_factory=dict)
+    #: A live run holds the one Gemini account, so no Gemini capacity is offered until it ends.
+    gemini_busy: bool = False
+    #: The profile's non-secret `[gemini] account` identifier, so a busy wait names whose account is held.
+    gemini_account: str = ""
 
 
 @dataclass(frozen=True)
@@ -352,7 +356,10 @@ def _choose_capacity(
     capacity = adjusted
     best: dict[str, tuple[Capacity, float]] = {}
     for slot in capacity:
-        decision = _router.route("author", {slot.engine: slot.meter}, available=[slot.engine], now=now)
+        # Pinned to its own engine: this probes one login, and the router drops an unpinned Gemini.
+        decision = _router.route(
+            "author", {slot.engine: slot.meter}, available=[slot.engine], now=now, pin=slot.engine
+        )
         candidate = next(c for c in decision.candidates if c.engine == slot.engine)
         if decision.deferred:
             continue
@@ -527,9 +534,21 @@ def plan(facts: Facts) -> Plan:
         if conflict:
             return Reason("file_conflict", conflict, _scope_detail(source))
         pin = facts.pins.get(identity_of(item), "")
+        # Gemini is never a default or an exhaustion fallback: only work pinned to it (the item's pin, else
+        # the profile's coordinator engine) is offered its capacity, and it waits rather than moves: a
+        # busy account never sends the work to another engine, whatever ENGINE_FALLBACK says.
+        wants_gemini = (pin or facts.author_engine) == "gemini"
+        if wants_gemini and free and not any(slot.engine == "gemini" for slot in free):
+            busy = facts.gemini_busy or any(slot.engine == "gemini" for slot in facts.capacity)
+            if not busy:
+                return Reason("pin_unconfigured", "gemini")
+            return Reason("account_busy", f"gemini account {facts.gemini_account}".strip())
         if pin and free and not any(slot.engine == pin for slot in free):
             return Reason("pin_unconfigured", pin)
-        slot, route_reason = _choose_capacity(free, facts.now, pin or facts.author_engine, pin)
+        offered = [slot for slot in free if wants_gemini or slot.engine != "gemini"]
+        slot, route_reason = _choose_capacity(
+            offered, facts.now, pin or facts.author_engine, "gemini" if wants_gemini else pin
+        )
         if slot is None:
             return Reason("no_capacity", detail=route_reason)
         launch = Launch(item, slot.engine, slot.login, files, f"{source}; {route_reason}")

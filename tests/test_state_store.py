@@ -523,3 +523,44 @@ def test_a_snapshot_held_across_a_cache_wipe_raises_a_state_error(tmp_path):
     with pytest.raises(ss.StateError, match="missing object"):
         snap.read("k")
     assert store.read("k", fresh=True) == b"1"
+
+
+def test_transact_redecides_when_remote_rewinds_to_an_ancestor(tmp_path):
+    remote = make_remote(tmp_path)
+    store = make_store(tmp_path, remote=remote)
+    store.write({"first": b"1"}, "first")
+    first = store.snapshot(fresh=True).tip
+    store.write({"second": b"2"}, "second")
+    calls = []
+
+    def decide(snap):
+        calls.append(snap.list())
+        if len(calls) == 1:
+            subprocess.run(
+                ["git", "--git-dir", str(remote), "update-ref", f"refs/heads/{BRANCH}", first],
+                check=True,
+            )
+        return {"result": b"3"}, snap.list()
+
+    assert store.transact(decide, "after rewind") == ["first"]
+    assert calls == [["first", "second"], ["first"]]
+    assert store.list(fresh=True) == ["first", "result"]
+
+
+def test_lost_race_fetches_once_after_backoff(tmp_path, monkeypatch):
+    remote = make_remote(tmp_path)
+    store = make_store(tmp_path, remote=remote)
+    store.write({"base": b"0"}, "base")
+    rival_wins_first_push(monkeypatch, store, tmp_path, {"rival": b"1"})
+    run = store._run
+    fetches = []
+
+    def count_fetches(*args, **kwargs):
+        if args[0] == "fetch":
+            fetches.append(1)
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_run", count_fetches)
+    store.transact(lambda snap: ({"ours": b"2"}, None), "ours")
+    assert len(fetches) == 2  # initial snapshot and the retry, after backoff
+    assert store.list(fresh=True) == ["base", "ours", "rival"]

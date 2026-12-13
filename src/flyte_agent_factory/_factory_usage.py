@@ -22,6 +22,7 @@ counted in `runs_without_hourly_records`, so an operator can tell a quiet week f
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from collections.abc import Iterable, Mapping
@@ -29,10 +30,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from flyte_agent_factory import (
+    _account_safety,
     _factory_base,
     _factory_meters,
     _meter,
+    _router,
     _session_config,
+    _state_store,
     _usage_hours,
 )
 from flyte_agent_factory._errors import REMOTE_ERRORS
@@ -64,6 +68,11 @@ _LIST_LIMIT = 10000
 #: The label every benchmark case run carries (`_bench_flow.LABEL_BENCH`, which imports this module's
 #: importer, so it is not imported here); `test_the_benchmark_label_matches_the_benchmarks` holds them equal.
 _LABEL_BENCH = "factory-bench"
+
+
+async def usage_json(gemini_account: str) -> str:
+    """Build the usage report off the event loop and serialize it for the task."""
+    return json.dumps(await asyncio.to_thread(build_usage_report, gemini_account=gemini_account))
 
 
 async def probe_meter(account: str) -> _meter.Meter:
@@ -340,7 +349,23 @@ def _has_records(estimated: Mapping[str, Any]) -> bool:
     return any(estimated[key] or estimated["five_hour"][key] for key in keys)
 
 
-def build_usage_report(now: float | None = None) -> dict[str, Any]:
+def gemini_safety(account: str) -> dict[str, Any]:
+    """Return the stored flags, or unknown without exposing a storage error's contents."""
+    try:
+        store = _state_store.current()
+        disabled, limited = _account_safety.state(store, account)
+        # A deployed account records under its 64-hex id (the Secret lease requires one); the name alone
+        # is what an offline caller used. Report either.
+        deployed_disabled, deployed_limited = _account_safety.state(
+            store, _account_safety.account_id(account)
+        )
+        disabled, limited = disabled or deployed_disabled, limited or deployed_limited
+        return {"disabled": disabled, "rate_limited": limited, "error": None}
+    except REMOTE_ERRORS as exc:
+        return {"disabled": None, "rate_limited": None, "error": type(exc).__name__}
+
+
+def build_usage_report(now: float | None = None, *, gemini_account: str = "") -> dict[str, Any]:
     """Return `factory.usage`'s answer: per Claude credential, its observed windows and the estimate.
 
     Never raises for a remote failure: what could not be read is named, by error class only, in `errors`.
@@ -371,6 +396,25 @@ def build_usage_report(now: float | None = None) -> dict[str, Any]:
                 "provider_usage": PROVIDER_USAGE,
                 "provider_usage_note": MEASURED_NOTE if measured else PROVIDER_USAGE_NOTE,
                 "estimate": estimated,
+            }
+        )
+    if gemini_account:
+        observed = None
+        safety = gemini_safety(gemini_account)
+        if safety["error"]:
+            errors.append(f"Gemini safety state: {safety['error']}")
+        if safety["rate_limited"]:
+            observed = {"rate_limited": True, "limited_until": None}
+        entries.append(
+            {
+                "account": f"gemini {gemini_account}",
+                "kind": "unknown",
+                "measured": False,
+                "observed": observed,
+                "safety": {"disabled": safety["disabled"]},
+                "provider_usage": "unavailable",
+                "provider_usage_note": _router.GEMINI_NO_QUOTA_NOTE,
+                "estimate": None,
             }
         )
     return {

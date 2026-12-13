@@ -25,6 +25,7 @@ from flyte_agent_factory import (
     _reviewer,
     _seal_session,
     _session_config,
+    _supervise_coordinator,
     _supervise_result,
     _supervise_support,
     _supervise_wait,
@@ -291,12 +292,10 @@ async def _pump(
                                 declared_done = False
                                 notes.append(active.note)
                     journal_snapshot = None
-            if isinstance(proc, AuthorSession):
-                proc.declared_done = declared_done  # the handoff's briefing says whether the work was done
-            hit = getattr(proc, "limit_hit_at", None)
+            hit, limit_text = await _supervise_coordinator.observe(proc, declared_done)
             if hit is not None and hit != seen_limit:
                 seen_limit = hit
-                text_now = getattr(proc, "limit_text", "")
+                text_now = limit_text
                 submission = getattr(proc, "last_submission", None)
                 same_notice = _usage._same_limit_notice(text_now, ended_limit_text)
                 # A refusal inside the episode: a resume was refused.
@@ -614,7 +613,8 @@ async def _pump(
                         if probe_due:
                             # The pod's one probe, as `on_limit` does.
                             _usage.claim_probe(_usage._author_engine)
-                        await proc.submit(message, label="Usage limit reset: resuming")
+                        resume = getattr(proc, "resume", proc.submit)
+                        await resume(message, label="Usage limit reset: resuming")
                     resume_submission = getattr(proc, "last_submission", None)
             if _supervise_support._preflight_resumes != seen_preflight_resumes:
                 seen_preflight_resumes = _supervise_support._preflight_resumes
@@ -966,7 +966,7 @@ async def _pump(
                         "human now: "
                         + (
                             "put one line on what was delivered at the top of your message, and "
-                            if _usage._author_engine == "codex"
+                            if _usage._author_engine != "claude"
                             else "send a PushNotification with one line on what was delivered, then "
                         )
                         + f'`ask-human --timeout {_session_config.RELEASE_IDLE_S} "<what you delivered, '

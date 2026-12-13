@@ -3259,9 +3259,13 @@ def test_an_answer_only_sub_agent_is_told_its_files_are_discarded():
     assert "throwaway copy" in mem and "final message is your entire answer" in mem
     assert "handed back" not in mem and "short report" not in mem
     assert "handed back" in _subagent_run._subagent_memory()
-    src = inspect.getsource(agent.subagent.func)
-    assert "_subagent_memory(answer_only=answer_only)" in src
-    assert "Your final message is your entire answer" in src
+    from flyte_agent_factory import _claude_worker, _gemini_worker
+
+    assert "answer_only=answer_only" in inspect.getsource(agent.subagent.func)
+    for worker in (_claude_worker.run, _subagent_run._run_codex, _gemini_worker.run):
+        src = inspect.getsource(worker)
+        assert "_subagent_memory(answer_only" in src
+        assert "Your final message is your entire answer" in src
 
 
 @pytest.mark.real_planner
@@ -4595,6 +4599,10 @@ async def test_session_exit_records_review_state_and_cancels_review(
 
     monkeypatch.setattr(_supervise_support, "_done_preflight", ready)
     monkeypatch.setattr(_supervise_support, "_run_declared_checks", ready)
+    # The gate's harness check runs git over the real checkout, synchronously; on a large workspace
+    # under load that alone outlasted the wait for the review below. This test is about exit and review.
+    monkeypatch.setattr(_gates, "resolve_base", lambda *_a: "")
+    monkeypatch.setattr(_gates, "changed_test_harness", lambda *_a: [])
     monkeypatch.setattr(_session_config, "_checks_rel", lambda *_a: str(tmp_path / "checks.sh"))
     (tmp_path / "checks.sh").write_text("exit 0\n")
     monkeypatch.setattr(_review, "_review_round", review)

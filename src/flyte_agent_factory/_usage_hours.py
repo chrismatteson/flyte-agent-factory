@@ -104,11 +104,11 @@ def read_ledger(now: float) -> dict[str, Hours]:
 
 
 def record_subagent(rec: Mapping[str, Any], account: str, at: float) -> None:
-    """Add one sub-agent result to the hourly ledger under `account`; a Codex result is not Claude usage.
+    """Add one sub-agent result to the hourly ledger under `account`; Codex or Gemini results are skipped.
 
-    Claude results name no engine (the trailer predates engines) or `claude`; Codex results say `codex`.
+    Claude results name no engine (the trailer predates engines) or `claude`; the others name theirs.
     """
-    if rec.get("engine") == "codex":
+    if rec.get("engine") in ("codex", "gemini"):
         return
     ledger = read_ledger(at)
     add(ledger.setdefault(account, {}), at, rec, _coerce_count(rec.get("cost_usd")))

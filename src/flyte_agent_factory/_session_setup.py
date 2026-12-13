@@ -32,6 +32,7 @@ from flyte_agent_factory import (
     _github,
     _github_mode,
     _local_browser,
+    _names,
     _policy,
     _project_folder,
     _pull_requests,
@@ -70,6 +71,33 @@ from flyte_agent_factory.browser import (
 )
 
 _ASSETS = Path(__file__).parent / "_assets"
+
+
+def has_conversation(config_dir: Path) -> bool:
+    """Whether there is actually a transcript for `--continue` to resume.
+
+    Restored state only proves a config dir came back, not that a conversation
+    got far enough to be resumable. Passing `--continue` without one makes
+    Claude Code print "No conversation found to continue" and exit within
+    milliseconds -- which, under `retries`, is a crash loop rather than a
+    failure.
+    """
+    projects = config_dir / "projects"
+    if not projects.is_dir():
+        return False
+    return any(p.stat().st_size > 0 for p in projects.rglob("*.jsonl"))
+
+
+def session_argv_candidates(base: list[str], *, resume: bool) -> list[list[str]]:
+    """Argv variants to try, most-preferred first.
+
+    Resuming is attempted first when there is something to resume, with a plain
+    start as the fallback -- the on-disk transcript layout is a Claude Code
+    internal, so `has_conversation` is a good guess rather than a guarantee.
+    """
+    if resume:
+        return [[*base, "--continue"], list(base)]
+    return [list(base)]
 
 
 def write_author_settings() -> None:
@@ -226,6 +254,11 @@ def _install_bridge_commands(
         "end-project": ("flyte_agent_factory._bridge", "main", ["end"]),
         "ci-status": ("flyte_agent_factory._bridge", "main", ["ci-status"]),
     }
+    if _names.getenv(_session_config.GEMINI_ACCOUNT_ENV).strip():
+        # The operator's lease reset (docs/engines.md, "Dead lease holder"), only where Gemini is deployed.
+        commands["gemini-lease"] = ("flyte_agent_factory.gemini_lease", "main", [])
+    else:
+        (bin_dir / "gemini-lease").unlink(missing_ok=True)
     if grants:
         commands["credential-grant"] = ("flyte_agent_factory._grants_cli", "main", [])
     else:
@@ -756,7 +789,12 @@ _branch_sync_problem = ""
 
 def _delegate_setting(engine: str) -> str:
     """`model/effort` a delegation will run on, for the dashboard only."""
-    setting = _policy.resolve_codex("delegate") if engine == "codex" else _policy.DEFAULTS["author"]
+    if engine == "codex":
+        setting = _policy.resolve_codex("delegate")
+    elif engine == "gemini":
+        setting = _policy.resolve_gemini("delegate")
+    else:
+        setting = _policy.DEFAULTS["author"]
     return f"{engine} {setting.model or 'default'}/{setting.effort or 'default'}"
 
 

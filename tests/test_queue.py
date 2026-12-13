@@ -190,12 +190,12 @@ def test_lease_uses_current_time_after_a_rejected_push(queue_state, state_store,
     clock = [1000.0]
     pushed: list[str] = []
 
-    def push(self, commit):
+    def push(self, commit, tip):
         if self is state_store and not pushed:
             pushed.append(commit)
             rival.write({"unrelated": b"v"}, "rival")
             clock[0] = 1400.0
-        return real_push(self, commit)
+        return real_push(self, commit, tip)
 
     monkeypatch.setattr(time, "time", lambda: clock[0])
     monkeypatch.setattr(type(state_store), "_push", push)
@@ -209,8 +209,8 @@ def test_lease_renews_if_final_push_outlasts_lease(queue_state, state_store, mon
     clock = [1000.0]
     pushed: list[str] = []
 
-    def push(self, commit):
-        result = real_push(self, commit)
+    def push(self, commit, tip):
+        result = real_push(self, commit, tip)
         if self is state_store and not pushed:
             pushed.append(commit)
             clock[0] = 1400.0
@@ -227,8 +227,8 @@ def test_lease_fails_if_both_pushes_outlast_lease(queue_state, state_store, monk
     real_push = type(state_store)._push
     clock = [1000.0]
 
-    def push(self, commit):
-        result = real_push(self, commit)
+    def push(self, commit, tip):
+        result = real_push(self, commit, tip)
         if self is state_store:
             clock[0] += 400.0
         return result
@@ -248,14 +248,14 @@ def test_a_taker_that_loses_the_race_for_the_lease_finds_the_winner(
     real_push = type(state_store)._push
     pushes: list[str] = []
 
-    def rival_pushes_first(self, commit):
+    def rival_pushes_first(self, commit, tip):
         if self is state_store:  # the rival's own push goes through untouched
             first = not pushes
             pushes.append(commit)
             if first:
                 lease = json.dumps({"holder": "b", "expires": 5000}).encode()
                 rival.write({"queue/.dispatch-lease.json": lease}, "b")
-        return real_push(self, commit)
+        return real_push(self, commit, tip)
 
     monkeypatch.setattr(type(state_store), "_push", rival_pushes_first)
     assert _queue.take_lease(queue_state, "a", now=1000) == "b"

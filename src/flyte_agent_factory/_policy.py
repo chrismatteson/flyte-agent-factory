@@ -108,6 +108,9 @@ def argv(setting: Setting) -> list[str]:
     return out
 
 
+_MODEL_ID = re.compile(r"[A-Za-z0-9][\w.:/\[\]-]*")
+
+
 CODEX_EFFORTS = ("minimal", "low", "medium", "high", "xhigh")
 # Review and planning need careful reasoning; mechanical implementation benefits
 # from medium effort. Leave models unpinned so Codex owns its supported default.
@@ -139,7 +142,7 @@ def resolve_codex(
     model = read(f"{prefix}_MODEL").strip()
     effort = read(f"{prefix}_EFFORT").strip()
     default_effort = {"max": "xhigh"}.get(claude_effort, claude_effort) or base.effort
-    if model and not re.fullmatch(r"[A-Za-z0-9][\w.:/\[\]-]*", model):
+    if model and not _MODEL_ID.fullmatch(model):
         if warn:
             warn("⚠️", f"AGENT_FACTORY_{prefix}_MODEL misconfigured: {model!r}; using Codex default")
         model = base.model
@@ -206,6 +209,10 @@ def _build_policy_keys() -> frozenset[str]:
     for role in codex_roles:
         keys |= {f"{_key(role)}_CODEX_MODEL", f"{_key(role)}_CODEX_EFFORT"}
     keys |= {f"{_key(purpose)}_ENGINE" for purpose in _ENGINE_PURPOSES}
+    # `resolve_gemini` is asked by the same roles and purposes as `resolve_codex`, plus the documented
+    # `JUDGE_GEMINI_MODEL` (`docs/engines.md`); an empty model leaves agy's default.
+    gemini_roles = (*CODEX_DEFAULTS, *codex_roles, *_ENGINE_PURPOSES)
+    keys |= {f"{_key(role)}_GEMINI_{part}" for role in gemini_roles for part in ("MODEL", "THINKING")}
     return frozenset(keys)
 
 
@@ -215,8 +222,15 @@ def _build_policy_keys() -> frozenset[str]:
 POLICY_KEYS = _build_policy_keys()
 
 
-#: Policy keys that name an engine: the coordinator's, and its old name.
-ENGINE_KEYS = ("COORDINATOR_ENGINE", "AUTHOR_ENGINE")
+#: Policy keys that pin an engine: the coordinator's, its old name, and each role's or purpose's
+#: `<ROLE>_ENGINE`. Not `QA_DIFFERENT_ENGINE` (a switch) or `ADMITTED_ENGINE` (a note).
+ENGINE_KEYS = tuple(
+    sorted(
+        k
+        for k in POLICY_KEYS
+        if k.endswith("_ENGINE") and k not in ("QA_DIFFERENT_ENGINE", "ADMITTED_ENGINE")
+    )
+)
 #: Policy keys read as numbers, with the check their reader applies (the readers fall back to a default
 #: on a bad value; a profile fails instead). `PARK_RELEASE_MIN`: 0 keeps a parked session for ever.
 NUMERIC_POLICY: Mapping[str, tuple[type[int] | type[float], float, str]] = MappingProxyType(
@@ -247,6 +261,9 @@ def suggest_nearest_key(key: str) -> str:
     concern, _, part = key.partition("_")
     if concern.lower() in JUDGE_CONCERNS and part in ("MODEL", "EFFORT"):
         return f" (did you mean JUDGE_{part}?)"
+    # The coordinator's Gemini keys are the AUTHOR_ ones (as for Codex); difflib would point at CRAFT_.
+    if key in ("COORDINATOR_GEMINI_MODEL", "COORDINATOR_GEMINI_THINKING"):
+        return f" (did you mean AUTHOR{key.removeprefix('COORDINATOR')}?)"
     near = difflib.get_close_matches(key, POLICY_KEYS, n=5)
     # A typo keeps the shape: prefer as many words (`REVEIW_MODEL` is `JUDGE_MODEL`, not `DEV_CODEX_MODEL`).
     near = [k for k in near if k.count("_") == key.count("_")] or near
@@ -256,3 +273,33 @@ def suggest_nearest_key(key: str) -> str:
 def is_claude_model(model: str) -> bool:
     """Return a Claude alias or id (`sonnet`, `opusplan`, `sonnet[1m]`, `claude-...`), never sent to Codex."""
     return model.lower().startswith(("claude", "sonnet", "opus", "haiku", "fable"))
+
+
+#: What `agy --effort` accepts (its headless docs and `agy --help`, docs/gemini-cli-flags.md). agy has no
+#: other thinking control; the setting is named `THINKING`, the Setting's `effort` carries it to `--effort`.
+GEMINI_THINKING = ("low", "medium", "high", "xhigh", "max")
+
+
+def resolve_gemini(role: str) -> Setting:
+    """Read a role's optional Gemini model and thinking level; empty leaves agy's own default."""
+    key = re.sub(r"[^A-Z0-9]", "_", role.upper())
+    name = f"{key}_GEMINI_MODEL"
+    # The judges' concerns fall back to the shared JUDGE_ keys, each of model and thinking on its own.
+    judge = role.lower() in JUDGE_CONCERNS
+    model = read(name).strip()
+    if not model and judge:
+        name = "JUDGE_GEMINI_MODEL"
+        model = read(name).strip()
+    if model and not _MODEL_ID.fullmatch(model):
+        raise ValueError(f"AGENT_FACTORY_{name} misconfigured: {model!r}")
+    think_key = f"{key}_GEMINI_THINKING"
+    thinking = read(think_key).strip().lower()
+    if not thinking and judge:
+        think_key = "JUDGE_GEMINI_THINKING"
+        thinking = read(think_key).strip().lower()
+    if thinking and thinking not in GEMINI_THINKING:
+        raise ValueError(
+            f"AGENT_FACTORY_{think_key} misconfigured: {thinking!r}; "
+            f"valid values: {', '.join(GEMINI_THINKING)}"
+        )
+    return Setting(model, thinking)

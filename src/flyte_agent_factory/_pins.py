@@ -17,7 +17,7 @@ from pathlib import Path
 
 from flyte_agent_factory import _names, _policy, _profile, _session_config
 
-_ENGINES = ("claude", "codex")
+_ENGINES = ("claude", "codex", "gemini")
 
 #: The `engine` task input of `agent.project`; it sets this once at start.
 engine_input = ""

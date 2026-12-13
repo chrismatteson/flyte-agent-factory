@@ -500,3 +500,25 @@ def test_the_retired_judge_codex_keys_name_the_per_concern_keys_that_replace_the
         in message
     )
     assert "CRAFT_CODEX_MODEL)" in message
+
+
+@pytest.mark.parametrize("part", ["MODEL", "THINKING"])
+@pytest.mark.parametrize("slot", [False, True], ids=["policy", "slots.policy"])
+def test_a_coordinator_gemini_key_points_at_the_author_key_the_coordinator_reads(part, slot):
+    key = f"COORDINATOR_GEMINI_{part}"
+    section = "slots.policy" if slot else "policy"
+    assert key not in _policy.POLICY_KEYS
+    with pytest.raises(_profile.ProfileError) as exc:
+        _profile.parse(_with_policy(f'{key} = "x"\n', slot=slot), "profile.toml")
+    assert str(exc.value) == (
+        f"profile.toml: unknown key in [{section}]: {key} (did you mean AUTHOR_GEMINI_{part}?)"
+    )
+
+
+@pytest.mark.parametrize("part", ["MODEL", "THINKING"])
+def test_a_coordinator_gemini_key_in_a_launch_policy_gets_the_same_hint(part):
+    with pytest.raises(ValueError) as exc:
+        _factory_policy.normalize_policy({f"COORDINATOR_GEMINI_{part}": "x"})
+    assert str(exc.value).endswith(
+        f"unknown key in [policy]: COORDINATOR_GEMINI_{part} (did you mean AUTHOR_GEMINI_{part}?)"
+    )

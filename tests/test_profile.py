@@ -2080,3 +2080,48 @@ def test_lane_concurrency_reaches_the_lane_launcher_environment(monkeypatch):
     monkeypatch.setenv("AGENT_FACTORY_LANE_CONCURRENCY", pod_env["AGENT_FACTORY_LANE_CONCURRENCY"])
     _, launcher_env = _gate_tests._launcher_command(Path("fast.xml"), ["-m", "not slow"])
     assert launcher_env["AGENT_FACTORY_LANE_CONCURRENCY"] == "1"
+
+
+def test_gemini_policy_parses_global_and_slot_overrides():
+    text = (
+        EXAMPLE.read_text()
+        .replace(
+            "[policy]\n",
+            '[policy]\nCOORDINATOR_ENGINE = " Gemini "\nAUTHOR_GEMINI_MODEL = "gemini-author"\n',
+            1,
+        )
+        .replace(
+            '# [slots.policy]\n# CRAFT_ENGINE = "codex"',
+            '[slots.policy]\nJUDGE_GEMINI_MODEL = "gemini-review"\n# CRAFT_ENGINE = "codex"',
+            1,
+        )
+        # A Gemini pin needs the account and its credential (C24), so this profile configures them.
+        + '\n[gemini]\naccount = "account-a"\n[gemini.credential]\nbackend = "kubernetes"\n'
+        + 'namespace = "agents"\nname = "gemini.login"\nkey = "token.json"\n'
+    )
+    profile = _profile.parse(text, "example.toml")
+    assert profile.policy["COORDINATOR_ENGINE"] == "gemini"
+    assert profile.policy_env_for(profile.slots[1])["AGENT_FACTORY_JUDGE_GEMINI_MODEL"] == "gemini-review"
+    assert profile.policy_env["AGENT_FACTORY_AUTHOR_GEMINI_MODEL"] == "gemini-author"
+
+
+@pytest.mark.parametrize("section", ["policy", "slots.policy"])
+@pytest.mark.parametrize("value", ["-bad", "bad model", "model;command"])
+def test_profile_rejects_malformed_gemini_model(section, value):
+    if section == "policy":
+        text = EXAMPLE.read_text().replace("[policy]\n", f'[policy]\nJUDGE_GEMINI_MODEL = "{value}"\n', 1)
+    else:
+        text = EXAMPLE.read_text().replace(
+            '# [slots.policy]\n# CRAFT_ENGINE = "codex"',
+            f'[slots.policy]\nJUDGE_GEMINI_MODEL = "{value}"\n# CRAFT_ENGINE = "codex"',
+            1,
+        )
+    with pytest.raises(_profile.ProfileError, match="JUDGE_GEMINI_MODEL"):
+        _profile.parse(text, "example.toml")
+
+
+@pytest.mark.parametrize("key", ["DELEGATE_ENGINE", "JUDGE_ENGINE", "CRAFT_ENGINE"])
+def test_profile_rejects_malformed_role_engine(key):
+    text = EXAMPLE.read_text().replace("[policy]\n", f'[policy]\n{key} = "unknown"\n', 1)
+    with pytest.raises(_profile.ProfileError, match=key):
+        _profile.parse(text, "example.toml")

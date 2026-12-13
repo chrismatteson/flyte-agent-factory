@@ -5,7 +5,6 @@
 UI, from `flyte signal`, or programmatically with
 `flyte.remote.Condition.signal` -- which is what makes it answerable by the chat
 agent that started the project, not just by a person.
-
 The catch is that conditions can only be created from inside a task context, and
 the Claude Code session is a *subprocess* of that task. So the session doesn't
 create conditions itself; it calls a tiny CLI that drops a request file, and the
@@ -48,7 +47,7 @@ import flyte.errors
 
 # Keep runtime imports usable when deployment tools load this file by path.
 if TYPE_CHECKING:
-    from . import _names
+    from . import _bridge_alert, _names
 
     # `X as X`: re-exported, other modules and tests import these from here.
     from ._bridge_common import _EXIT_ANSWERED_IN_WORDS as _EXIT_ANSWERED_IN_WORDS
@@ -68,7 +67,7 @@ if TYPE_CHECKING:
     from ._errors import REMOTE_ERRORS
     from ._judgement import Judgement
 else:
-    from flyte_agent_factory import _names
+    from flyte_agent_factory import _bridge_alert, _names
     from flyte_agent_factory._bridge_common import (
         _EXIT_ANSWERED_IN_WORDS,
         _EXIT_NO_ANSWER,
@@ -1391,6 +1390,9 @@ class Bridge(TriageMixin):
         """Keep the shared counter ahead of `used`, which `open_condition` advanced past a collision."""
         self._seq = max(self._seq, used)
 
+    async def alert_owner(self, text: str, timeout_s: float) -> None:
+        await _bridge_alert.alert_owner(self, text, timeout_s, open_condition, redact_tokens)
+
     def notify_owner(self, text: str, timeout_s: float) -> str:
         """Open a question in Union on the supervisor's behalf; return its request id.
 
@@ -1398,8 +1400,7 @@ class Bridge(TriageMixin):
         the same request file as `ask-human`, so it is serviced, timed out and closed like any ask.
         """
         request_id = f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
-        # Nothing waits on this ask, as `ask-human` would. The marker makes `_service` hand an answer to
-        # the session's inbox as a late one instead of leaving it in a file nobody reads.
+        # With no CLI waiting, `_service` delivers the answer to the session inbox as a late one.
         _write_atomic(
             gave_up_path(self.root / ANSWERS / f"{request_id}.json"),
             {"id": request_id, "gave_up_at": time.time()},
@@ -1410,6 +1411,7 @@ class Bridge(TriageMixin):
                 "id": request_id,
                 "question": text,
                 "kind": "text",
+                "owner_notification": True,
                 "supersedes": [],
                 "timeout_s": timeout_s,
                 "created_at": time.time(),

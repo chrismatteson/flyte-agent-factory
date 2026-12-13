@@ -9,7 +9,7 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-from flyte_agent_factory import _dashboard, _github_mode, _profile_oss, _profile_union, _state
+from flyte_agent_factory import _dashboard, _factory_usage, _github_mode, _profile_oss, _profile_union, _state
 from flyte_agent_factory._profile import IDENTITIES_ENV, Profile
 
 _HTML_ROW = re.compile(r"<tr><td><code>([^<]*)</code></td><td>([^<]*)</td><td>(.*?)</td></tr>", re.DOTALL)
@@ -73,7 +73,14 @@ def status_fields(profile: Profile, env: Mapping[str, str]) -> dict[str, Any]:
         recorded = json.loads(env.get(IDENTITIES_ENV) or "[]")
     except ValueError:  # status must not fail on a garbled value
         recorded = []
-    return {**github_fields(profile, env), **union_fields(profile, {"identities": recorded})}
+    result = {**github_fields(profile, env), **union_fields(profile, {"identities": recorded})}
+    if profile.gemini_account:
+        safety = _factory_usage.gemini_safety(profile.gemini_account)
+        result["gemini"] = {
+            "account": profile.gemini_account,
+            **{k: v for k, v in safety.items() if k != "error" or v},
+        }
+    return result
 
 
 def phase_fields(phase: dict[str, Any]) -> dict[str, Any]:

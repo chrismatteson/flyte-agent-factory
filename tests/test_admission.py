@@ -1,11 +1,14 @@
 """Single-writer scheduling, including the submission windows Flyte cannot deduplicate."""
 
 import asyncio
+import dataclasses
 from types import SimpleNamespace
 
 import pytest
 
-from flyte_agent_factory import _admission
+from flyte_agent_factory import _admission, _factory_base, _factory_policy
+from flyte_agent_factory import _factory as factory
+from tests.test_concurrency import GEMINI_TEXT, token_profile
 
 
 class Records:
@@ -204,3 +207,34 @@ async def test_async_records_keep_intent_before_submit_and_done_after_terminal()
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.fixture
+def shared_without_gemini(flyte_world, monkeypatch):
+    """A shared profile whose policy pins Gemini after `[gemini]` was removed."""
+    profile = dataclasses.replace(
+        token_profile(GEMINI_TEXT),
+        gemini_account="",
+        gemini_target=None,
+        policy={"COORDINATOR_ENGINE": "gemini"},
+        state=_factory_base.PROFILE.state,
+    )
+    monkeypatch.setattr(_factory_base, "PROFILE", profile)
+    monkeypatch.setattr(_factory_base, "SLOTS", profile.tasks)
+    return flyte_world
+
+
+def test_a_gemini_pin_without_an_account_is_held_not_started(shared_without_gemini):
+    """It would run on Claude, so the request waits with the reason, on a shared profile too."""
+    result = factory.launch_project("brief", "alpha")
+    assert result["status"] == "queued"
+    assert shared_without_gemini.created == []
+    waiting = next(e for e in factory.queue_view()["queue"] if e["name"] == "alpha")
+    assert waiting["wait"]["code"] == "no_token"
+    assert _factory_policy.word_no_token_message("gemini") in waiting["wait_reason"]
+
+
+def test_a_launch_pinning_a_role_to_gemini_without_an_account_is_refused(shared_without_gemini):
+    """`prepare_launch` refuses a role pin, not only the coordinator's: the router would drop it."""
+    with pytest.raises(ValueError, match="JUDGE_ENGINE pins gemini, but this profile has no gemini"):
+        factory.prepare_launch("brief", "alpha", policy={"JUDGE_ENGINE": "gemini"})

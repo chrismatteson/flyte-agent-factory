@@ -1282,6 +1282,32 @@ async def test_a_failing_cross_check_engine_reviews_on_the_builders_engine(wired
     assert any("cross-check unavailable: codex failing; reviewed on claude" in row for row in rows), rows
 
 
+async def test_a_failing_gemini_pinned_judge_is_not_reviewed_on_another_engine(wired, monkeypatch):
+    # A Gemini call is always a pin (C26): "preferred, not required" never applies to it, so the owner's
+    # "rather than falling back silently" holds and a failed judge is not a PASS.
+    calls = []
+
+    async def raw(**kwargs):
+        calls.append(kwargs["engine"])
+        raise RuntimeError("Gemini worker failed")
+
+    monkeypatch.setattr(_reviewer, "_call_reviewer_raw", raw)
+    monkeypatch.setattr(_usage, "_author_engine", "claude")
+    monkeypatch.setattr(_usage, "_author_engines", lambda: ("claude", "codex", "gemini"))
+    monkeypatch.setenv("AGENT_FACTORY_JUDGE_ENGINE", "gemini")
+    monkeypatch.setenv("AGENT_FACTORY_CORRECTNESS_ENGINE", "gemini")
+    outcomes: dict[str, _review._JudgeOutcome] = {}
+    timeline = _timeline._Timeline()
+    _, passed, _ = await _review._one_judge(
+        "correctness", "i", cast(Any, None), "b", "", 1, timeline, outcomes=outcomes
+    )
+    assert calls and set(calls) == {"gemini"}
+    assert not passed
+    assert outcomes["correctness"].outcome != _review.PASS
+    rows = [text for _, _, text in timeline._rows]
+    assert not any("reviewed on" in row for row in rows), rows
+
+
 async def test_a_failing_builder_engine_is_not_retried_as_a_cross_check(wired, monkeypatch):
     # Only a cross-check falls back: a call already on the builder's engine raises as before.
     async def raw(**kwargs):
@@ -1414,3 +1440,121 @@ def test_exhausted_engine_never_chosen_across_attempts(preferred, pin):
     for attempt in range(5):
         decision = route("author", meters=meters, now=NOW + attempt * 1800, preferred=preferred, pin=pin)
         assert decision.engine == "claude", (attempt, decision.row())
+
+
+def test_gemini_is_never_an_exhaustion_fallback_but_a_pinned_call_takes_it():
+    exhausted = {"claude": claude(limited=NOW + 900), "codex": codex(limited=NOW + 1800)}
+    decision = route(meters=exhausted, available=("claude", "codex", "gemini"), preferred="claude")
+    assert decision.deferred and decision.retry_at == NOW + 900
+    pinned = route(meters=exhausted, available=("claude", "codex", "gemini"), pin="gemini")
+    assert pinned.engine == "gemini"
+    gemini = next(c for c in pinned.candidates if c.engine == "gemini")
+    assert gemini.state == "unknown" and gemini.headroom is None
+
+
+@pytest.mark.parametrize("role", ["author", "planner", "subagent", "delegate", "correctness", "craft"])
+@pytest.mark.parametrize("builders", [(), ("claude",), ("codex",)])
+@pytest.mark.parametrize("claude_limited", [False, True])
+def test_unpinned_calls_never_reach_gemini(role, builders, claude_limited):
+    meters = {"claude": claude(limited=NOW + 900) if claude_limited else claude(95), "codex": codex(5)}
+    for preferred in ("", "claude", "gemini"):
+        decision = route(
+            role, meters, available=("claude", "codex", "gemini"), builders=builders, preferred=preferred
+        )
+        assert decision.engine != "gemini", decision.row()
+
+
+def test_a_judge_pinned_to_gemini_gets_it_even_as_the_different_engine():
+    decision = route("correctness", {}, available=("claude", "gemini"), builders=("claude",), pin="gemini")
+    assert decision.engine == "gemini"
+
+
+def test_gemini_pin_does_not_make_it_available():
+    decision = route(available=("claude", "codex"), pin="gemini")
+    assert decision.engine == "claude"
+    assert "pin gemini ignored: not configured" in decision.reason
+
+
+def test_gemini_refusal_with_unknown_reset_defers_and_polls():
+    decision = route(
+        available=("claude", "codex", "gemini"),
+        meters={"claude": claude(limited=NOW + 900), "codex": codex(limited=NOW + 1800)},
+        pin="gemini",
+        exclude=("gemini",),
+        retry_s=123,
+    )
+    assert decision.deferred and decision.retry_at == NOW + 123
+    assert "gemini refused" in decision.reason
+    assert next(c for c in decision.candidates if c.engine == "gemini").usable_at is None
+
+
+def test_gemini_unknown_quota_preserves_preference_and_cross_check():
+    available = ("claude", "codex", "gemini")
+    meters = {"claude": claude(90), "codex": codex(10)}
+    assert route(meters=meters, available=available, preferred="claude").engine == "claude"
+    decision = route(
+        "correctness", meters, available=available, builders=("claude",), preferred="gemini", pin="gemini"
+    )
+    assert decision.engine == "gemini"
+
+
+def test_usage_routes_to_explicitly_available_gemini(wired, monkeypatch):
+    wired.store.latest["claude"].limited_until = wired.now + 900
+    wired.store.latest["codex"].limited_until = wired.now + 1800
+    monkeypatch.setattr(_usage, "_author_engines", lambda: ("claude", "codex", "gemini"))
+    assert _usage._route("planner", None).deferred  # no pin: Gemini is not the fallback for two limits
+    monkeypatch.setenv("AGENT_FACTORY_PLANNER_ENGINE", "gemini")
+    decision = _usage._route("planner", None)
+    assert decision.engine == "gemini"
+    assert next(c for c in decision.candidates if c.engine == "gemini").headroom is None
+
+
+@pytest.mark.parametrize("purpose", ["correctness", "completeness", "craft", "delegate", "planner"])
+def test_usage_never_routes_an_unpinned_role_to_gemini(wired, monkeypatch, purpose):
+    """Gemini deployed, QA on a different engine from the builder, Claude limited or not: still no Gemini."""
+    monkeypatch.setattr(_usage, "_author_engines", lambda: ("claude", "gemini"))
+    monkeypatch.setattr(_usage, "_author_engine", "claude")
+    assert _usage._route(purpose, None).engine == "claude"
+    wired.store.latest["claude"].limited_until = wired.now + 900
+    assert _usage._route(purpose, None).engine != "gemini"
+
+
+def test_gemini_unknown_reset_is_reported_when_recording_refusal(wired, monkeypatch, capsys):
+    monkeypatch.setattr(_usage, "_reset_at", lambda *args: None)
+    _usage._note_engine_limit("gemini", "HTTP 429")
+    assert "gemini reset time unknown" in capsys.readouterr().out
+    assert wired.store.latest["gemini"].limited_until is not None
+
+
+async def test_direct_gemini_pin_resolves_model_and_fallback(monkeypatch):
+    from flyte_agent_factory import _subagent_run
+
+    async def no_meters():
+        return {}
+
+    monkeypatch.setattr(_subagent_run, "_read_direct_meters", no_meters)
+    monkeypatch.setenv("AGENT_FACTORY_PLANNER_GEMINI_MODEL", "gemini-test")
+    monkeypatch.setenv("AGENT_FACTORY_PLANNER_CODEX_MODEL", "codex-test")
+    chosen, model, effort, _ = await _subagent_run._route_direct_subagent(
+        "planner", "gemini", "opus", "high", available=("gemini", "codex")
+    )
+    assert (chosen, model, effort) == ("gemini", "gemini-test", "")
+    chosen, model, _, _ = await _subagent_run._route_direct_subagent(
+        "planner",
+        "gemini",
+        model,
+        effort,
+        available=("gemini", "codex"),
+        refusals={"gemini": time.time() + 3600},
+    )
+    assert (chosen, model) == ("codex", "codex-test")
+
+
+@pytest.mark.parametrize("fallback, expected", [(False, None), (True, "claude")])
+def test_disabled_gemini_role_pin_reaches_router(wired, monkeypatch, fallback, expected):
+    monkeypatch.setenv("AGENT_FACTORY_PLANNER_ENGINE", "gemini")
+    monkeypatch.setattr(_usage, "_author_engines", lambda: ("claude",))
+    monkeypatch.setattr(_usage, "_hard_pins", not fallback)
+    decision = _usage._route("planner", None)
+    assert decision.engine == expected
+    assert "pin gemini" in decision.reason

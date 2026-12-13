@@ -1715,6 +1715,50 @@ async def test_report_usage_keeps_the_dashboard_loops_measured_flag(tmp_path, mo
         assert "without the coordinator (not measured)" in text
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("engine", ["claude", "codex"])
+async def test_dashboard_and_round_report_coordinator_usage(tmp_path, monkeypatch, engine):
+    monkeypatch.setattr(_session_config, "CONFIG_DIR", tmp_path)
+    monkeypatch.setattr(_session_config, "WORKSPACE", tmp_path / "work")
+    monkeypatch.setattr(_usage, "_author_engine", engine)
+    monkeypatch.setattr(_session_config, "_load_usage", lambda: None)
+    split = {
+        "coordinator": {
+            **dict.fromkeys(_session_config._USAGE_FIELDS, 0.0),
+            "output_tokens": 5.0,
+            "modelUsage": {},
+        },
+        "helpers": {
+            **dict.fromkeys(_session_config._USAGE_FIELDS, 0.0),
+            "output_tokens": 2.0,
+            "modelUsage": {},
+        },
+    }
+    monkeypatch.setattr(_usage, "_author_usage_split", lambda *a, **k: split)
+
+    async def nothing(*a, **k):
+        return None
+
+    monkeypatch.setattr(_supervise_support, "_refresh_child_usage", nothing)
+    monkeypatch.setattr(_supervise_support, "_refresh_deliverables", nothing)
+    monkeypatch.setattr(_supervise_support, "_refresh_queue", nothing)
+    stop = asyncio.Event()
+    timeline = timeline_for()
+
+    async def flush(force=False):
+        stop.set()
+
+    timeline.flush = flush
+    await asyncio.wait_for(_supervise_support._dashboard_loop(timeline, stop, every=0), timeout=30)
+    for report in (False, True):
+        if report:
+            _usage._report_usage(1, timeline)
+        assert timeline.coordinator_measured is True
+        assert timeline.coordinator_usage["output_tokens"] == 5.0
+        assert timeline.helper_usage["output_tokens"] == 2.0
+        assert timeline.author_usage["output_tokens"] == 7.0
+
+
 def test_report_usage_keeps_a_nonzero_codex_coordinator_measured(monkeypatch):
     monkeypatch.setattr(_usage, "_author_engine", "codex")
     monkeypatch.setattr(_session_config, "_load_usage", lambda: None)

@@ -17,7 +17,14 @@ from pathlib import Path
 
 import pytest
 
-from flyte_agent_factory import _instructions, _session_config, _session_setup, _supervise_support, agent
+from flyte_agent_factory import (
+    _delivery,
+    _instructions,
+    _session_config,
+    _session_setup,
+    _supervise_support,
+    agent,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "src" / "flyte_agent_factory"
@@ -233,17 +240,25 @@ def test_narration_guidance_states_the_measured_cost():
     assert "5-8 minutes per line" in note and "child action" in note and "at most two" in note
 
 
-def test_tracked_root_markdown_is_only_readme_and_agents():
-    """Keep root documents limited to the repository and delivery interfaces."""
+def _assert_public_root_markdown(root: Path, export: Path):
     tracked = subprocess.run(
-        ["git", "ls-files", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True
+        ["git", "ls-files", "*.md"], cwd=root, capture_output=True, text=True, check=True
     ).stdout.split()
     root_docs = {p for p in tracked if "/" not in p}
+    delivery = _delivery.load(root)
+    if delivery:
+        # Apply the same exclusions as an export, without touching the checkout.
+        export.mkdir()
+        for name in root_docs:
+            (export / name).touch()
+        _delivery.drop_harness(export, delivery)
+        root_docs = {p.name for p in export.iterdir()}
     # AGENTS.md is allowed, not required: it is not tracked in this repo yet. CONTRIBUTING.md and SECURITY.md
     # are the community files GitHub shows a public repository's visitors (#110 asks for them at the root);
     # each is a short pointer to its page under docs/. REPORT.md is the project report its brief names at
     # this path (issue #49: "answer the issue's open questions in REPORT.md").
-    # SUMMARY.md may be present in a workspace promotion, but is absent in the delivered repository.
+    # SUMMARY.md may be present in a workspace promotion only because the delivery drops it (`HARNESS_NAMES`
+    # with `path = "."`, applied above); it is absent in the delivered repository, so it is not allowed here.
     assert "README.md" in root_docs
     assert root_docs <= {
         "README.md",
@@ -251,8 +266,30 @@ def test_tracked_root_markdown_is_only_readme_and_agents():
         "CONTRIBUTING.md",
         "SECURITY.md",
         "REPORT.md",
-        "SUMMARY.md",
     }
+
+
+def test_tracked_root_markdown_is_only_readme_and_agents(tmp_path):
+    """One README; every other document lives under docs/."""
+    _assert_public_root_markdown(ROOT, tmp_path / "export")
+
+
+@pytest.mark.parametrize("delivery_path", [None, ".", "target"])
+def test_root_markdown_follows_delivery_exclusions(tmp_path, delivery_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    for name in ("README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "REPORT.md", "SUMMARY.md"):
+        (project / name).write_text(name)
+    if delivery_path is not None:
+        (project / "promote.toml").write_text(f'repo = "owner/repo"\npath = "{delivery_path}"\n')
+    subprocess.run(["git", "add", "."], cwd=project, check=True)
+    if delivery_path == ".":
+        _assert_public_root_markdown(project, tmp_path / "export")
+        (project / "OTHER.md").write_text("other")
+        subprocess.run(["git", "add", "OTHER.md"], cwd=project, check=True)
+    with pytest.raises(AssertionError):
+        _assert_public_root_markdown(project, tmp_path / "second-export")
 
 
 _FLOOR_KEYWORDS = (

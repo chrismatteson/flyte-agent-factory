@@ -72,6 +72,17 @@ def _env(**extra: str) -> dict[str, str]:
     return {**env, "PYTHONPATH": str(SRC), **extra}
 
 
+def test_agent_imports_without_kubernetes(no_kubernetes):
+    result = subprocess.run(
+        [no_kubernetes, "-c", "import flyte_agent_factory.agent"],
+        env=_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def _check(python: str, text: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
     error = tmp_path / "error"
     return subprocess.run(
