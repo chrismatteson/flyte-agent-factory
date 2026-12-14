@@ -42,6 +42,20 @@ def build_attempt_id(run_id: str, head: str, lane: str, shard: int, attempt: int
     return _hash_parts([run_id, head, lane, shard, attempt])
 
 
+#: Flyte refuses a longer run name ("must be no more than 30 characters" on OSS Flyte).
+RUN_NAME_LIMIT = 30
+
+
+def build_run_name(attempt_id: str) -> str:
+    """Return the Flyte run name of an attempt: `lane-` and the first 100 bits of its identity."""
+    return "lane-" + attempt_id[: RUN_NAME_LIMIT - len("lane-")]
+
+
+def legacy_run_name(attempt_id: str) -> str:
+    """Return the name engines before `build_run_name` gave an attempt; its run is still recovered by it."""
+    return "lane-" + attempt_id
+
+
 def build_shard_id(run_id: str, head: str, lane: str, shard: int) -> str:
     """Return the stable identity of a shard within a run."""
     build_attempt_id(run_id, head, lane, shard, 1)

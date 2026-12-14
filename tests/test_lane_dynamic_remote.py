@@ -16,7 +16,7 @@ class Claims:
     def __init__(self):
         self.values = {}
 
-    async def read(self, name):
+    async def read(self, name, *, fresh=True):
         return self.values.get(name)
 
     async def claim(self, name, binding):
@@ -148,6 +148,55 @@ def test_owned_run_verifies_task_and_file_uris_before_output_or_abort(monkeypatc
     with pytest.raises(RuntimeError):
         asyncio.run(backend.abort("attempt"))
     assert not calls
+
+
+@pytest.mark.parametrize(("reported", "owned"), [("", True), ("local", True), ("other", False)])
+def test_a_server_without_organizations_still_owns_the_run(monkeypatch, reported, owned):
+    # OSS Flyte: the client initializes with org "local", the server reports the task's org as "".
+    from flyte_agent_factory import _lane_dynamic_remote as module
+
+    item = binding(org="local")
+    claims = Claims()
+    asyncio.run(claims.claim("attempt", item.serialize("attempt")))
+    monkeypatch.setattr(module, "_check_namespace", lambda submission: None)
+    task_id = SimpleNamespace(
+        org=reported,
+        project=item.project,
+        domain=item.domain,
+        name=item.task_name,
+        version=item.compute_version("attempt"),
+    )
+    details = SimpleNamespace(
+        action_details=SimpleNamespace(
+            pb2=SimpleNamespace(metadata=SimpleNamespace(task=SimpleNamespace(id=task_id)))
+        )
+    )
+    inputs = {
+        "tree": File.from_existing_remote(item.tree_uri),
+        "history": File.from_existing_remote(item.history_uri),
+        "pytest_args": item.pytest_args,
+        "mode": item.mode,
+    }
+
+    async def value(v):
+        return v
+
+    run = SimpleNamespace(
+        phase="running",
+        details=SimpleNamespace(aio=lambda: value(details)),
+        inputs=SimpleNamespace(aio=lambda: value(inputs)),
+    )
+
+    async def get(**kwargs):
+        return run
+
+    monkeypatch.setattr(remote, "Run", SimpleNamespace(get=SimpleNamespace(aio=get)))
+    backend = DynamicLaneBackend(item, claims)
+    if owned:
+        assert asyncio.run(backend.lookup("attempt")) == Observation(State.RUNNING)
+    else:
+        with pytest.raises(module.BindingMismatch):
+            asyncio.run(backend.lookup("attempt"))
 
 
 def test_binding_is_complete_and_rejects_unstable_inputs():
@@ -373,3 +422,129 @@ def test_submit_rejects_conflicting_existing_claim(monkeypatch):
     with pytest.raises(module.BindingMismatch, match="claim"):
         asyncio.run(DynamicLaneBackend(second, claims).submit("attempt"))
     assert claims.values["attempt"] == first.serialize("attempt")
+
+
+class CountingStore:
+    """A state store whose local snapshot can lag the branch tip; counts the reads that fetch."""
+
+    def __init__(self):
+        self.cached = {}
+        self.tip = {}
+        self.fetches = 0
+
+    def read(self, key, *, fresh=False):
+        if fresh:
+            self.fetches += 1
+            self.cached = dict(self.tip)
+        return self.cached.get(key)
+
+
+def _owned_run(monkeypatch, item):
+    from flyte_agent_factory import _lane_dynamic_remote as module
+
+    monkeypatch.setattr(module, "_check_namespace", lambda submission: None)
+    task_id = SimpleNamespace(
+        org=item.org,
+        project=item.project,
+        domain=item.domain,
+        name=item.task_name,
+        version=item.compute_version("attempt"),
+    )
+    details = SimpleNamespace(
+        action_details=SimpleNamespace(
+            pb2=SimpleNamespace(metadata=SimpleNamespace(task=SimpleNamespace(id=task_id)))
+        )
+    )
+    inputs = {
+        "tree": File.from_existing_remote(item.tree_uri),
+        "history": File.from_existing_remote(item.history_uri),
+        "pytest_args": item.pytest_args,
+        "mode": item.mode,
+    }
+    aborted = []
+
+    async def value(v):
+        return v
+
+    async def abort(**kwargs):
+        aborted.append(kwargs)
+
+    run = SimpleNamespace(
+        phase="running",
+        details=SimpleNamespace(aio=lambda: value(details)),
+        inputs=SimpleNamespace(aio=lambda: value(inputs)),
+        abort=SimpleNamespace(aio=abort),
+    )
+
+    async def get(**kwargs):
+        return run
+
+    monkeypatch.setattr(remote, "Run", SimpleNamespace(get=SimpleNamespace(aio=get)))
+    return aborted
+
+
+def _state_claims(store):
+    from flyte_agent_factory._lane_claims import StateClaims
+
+    return StateClaims(store, "org", "project", "domain")
+
+
+@pytest.mark.parametrize("cached", ["missing", "other"])
+@pytest.mark.parametrize("tip", ["missing", "other"])
+def test_a_missing_or_foreign_claim_is_read_fresh_and_refused(monkeypatch, cached, tip):
+    from flyte_agent_factory import _lane_dynamic_remote as module
+
+    item = binding()
+    store = CountingStore()
+    claims = _state_claims(store)
+    key = claims._build_claim_key("attempt")
+    foreign = binding(revision="someone else").serialize("attempt").encode()
+    if cached == "other":
+        store.cached[key] = foreign
+    if tip == "other":
+        store.tip[key] = foreign
+    aborted = _owned_run(monkeypatch, item)
+    backend = DynamicLaneBackend(item, claims)
+    for call in (backend.lookup, backend.abort, backend.lookup):
+        before = store.fetches
+        with pytest.raises(module.BindingMismatch):
+            asyncio.run(call("attempt"))
+        assert store.fetches == before + 1
+    assert not aborted
+
+
+def test_a_claim_not_yet_in_the_local_snapshot_is_read_fresh(monkeypatch):
+    item = binding()
+    store = CountingStore()
+    claims = _state_claims(store)
+    store.tip[claims._build_claim_key("attempt")] = item.serialize("attempt").encode()
+    _owned_run(monkeypatch, item)
+    backend = DynamicLaneBackend(item, claims)
+    assert asyncio.run(backend.lookup("attempt")) == Observation(State.RUNNING)
+    assert store.fetches == 1
+
+
+def test_polling_an_owned_run_does_not_fetch_the_state_store(monkeypatch):
+    item = binding()
+    store = CountingStore()
+    claims = _state_claims(store)
+    store.tip[claims._build_claim_key("attempt")] = item.serialize("attempt").encode()
+    aborted = _owned_run(monkeypatch, item)
+    backend = DynamicLaneBackend(item, claims)
+    assert asyncio.run(backend.lookup("attempt")) == Observation(State.RUNNING)
+    first = store.fetches
+    for _ in range(5):
+        assert asyncio.run(backend.lookup("attempt")) == Observation(State.RUNNING)
+    asyncio.run(backend.abort("attempt"))
+    assert aborted
+    assert store.fetches == first
+
+
+def test_a_claim_already_in_the_local_snapshot_needs_no_fetch(monkeypatch):
+    item = binding()
+    store = CountingStore()
+    claims = _state_claims(store)
+    store.cached[claims._build_claim_key("attempt")] = item.serialize("attempt").encode()
+    _owned_run(monkeypatch, item)
+    assert asyncio.run(DynamicLaneBackend(item, claims).lookup("attempt")) == Observation(State.RUNNING)
+    assert store.fetches == 0

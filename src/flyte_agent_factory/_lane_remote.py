@@ -161,12 +161,13 @@ class Claims(Protocol):
     """Durable, linearizable write-once claims in an exclusively owned run namespace.
 
     `claim` atomically writes the binding before returning True, and only one caller
-    may ever receive True for a name. `read` returns that binding or None. Claims
+    may ever receive True for a name. `read` returns that binding or None; with
+    `fresh=False` it may answer from a local copy that lags, never from one that is wrong. Claims
     must never expire or be deleted while a request could still reach Flyte. All
     writers to the namespace must use this same store and never reuse a name.
     """
 
-    async def read(self, name: str) -> str | None: ...
+    async def read(self, name: str, *, fresh: bool = True) -> str | None: ...
     async def claim(self, name: str, binding: str) -> bool: ...
 
 

@@ -43,6 +43,11 @@ T = TypeVar("T")
 
 #: Every state path is ROOT + "/" + key, the shape `_queue` already used for bucket URIs.
 ROOT = "state://factory"
+#: Files in the cache numbering fetches, so that fresh reads can share one without comparing clocks:
+#: FETCH_STARTED holds the number of the last fetch begun, FETCH_DONE the number of the last that succeeded.
+#: Both are written under the lock and wiped with the cache; an unreadable one makes a fresh read fetch.
+_FETCH_STARTED = "fetch-started"
+_FETCH_DONE = "fetch-done"
 _TIMEOUT = 60
 #: What `git write-tree` gives an empty index: the tree of a store with no files.
 _EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
@@ -243,8 +248,15 @@ class StateStore:
 
     def snapshot(self, *, fresh: bool = False) -> Snapshot:
         """Return the branch tip as one consistent commit; fetch first if `fresh` or older than `ttl`."""
+        # Read before waiting for the lock: a fetch numbered above the last one begun by now began after this
+        # call, so once it has succeeded it is "no older than the call" and this one need not fetch again.
+        entered = self._fetch_number(_FETCH_STARTED) if fresh else None
         with self._locked():
-            if fresh or time.monotonic() - self._fetched > self.ttl:
+            if fresh:
+                done = self._fetch_number(_FETCH_DONE)
+                if entered is None or done is None or done <= entered:
+                    self._fetch()
+            elif time.monotonic() - self._fetched > self.ttl:
                 self._fetch()
             tip = self._tip()
             if self._snap is None or self._snap.tip != tip:
@@ -435,19 +447,47 @@ class StateStore:
         proc = self._run("rev-parse", "--git-dir")
         return proc.returncode == 0 and (self.cache_dir / "objects").is_dir()
 
+    def _fetch_number(self, name: str) -> int | None:
+        """Return the fetch number recorded in the cache file `name`: 0 for none yet, None if unreadable.
+
+        A missing file is a cache no fetch has numbered yet, or one being wiped: a wipe removes both files
+        under the lock, so a reader that saw none started still finds no FETCH_DONE from before the wipe.
+        """
+        try:
+            return int((self.cache_dir / name).read_text())
+        except FileNotFoundError:
+            return 0
+        except (OSError, ValueError):
+            return None
+
+    def _set_fetch_number(self, name: str, number: int) -> None:
+        """Replace the cache file `name` with `number` in one step: a reader without the lock sees either."""
+        part = self.cache_dir / f"{name}.part"
+        part.write_text(str(number))
+        os.replace(part, self.cache_dir / name)
+
     def _fetch(self) -> None:
         self._fetched = float("-inf")
+        # Numbered before it begins; a failure to record leaves no number for a later caller to rely on.
+        number: int | None = (self._fetch_number(_FETCH_STARTED) or 0) + 1
+        try:
+            self._set_fetch_number(_FETCH_STARTED, number or 1)
+        except OSError:
+            number = None
         _git.install_deploy_key(self.remote)
         spec = f"+refs/heads/{self.branch}:{self._ref}"
         proc = self._run("fetch", "--no-tags", "--quiet", "origin", spec)
-        if proc.returncode == 0:
-            self._fetched = time.monotonic()
-            return
-        err = proc.stderr.decode(errors="replace")
-        if _NO_REMOTE_REF not in err:
-            raise StateError(self._failure("fetch", err))
-        self._git("update-ref", "-d", self._ref)  # the branch is gone (or was never made): an empty store
+        if proc.returncode != 0:
+            err = proc.stderr.decode(errors="replace")
+            if _NO_REMOTE_REF not in err:
+                raise StateError(self._failure("fetch", err))
+            self._git("update-ref", "-d", self._ref)  # the branch is gone (or was never made): an empty store
         self._fetched = time.monotonic()
+        if number is not None:
+            try:
+                self._set_fetch_number(_FETCH_DONE, number)
+            except OSError:
+                pass  # only lets later fresh reads share this fetch; without it they fetch again
 
     def _tip(self) -> str:
         proc = self._run("rev-parse", "--verify", "--quiet", f"{self._ref}^{{commit}}")

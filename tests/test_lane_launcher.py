@@ -309,11 +309,41 @@ def test_missing_recovery_binding_does_not_start_a_new_request(service, tmp_path
     assert len(service.sent) == len(service.uploads) == 1
 
 
+def test_missing_image_is_rejected_before_upload(service, tmp_path, monkeypatch):
+    monkeypatch.setenv("FLYTE_INTERNAL_IMAGE", "")
+    code, record = launch(tmp_path)
+    assert code == 78 and record["outcome"] == "setup"
+    assert "FLYTE_INTERNAL_IMAGE" in record["reason"]
+    assert not service.sent and not service.uploads
+
+
 def test_mutable_image_is_rejected_before_upload(service, tmp_path, monkeypatch):
+    """Owner direction 001 reversed this: a mutable tag is no longer refused but launched exactly as given.
+
+    The name is kept from the test this updates, so its history stays one test; only an empty image is refused
+    now (test_missing_image_is_rejected_before_upload).
+    """
     monkeypatch.setenv("FLYTE_INTERNAL_IMAGE", "example/image:latest")
     code, record = launch(tmp_path)
-    assert code == 70 and record["outcome"] == "infrastructure"
-    assert not service.sent and not service.uploads
+    assert code == 0 and record["completed"]
+    assert service.uploads and service.sent
+    assert [b.image for b in service.bindings] == ["example/image:latest"] * len(service.bindings)
+
+
+def test_tag_only_image_launches_as_given(service, tmp_path, monkeypatch):
+    image = "docker.io/someone/agent-factory:14501fd2d536707a19b30a49ea6a7299"
+    monkeypatch.setenv("FLYTE_INTERNAL_IMAGE", image)
+    code, record = launch(tmp_path)
+    assert code == 0 and record["completed"]
+    assert service.sent and [b.image for b in service.bindings] == [image] * len(service.bindings)
+
+
+def test_digest_pinned_image_passes_through_unchanged(service, tmp_path, monkeypatch):
+    image = "docker.io/someone/agent-factory@sha256:" + "c" * 64
+    monkeypatch.setenv("FLYTE_INTERNAL_IMAGE", image)
+    code, record = launch(tmp_path)
+    assert code == 0 and record["completed"]
+    assert service.sent and [b.image for b in service.bindings] == [image] * len(service.bindings)
 
 
 def test_infrastructure_record_is_a_retryable_checks_outcome(tmp_path):

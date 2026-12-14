@@ -252,7 +252,9 @@ def test_cross_lane_cap_waits_for_terminal(tmp_path):
     asyncio.run(exercise())
 
 
-def test_restart_reattaches_running_attempt(tmp_path):
+@pytest.mark.parametrize("naming", ["build_run_name", "legacy_run_name"])
+def test_restart_reattaches_running_attempt(tmp_path, naming):
+    # `legacy_run_name`: an attempt an earlier engine started under its 69-character name is still found.
     from flyte_agent_factory import _lane_recovery as recovery
 
     store = make_store(tmp_path)
@@ -281,7 +283,7 @@ def test_restart_reattaches_running_attempt(tmp_path):
 
     run = controller.Controller(store, snap, binding, "owner", 1, factory=factory, delay=0.01)
     args = ("tests", "-q")
-    name = "lane-" + recovery.build_attempt_id(snap.request_id, snap.head, snap.lane, 0, 1)
+    name = getattr(recovery, naming)(recovery.build_attempt_id(snap.request_id, snap.head, snap.lane, 0, 1))
     execution = recovery.RemoteExecution(
         name, "project", "domain", snap.tree_uri, snap.history_uri, args, "pytest", "image"
     )
@@ -848,7 +850,7 @@ def test_queued_restart_does_not_gain_abort_authority(tmp_path, monkeypatch):
     backend = Backend(binding, {})
     run = controller.Controller(store, snap, binding, "owner", 1, factory=lambda _: backend, delay=0.01)
     execution = recovery.RemoteExecution(
-        "lane-" + recovery.build_attempt_id(snap.request_id, snap.head, snap.lane, 0, 1),
+        recovery.build_run_name(recovery.build_attempt_id(snap.request_id, snap.head, snap.lane, 0, 1)),
         binding.project,
         binding.domain,
         binding.tree_uri,
@@ -1330,7 +1332,7 @@ def test_expired_restart_reconciles_admission_without_journal(tmp_path, monkeypa
     )
     run = controller.Controller(store, snap, binding, "owner", 1, delay=0.01)
     saved = run._build_binding(0, reports=reports)
-    name = "lane-" + recovery.build_attempt_id(snap.request_id, snap.head, snap.lane, 0, 1)
+    name = recovery.build_run_name(recovery.build_attempt_id(snap.request_id, snap.head, snap.lane, 0, 1))
     execution = recovery.RemoteExecution(
         name,
         saved.project,
@@ -1786,4 +1788,115 @@ def test_intermittent_lookup_failures_keep_the_queue_bound_on_time(tmp_path, mon
     assert "no capacity" in str(raised.value)
     assert elapsed < 5, elapsed
     assert lookups >= 4  # failures happened while the bound was running
+    assert backend.aborted == backend.sent
+
+
+def test_a_run_name_fits_flytes_thirty_characters_and_is_stable():
+    from flyte_agent_factory import _lane_recovery as recovery
+
+    first = recovery.build_attempt_id("request", "a" * 40, "slow", 0, 1)
+    second = recovery.build_attempt_id("request", "a" * 40, "slow", 0, 2)
+    name = recovery.build_run_name(first)
+    assert len(name) == 30 and name.startswith("lane-") and first.startswith(name[len("lane-") :])
+    assert name == recovery.build_run_name(first) != recovery.build_run_name(second)
+
+
+def test_a_slow_state_store_does_not_time_out_a_fast_backend(tmp_path, monkeypatch):
+    """The cap covers Flyte only: store reads that outlast it (the claim check, the journal) run outside."""
+    monkeypatch.setattr(controller, "CALL_CAP_S", 0.2)
+    store = make_store(tmp_path)
+    snap = inputs("fast")
+    binding = _plain_binding(snap)
+
+    class SlowClaims(Backend):
+        async def prepare(self, name):
+            await asyncio.sleep(0.5)  # the claim check's state-store read, behind a busy lock
+
+    backend = SlowClaims(binding, {})
+    run = controller.Controller(store, snap, binding, "owner", 1, factory=lambda b: backend, delay=0.01)
+    read = run.journal.read
+
+    def slow_read():
+        time.sleep(0.5)
+        return read()
+
+    monkeypatch.setattr(run.journal, "read", slow_read)
+    assert asyncio.run(run.run()) == [{"code": 1}]
+
+
+def _count_fresh_reads_over(tmp_path, monkeypatch, polls):
+    store = make_store(tmp_path)
+    snap = inputs("fast")
+    binding = _plain_binding(snap)
+    fresh_reads = 0
+    read = store.read
+
+    def counting_read(key, *, fresh=False):
+        nonlocal fresh_reads
+        fresh_reads += fresh
+        return read(key, fresh=fresh)
+
+    monkeypatch.setattr(store, "read", counting_read)
+    lookups = 0
+
+    class Polled(Backend):
+        async def lookup(self, name):
+            nonlocal lookups
+            if self.states.get(name) is None:
+                return remote.Observation(remote.State.NEVER_CREATED)
+            lookups += 1
+            if lookups <= polls:
+                return remote.Observation(remote.State.RUNNING)
+            return remote.Observation(remote.State.SUCCEEDED)
+
+        async def submit(self, name):
+            self.states[name] = remote.State.RUNNING
+
+    backend = Polled(binding, {})
+    run = controller.Controller(store, snap, binding, "owner", 1, factory=lambda b: backend, delay=0.01)
+    assert asyncio.run(run.run()) == [{"code": 1}]
+    assert lookups == polls + 1
+    return fresh_reads
+
+
+def test_fresh_reads_do_not_grow_with_the_number_of_polls(tmp_path, monkeypatch):
+    few = _count_fresh_reads_over(tmp_path / "few", monkeypatch, 2)
+    many = _count_fresh_reads_over(tmp_path / "many", monkeypatch, 12)
+    assert many == few
+
+
+def test_slow_polls_still_credit_the_queue_bound_by_elapsed_time(tmp_path, monkeypatch):
+    """Each poll takes 0.5 s of real time, which this clock shows as 50 s. The queue bound is 120 s of it: the
+    queued time between two polls counts in full, so the bound fires on the third poll, not after the twelve
+    polls that crediting at most 10 s a poll needed."""
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    scale = 100
+    monkeypatch.setattr(
+        controller, "time", SimpleNamespace(time=time.time, monotonic=lambda: time.monotonic() * scale)
+    )
+    monkeypatch.setattr(permit, "ON_DEMAND_QUEUE_BOUND", timedelta(seconds=120))
+    store = make_store(tmp_path)
+    snap = inputs("fast")
+    binding = _plain_binding(snap)
+
+    class Queued(Backend):
+        async def submit(self, name):
+            self.sent.append(name)
+            self.states[name] = remote.State.RUNNING
+
+        async def lookup(self, name):
+            if self.states.get(name) == remote.State.ABORTED:
+                return remote.Observation(remote.State.ABORTED)
+            await asyncio.sleep(0.5)  # a poll held up by the state store's lock
+            return remote.Observation(remote.State.RUNNING, queued=True)
+
+    backend = Queued(binding, {})
+    run = controller.Controller(store, snap, binding, "owner", 1, factory=lambda b: backend, delay=0.01)
+    started = time.monotonic()
+    with pytest.raises(remote.RetryLater) as raised:
+        asyncio.run(asyncio.wait_for(run.run(), 30))
+    assert "no capacity" in str(raised.value)
+    assert time.monotonic() - started < 4
     assert backend.aborted == backend.sent

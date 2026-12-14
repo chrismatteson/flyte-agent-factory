@@ -1,0 +1,13 @@
+scenario: checks-2cpu (checks, 2-CPU shards)
+measured: 2026-12-14T21:44:02Z
+commit: 3038b5f2ebe20c25e61dbe947848d32df1269b1e (code last changed at 3038b5f2ebe20c25e61dbe947848d32df1269b1e)
+run: lane-image-digest-1-0-sbu0s9
+limit: 900 s
+wall: 2359 s
+outcome: PASS
+junit cases: 16407, failed: 0
+capacity: -
+ran here (session pod): no
+child actions launched: -
+
+--- lane verdict and shard lines ---
