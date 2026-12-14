@@ -10,7 +10,7 @@ import logging
 import re
 import time
 from collections.abc import Callable, Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, TypeVar
 from urllib.parse import quote
@@ -36,6 +36,12 @@ _NO_PERMISSION = "Resource not accessible by integration"
 # will not on its own: pending, not failing.
 _FAILING_CHECK = {"failure", "timed_out", "cancelled", "action_required"}
 PER_PAGE = 100
+#: A rate-limited call is tried this many times, never waiting longer than `MAX_RATE_WAIT` seconds between
+#: tries: a tick that cannot get through in that time fails with the reset time and the next one tries again.
+RATE_ATTEMPTS = 3
+MAX_RATE_WAIT = 60.0
+#: How GitHub words a primary or a secondary rate limit in a 403 body.
+RATE_LIMIT_TEXT = re.compile(r"rate limit|abuse detection", re.I)
 
 # Installation-token scopes: each caller mints the least it needs, always for one repository. GitHub adds
 # `metadata: read` itself. There is no token with everything the installation was granted (#179):
@@ -140,11 +146,54 @@ def clone_url(repo: str, token: str) -> str:
     return f"https://x-access-token:{token}@github.com/{repo}.git"
 
 
+def _retry_wait(response: httpx.Response, error: GithubError, attempt: int, now: float) -> float | None:
+    """Seconds to wait before trying again if `response` is a rate limit, None if it is any other failure.
+
+    GitHub says how long in `Retry-After` (seconds), else when the window resets in `x-ratelimit-reset`
+    (epoch seconds, meaningful once `x-ratelimit-remaining` is 0); with neither, back off exponentially.
+    """
+    headers = response.headers
+    exhausted = headers.get("x-ratelimit-remaining") == "0"
+    if response.status_code == 403:
+        # A 403 is a rate limit only when GitHub says so; the missing-permission one must not be retried.
+        if missing_permission(error) or not (
+            exhausted or "retry-after" in headers or RATE_LIMIT_TEXT.search(str(error))
+        ):
+            return None
+    elif response.status_code != 429:
+        return None
+    try:
+        if "retry-after" in headers:
+            return max(float(headers["retry-after"]), 0.0)
+        if exhausted:
+            return max(float(headers["x-ratelimit-reset"]) - now, 0.0)
+    except (KeyError, ValueError):
+        pass  # a date-form Retry-After or a mangled header: back off on our own
+    return float(2 ** (attempt - 1))
+
+
+def _reset_at(response: httpx.Response) -> str:
+    try:
+        reset = datetime.fromtimestamp(float(response.headers["x-ratelimit-reset"]), timezone.utc)
+    except (KeyError, ValueError, OverflowError, OSError):
+        return "no reset time given"
+    return f"resets at {reset:%Y-%m-%dT%H:%M:%SZ}"
+
+
 class _GithubReader:
     """The read calls the deployer makes, over whichever `_call` the subclass authenticates with."""
 
-    def __init__(self, client: httpx.Client | None = None) -> None:
+    def __init__(
+        self,
+        client: httpx.Client | None = None,
+        *,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
         self._http = client or httpx.Client(base_url=API, timeout=30)
+        # Injectable so a test of a rate limit takes no real time.
+        self._sleep = sleep
+        self._clock = clock
 
     def redact(self, text: str) -> str:
         """`text` with any secret this client holds replaced, for error output."""
@@ -156,31 +205,40 @@ class _GithubReader:
     def _response(
         self, method: str, path: str, bearer: str, *, headers: dict[str, str] | None = None, **kwargs: Any
     ) -> httpx.Response:
-        """Return the response to one call, which is not an error (a 304 is not one)."""
-        try:
-            response = self._http.request(
-                method,
-                path,
-                headers={
-                    # No bearer: an anonymous read of a public repository.
-                    **({"Authorization": f"Bearer {bearer}"} if bearer else {}),
-                    "Accept": "application/vnd.github+json",
-                    **(headers or {}),
-                },
-                follow_redirects=True,  # a renamed repo answers 301 (307 for writes) to its new name
-                **kwargs,
-            )
-        except httpx.HTTPError as exc:
-            # A timeout or reset has no status; callers log GithubError, never a raw httpx one.
-            raise GithubError(f"github {method} {path}: {type(exc).__name__}") from exc
-        if response.status_code >= 400:
-            raise GithubError(
-                self.redact(
-                    f"github {method} {path}: HTTP {response.status_code} {_error_detail(response)}".strip()
-                ),
-                response.status_code,
-            )
-        return response
+        """Return the response to one call, which is not an error (a 304 is not one).
+
+        A rate limit (429, or a 403 that says so) is waited out and tried again, within `RATE_ATTEMPTS` and
+        `MAX_RATE_WAIT`; past them it fails as "rate limited", which is not a credential problem.
+        """
+        for attempt in range(1, RATE_ATTEMPTS + 1):
+            try:
+                response = self._http.request(
+                    method,
+                    path,
+                    headers={
+                        # No bearer: an anonymous read of a public repository.
+                        **({"Authorization": f"Bearer {bearer}"} if bearer else {}),
+                        "Accept": "application/vnd.github+json",
+                        **(headers or {}),
+                    },
+                    follow_redirects=True,  # a renamed repo answers 301 (307 for writes) to its new name
+                    **kwargs,
+                )
+            except httpx.HTTPError as exc:
+                # A timeout or reset has no status; callers log GithubError, never a raw httpx one.
+                raise GithubError(f"github {method} {path}: {type(exc).__name__}") from exc
+            if response.status_code < 400:
+                return response
+            detail = f"github {method} {path}: HTTP {response.status_code} {_error_detail(response)}".strip()
+            error = GithubError(self.redact(detail), response.status_code)
+            wait = _retry_wait(response, error, attempt, self._clock())
+            if wait is None:
+                raise error
+            if attempt == RATE_ATTEMPTS or wait > MAX_RATE_WAIT:
+                limited = f"rate limited (HTTP {response.status_code}), {_reset_at(response)}"
+                raise GithubError(f"github {method} {path}: {limited}", response.status_code)
+            self._sleep(wait)
+        raise AssertionError("unreachable: the last attempt returns or raises")  # pragma: no cover
 
     def _request(self, method: str, path: str, bearer: str, **kwargs: Any) -> Any:
         """Return the decoded body: an object, or an array for the listing endpoints (`_get_list`)."""
@@ -311,6 +369,37 @@ class PublicGithub(_GithubReader):
         return self._request(method, path, "", **kwargs)
 
 
+class AppPublicReader(PublicGithub):
+    """Reads of a public repository the App is not installed on, as any installation of the App.
+
+    An installation token authenticates REST reads of a public repo at the authenticated rate limit
+    (5000 an hour), not the anonymous 60. `GithubApp.public_reader` makes one.
+    """
+
+    def __init__(self, app: GithubApp) -> None:
+        super().__init__(app._http, sleep=app._sleep, clock=app._clock)
+        self._app = app
+
+    def redact(self, text: str) -> str:
+        return self._app.redact(text)
+
+    def _call(self, repo: str, method: str, path: str, **kwargs: Any) -> Any:
+        try:
+            return self._request(method, path, self._app.public_read_token(), **kwargs)
+        except GithubError as exc:
+            if missing_permission(exc):
+                # GitHub may hold an endpoint (checks, statuses) to the installation's own repositories even
+                # for a public one: that call is read anonymously, as before; the others stay authenticated.
+                logging.getLogger(__name__).warning(
+                    "%s: not readable as an installation; read anonymously", path
+                )
+                return self._request(method, path, "", **kwargs)
+            if exc.status != 401:
+                raise
+        # The cached token was revoked or expired early: mint another, once.
+        return self._request(method, path, self._app.public_read_token(fresh=True), **kwargs)
+
+
 class GithubApp(_GithubReader):
     """One GitHub App's identity, with an installation token cached per repo and permission set.
 
@@ -326,11 +415,11 @@ class GithubApp(_GithubReader):
         permissions: Mapping[str, str] | None = None,
         client: httpx.Client | None = None,
         clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._app_id = app_id
         self._key = private_key
-        super().__init__(client)
-        self._clock = clock
+        super().__init__(client, sleep=sleep, clock=clock)
         #: (repo, permissions) -> (token, expiry epoch). Shared with every `scoped` view of this app.
         self._tokens: dict[_TokenKey, tuple[str, float]] = {}
         #: What `_token` asks for; `scoped` views set their own, so every call through one mints that scope.
@@ -396,6 +485,9 @@ class GithubApp(_GithubReader):
         installation_id = _field(installation, "id", int, f"installation of {repo}")
         scope: Json = {"repositories": [repo.split("/", 1)[-1]], "permissions": dict(permissions)}
         issued = self._request("POST", f"/app/installations/{installation_id}/access_tokens", app, json=scope)
+        return self._remember(key, issued)
+
+    def _remember(self, key: _TokenKey, issued: object) -> str:
         what = "issued an unusable installation token"
         token = _field(issued, "token", str, what)
         expires_at = _field(issued, "expires_at", str, what)
@@ -408,6 +500,34 @@ class GithubApp(_GithubReader):
             ) from exc
         self._tokens[key] = (token, expires)
         return token
+
+    def public_reader(self) -> AppPublicReader | None:
+        """Return a reader of public repositories as one of this App's installations, None if it has none."""
+        return AppPublicReader(self) if self.public_read_token() else None
+
+    def public_read_token(self, *, fresh: bool = False) -> str:
+        """Return a metadata-read token of the installation with the lowest id, "" if the App has none.
+
+        For reading a public repo the App is not installed on: any installation will do, so the choice is
+        the lowest id, which does not change from one tick to the next. The token names no repository, so
+        one serves every repo read. It is cached like any other (`_tokens`) and adds no secret.
+        """
+        key = ("", frozenset(METADATA_READ.items()))
+        cached = self._tokens.get(key)
+        if cached and not fresh and self._clock() < cached[1] - TOKEN_MARGIN:
+            return cached[0]
+        app = self.app_jwt()
+        listed = self._request("GET", "/app/installations", app, params={"per_page": PER_PAGE})
+        ids = [i["id"] for i in listed if isinstance(i, dict) and isinstance(i.get("id"), int)]
+        if not ids:
+            return ""
+        issued = self._request(
+            "POST",
+            f"/app/installations/{min(ids)}/access_tokens",
+            app,
+            json={"permissions": dict(METADATA_READ)},
+        )
+        return self._remember(key, issued)
 
     def _call(self, repo: str, method: str, path: str, **kwargs: Any) -> Any:
         """Make one call as the installation.

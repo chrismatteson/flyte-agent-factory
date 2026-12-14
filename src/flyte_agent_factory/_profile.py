@@ -101,6 +101,7 @@ class Backend:
     internal_endpoint: str = ""  # where a pod reaches Flyte; required on oss (`_profile_oss`)
     insecure: bool = False  # the internal endpoint speaks plain HTTP
     image_builder: str = ""  # one of `_profile_oss.IMAGE_BUILDERS`; empty: the kind's default
+    image_registry: str = ""  # where a local builder pushes and every deploy looks for images; `_image_reuse`
 
 
 @dataclass(frozen=True)
@@ -775,7 +776,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
         "backend",
         where,
         ("kind", "endpoint", "project", "domain"),
-        ("org", "console_host", "signin_host", "config", "internal_endpoint", "image_builder"),
+        tuple("org console_host signin_host config internal_endpoint image_builder image_registry".split()),
     )
     if backend["kind"] not in BACKENDS:
         raise ProfileError(f"{where}: [backend] kind must be one of {BACKENDS}, not {backend['kind']!r}")

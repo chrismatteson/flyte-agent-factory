@@ -20,20 +20,40 @@ carry them (the deployer pod's own profile). A failure it understands is written
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 # Keep runtime imports usable when deployment tools load this file by path.
 if TYPE_CHECKING:
-    from . import _deploy, _profile, _standards_bundle, _union_identity
+    from . import (
+        _deploy,
+        _image_record,
+        _image_reuse,
+        _profile,
+        _profile_oss,
+        _registry,
+        _standards_bundle,
+        _union_identity,
+    )
     from ._errors import REMOTE_ERRORS
 else:
-    from flyte_agent_factory import _deploy, _profile, _standards_bundle, _union_identity
+    from flyte_agent_factory import (
+        _deploy,
+        _image_record,
+        _image_reuse,
+        _profile,
+        _profile_oss,
+        _registry,
+        _standards_bundle,
+        _union_identity,
+    )
     from flyte_agent_factory._errors import REMOTE_ERRORS
 
 
@@ -220,20 +240,19 @@ def _describe_missing_secrets(missing: Mapping[str, list[str]], project: str, do
     )
 
 
-def deploy(
-    profile: _profile.Profile, src: Path, *, project: str, domain: str, ref: str, base_env: Mapping[str, str]
+def _stages(
+    profile: _profile.Profile,
+    src: Path,
+    *,
+    project: str,
+    domain: str,
+    ref: str,
+    base_env: Mapping[str, str],
+    deployer: Mapping[str, str],
+    dry_run: bool,
 ) -> None:
-    """Deploy every slot, then the factory, then the apps, from `src`. Raises on the first stage that fails.
-
-    The apps come last: a new deployer (which can serialize them) is already deployed when that stage fails
-    in an older one, and the next tick runs the new one.
-    """
+    """Run the slot, factory and apps deploy children in that order; raises on the first that fails."""
     slots = [s.env for s in profile.slots]
-    _deploy.check_slots(profile, slots)
-    # Only the deployer runs this module (`_deploy.deploy_in_tree`), and it sets these in `base_env` after its
-    # isolation canary; the hand deploys call `_deploy` directly and pass none. The environments get them only
-    # from here, never from the deploying process's own environment (`_profile.pod_env`).
-    deployer = {name: base_env[name] for name in _profile.DEPLOYER_ONLY_ENV if base_env.get(name)}
     tail: list[str] = []
     if _deploy.deploy_slots(
         profile,
@@ -242,6 +261,7 @@ def deploy(
         project=project,
         domain=domain,
         ref=ref,
+        dry_run=dry_run,
         base_env=base_env,
         stderr_tail=tail,
         deployer_env=deployer,
@@ -250,14 +270,64 @@ def deploy(
     env = _deploy.factory_env(base_env, project, domain)
     tail = []
     if _deploy.deploy_factory(
-        profile, src, project=project, domain=domain, env=env, stderr_tail=tail, deployer_env=deployer
+        profile,
+        src,
+        project=project,
+        domain=domain,
+        env=env,
+        dry_run=dry_run,
+        stderr_tail=tail,
+        deployer_env=deployer,
     ):
         raise _deploy.make_child_failure(f"factory deploy of {ref} failed", tail)
     tail = []
     if _deploy.deploy_apps(
-        profile, src, project=project, domain=domain, env=env, stderr_tail=tail, deployer_env=deployer
+        profile,
+        src,
+        project=project,
+        domain=domain,
+        env=env,
+        dry_run=dry_run,
+        stderr_tail=tail,
+        deployer_env=deployer,
     ):
         raise _deploy.make_child_failure(f"apps deploy of {ref} failed", tail)
+
+
+def deploy(
+    profile: _profile.Profile, src: Path, *, project: str, domain: str, ref: str, base_env: Mapping[str, str]
+) -> None:
+    """Deploy every slot, then the factory, then the apps, from `src`. Raises on the first stage that fails.
+
+    The apps come last: a new deployer (which can serialize them) is already deployed when that stage fails
+    in an older one, and the next tick runs the new one.
+
+    Unless the builder is Union's, the images every stage would use are checked first (`_image_reuse`), so a
+    deploy that cannot have its images deploys nothing, and one that can does not build what is there.
+    """
+    _deploy.check_slots(profile, [s.env for s in profile.slots])
+    # Only the deployer runs this module (`_deploy.deploy_in_tree`), and it sets these in `base_env` after its
+    # isolation canary; the hand deploys call `_deploy` directly and pass none. The environments get them only
+    # from here, never from the deploying process's own environment (`_profile.pod_env`).
+    deployer = {name: base_env[name] for name in _profile.DEPLOYER_ONLY_ENV if base_env.get(name)}
+    stages = functools.partial(
+        _stages, profile, src, project=project, domain=domain, ref=ref, deployer=deployer
+    )
+    builder = _profile_oss.builder(profile.backend)
+    if not _image_reuse.needs_preflight(builder):
+        stages(base_env=base_env, dry_run=False)
+        return
+    with tempfile.TemporaryDirectory(prefix="image-preflight-") as tmp:
+        plan_file, answers_file = Path(tmp) / "plan", Path(tmp) / "answers"
+        stages(base_env={**base_env, _image_reuse.PLAN_ENV: str(plan_file)}, dry_run=True)
+        planned = _image_reuse.read_plan(plan_file)
+        store = _image_record.open_store(profile)
+        verdicts = _image_reuse.check(planned, _registry.RegistryClient(), _image_reuse.can_build(builder))
+        if why := _image_reuse.refusal(verdicts, _image_record.read(store)):
+            raise _deploy.DeployError(why)
+        _image_reuse.write_answers(answers_file, verdicts)
+        stages(base_env={**base_env, _image_reuse.ANSWERS_ENV: str(answers_file)}, dry_run=False)
+    _image_record.write(store, planned)
 
 
 def _from_src(src: Path) -> None:

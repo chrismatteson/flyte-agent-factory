@@ -153,6 +153,18 @@ instead of waiting for a webhook (`[deploy] webhook = false`). Its deploy lock i
 writes: it is a file on the factory's state branch in the workspace (`[repo] project`), written with the deploy key
 (`[secrets] deploy_key`, which the bootstrap creates with write access), so the App stays read-only on code. Do not
 try to install the App on `unionai-oss`.
+
+Its REST reads of that repository (the head when `git ls-remote` cannot give it, and the commit's statuses and
+checks) are not anonymous, though: GitHub allows an anonymous address 60 requests an hour and the cluster shares one.
+The deployer reads them with a metadata-read token of an installation the App already has (the one with the lowest id
+that `GET /app/installations` lists, in practice your workspace), which GitHub allows 5000 an hour and which needs no new
+secret. Only an App with no installation at all falls back to anonymous reads. A 429, or a 403 that is a rate limit,
+is waited out (`Retry-After`, else `x-ratelimit-reset`, else 1 s, 2 s; at most 60 s a wait, 3 tries); past that the
+tick fails with "rate limited" and the reset time, and the next tick tries again.
+This was not run live against `unionai-oss` from the environment that wrote it. After deploying, confirm it with
+the deployer's log: a tick line `deploying <sha> (CI: ok, ...)` with no `rate limited` error,
+and `curl -s -H "Authorization: Bearer <installation token>" https://api.github.com/rate_limit` showing `limit: 5000`
+(the same call without the header shows 60).
 To deploy the engine's `main` at once instead of waiting for a poll, run the bootstrap again with `--redeploy` (the
 same values as the first time; it deploys the work slots and the factory, with a one-off deployment key that it
 deletes afterwards):

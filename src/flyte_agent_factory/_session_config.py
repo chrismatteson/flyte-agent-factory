@@ -637,6 +637,11 @@ def _codex_account() -> str:
 SLOT_INCLUDE = (
     "_factory.py",
     "_deploy.py",
+    # `_deploy` imports these; the deployer's image preflight, not the slot, uses them.
+    "_image_inputs.py",
+    "_image_record.py",
+    "_image_reuse.py",
+    "_registry.py",
     "_done_ingress.py",
     "_factory_base.py",
     "_factory_envs.py",

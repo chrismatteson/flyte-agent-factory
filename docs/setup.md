@@ -244,7 +244,7 @@ tree, so a change must be pushed before it ships.
 Merged changes deploy themselves: with `[deploy] auto = true` in the profile, the `factory-deployer` task polls the
 default branch of `[deploy] repo` (default `[repo] factory`) every 5 minutes and ships a head whose CI passed, so a
 merge ships on the next tick plus build time. For a user on the public `unionai-oss/flyte-agent-factory`, where the
-App is not installed, the deployer reads that repository anonymously and keeps its deploy lock on the workspace's state branch (written with the deploy key, never by the App);
+App is not installed, the deployer reads that repository anonymously (`git ls-remote`; its REST reads use an installation token the App already has, see [github-app.md](github-app.md#deploying-the-public-engine)) and keeps its deploy lock on the workspace's state branch (written with the deploy key, never by the App);
 to deploy the engine's `main` at once, run the bootstrap with `--redeploy`
 ([quickstart.md](quickstart.md#what-agent-factory-walks-you-through)). With
 `[github] webhook_secret`, a signed push starts it instead and the schedule is an hourly reconcile
@@ -253,7 +253,9 @@ slots, factory, factory-mcp, itself and the personal browser (when the profile e
 stop-then-start), and skips a commit while its CI is failing or still pending. The profile and
 standards it deploys with are the merged tree's `profiles/<name>.toml` when that exists (else the profile the
 deployer pod started with), so a merged change to either ships too. With `auto = false` the trigger still ticks,
-and does nothing. If a Flyte secret that a planned environment mounts does not exist, it deploys nothing and
+and does nothing. On OSS Flyte the deployer cannot build images: it reuses the ones a hand deploy pushed to
+`[backend] image_registry`, and refuses (before deploying anything, naming the image and the inputs that changed)
+when one is missing ([Auto-deploy on OSS](oss-flyte-compat.md#auto-deploy-on-oss)). If a Flyte secret that a planned environment mounts does not exist, it deploys nothing and
 its run report and tick message name the secret; create it and the next tick deploys (where the deployer works at all; see above). The `ops/deploy_*.py`
 scripts above remain for the first install and for emergencies; the personal browser has no `ops/` path and
 is deployed only by the deployer.

@@ -424,6 +424,9 @@ INTERNAL_VARIABLES = frozenset(
         "AGENT_FACTORY_DEPLOYER_ENV",
         "AGENT_FACTORY_DEPLOY_KEY_ENV",
         "AGENT_FACTORY_STANDARDS_REPORT",
+        # The deployer's image preflight hands its children a plan and the registry answers (`_image_reuse`).
+        "AGENT_FACTORY_IMAGE_ANSWERS",
+        "AGENT_FACTORY_IMAGE_PLAN",
         # Where deploy caches standards bundles (`_standards_bundle._list_cache_dirs`); tests use scratch.
         "AGENT_FACTORY_STANDARDS_CACHE",
         # Set where a process builds no code bundle (deploy-check imports, tests): no bundle is staged.

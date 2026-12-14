@@ -455,6 +455,31 @@ def test_the_deploy_children_run_against_a_tree_without_the_bundle_module(tmp_pa
     assert run.returncode == 0 and run.stdout.strip() == "ok", run.stderr[-2000:]
 
 
+def test_the_deploy_children_init_an_older_tree_without_the_image_preflight(tmp_path):
+    """An engine tree from before `_image_reuse` initialises with the profile's builder, as it did then."""
+    src = old_tree(tmp_path)
+    package = src / "flyte_agent_factory"
+    (package / "_profile.py").write_text(
+        "import types\n"
+        "def set_deployer_env(values):\n    pass\n"
+        "def require():\n    return types.SimpleNamespace(backend='oss')\n"
+    )
+    (package / "_profile_oss.py").write_text("def builder(backend):\n    return 'builder-of-' + backend\n")
+    (package / "_union_identity.py").write_text(
+        "class IdentityMissing(Exception):\n    pass\n"
+        "def init_for_script(profile, **kwargs):\n    print(kwargs['image_builder'])\n"
+    )
+    script = "import os, sys\nroot = '.'\n" + _deploy._INIT
+    run = subprocess.run(
+        [sys.executable, "-c", script, "", "", "project", "domain"],
+        env={"PATH": os.environ["PATH"], "PYTHONPATH": str(src)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert run.returncode == 0 and run.stdout.strip() == "builder-of-oss", run.stderr[-2000:]
+
+
 # --- `flyte run` from a checkout: no deploy child stages the file, so importing the environments does ---
 
 

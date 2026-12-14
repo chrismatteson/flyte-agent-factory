@@ -545,6 +545,7 @@ domain = "development"
 internal_endpoint = "http://flyte-http.flyte.svc.cluster.local:8090"
 insecure = true
 image_builder = "local"
+image_registry = "registry.example.com/flyte-images"
 config = "~/.flyte/example-oss-config.yaml"
 
 [mcp]

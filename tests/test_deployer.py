@@ -2595,6 +2595,8 @@ def test_direction_capture_log_and_bundle_survive_fetched_tree(tmp_path, monkeyp
 def public(world, monkeypatch):
     """A world whose deploy repo is public, without the App; its head is read by `git ls-remote`."""
     world.gh.installed = False
+    # The App has no installation anywhere, so nothing but an anonymous read can reach the deploy repo.
+    world.gh.installations = []
     world.public_heads["acme/factory"] = SHA
     world.anonymous = []
 
@@ -2619,6 +2621,54 @@ async def test_an_uninstalled_deploy_repo_is_read_anonymously_and_cloned_by_its_
     assert ("https://github.com/acme/factory.git", SHA) in public.fetched
     # The head came from git, the health from the anonymous client: no credential reached the deploy repo.
     assert public.anonymous and all("authorization" not in r.headers for r in public.anonymous)
+
+
+@pytest.fixture
+def public_via_installation(public):
+    """The deploy repo is public and the App is not installed on it, but is installed elsewhere (id 77)."""
+    public.gh.installations = [{"id": 90}, {"id": 77}]
+    return public
+
+
+def _status_reads(world) -> list[httpx.Request]:
+    return [r for r in world.gh.requests if r.url.path.endswith("/status")]
+
+
+async def test_without_any_installation_the_deploy_repo_health_is_read_anonymously(public):
+    heads = _deployer._heads(public.profile, public.app)
+    assert await _deployer._not_deployable(public.profile, public.app, heads, None)
+    assert public.anonymous and all("authorization" not in r.headers for r in public.anonymous)
+
+
+async def test_the_health_of_an_uninstalled_deploy_repo_is_read_with_an_installation_token(
+    public_via_installation,
+):
+    world = public_via_installation
+    heads = _deployer._heads(world.profile, world.app)
+    refused, _, _ = await _deployer._not_deployable(world.profile, world.app, heads, None)
+    assert refused is None
+    reads = _status_reads(world)
+    assert reads and world.anonymous == []
+    assert all(r.headers["authorization"].startswith("Bearer ghs_") for r in reads)
+    # The narrowest token, from the lowest installation, and no secret of its own.
+    assert world.token_requests[-1] == {"metadata": "read"}
+    assert world.gh.installation_tokens[-1][0] == 77
+
+
+async def test_the_default_branch_of_an_uninstalled_deploy_repo_is_read_with_an_installation_token(
+    public_via_installation,
+):
+    world = public_via_installation
+    world.public_heads.clear()  # `git ls-remote` cannot read it: the REST fallback
+    repo, sha, _, _ = _deployer._heads(world.profile, world.app)
+    assert (repo, sha) == ("acme/factory", world.gh.head_sha)
+    assert world.anonymous == []
+    assert world.gh.requests[-1].headers["authorization"].startswith("Bearer ghs_")
+
+
+def test_a_rate_limit_is_not_a_credential_failure():
+    error = _github.GithubError("github GET /x: rate limited (HTTP 403), resets at 2026-12-13T10:00:00Z", 403)
+    assert _deployer._find_credential_fix(str(error)) == ""
 
 
 async def test_the_lock_of_an_uninstalled_deploy_repo_is_held_on_the_state_branch(public):

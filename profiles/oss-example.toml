@@ -22,6 +22,10 @@ insecure = true
 # Optional: "local" (docker, pushes to the registry your Flyte config names), "local-podman" or "remote".
 # Defaults to "local" on oss and "remote" on union.
 image_builder = "local"
+# Optional: the registry images are named for and looked up in: `host/repository`. Set it when the deployer runs
+# in a pod (`[deploy] auto = true`): it reuses images a hand deploy pushed there, and a hand deploy and the
+# deployer then compute the same image URIs. Never a literal in code: this is where it belongs.
+image_registry = "registry.example.com/flyte-images"
 # Flyte config file passed to the CLI.
 config = "~/.flyte/example-oss-config.yaml"
 

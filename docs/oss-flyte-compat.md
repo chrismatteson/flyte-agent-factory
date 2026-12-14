@@ -30,6 +30,7 @@ domain = "development"
 internal_endpoint = "http://flyte-http.flyte.svc.cluster.local:8090"
 insecure = true
 image_builder = "local"
+image_registry = "registry.example.com/flyte-images"
 config = "~/.flyte/example-oss-config.yaml"
 
 [mcp]
@@ -44,6 +45,7 @@ auth = "proxy"
 | `[backend] internal_endpoint` | The URL a *pod* reaches Flyte at. Set on every deployed environment as `_U_EP_OVERRIDE`; Union injects its own, OSS does not | **required** (see below) | unused |
 | `[backend] insecure` | The internal endpoint speaks plain HTTP: sets `_U_INSECURE=true` on the pods and `insecure=` on the deployer's SDK init | `false` | unused |
 | `[backend] image_builder` | `"local"` (docker, pushes to the registry your Flyte config names), `"local-podman"` or `"remote"` | `"local"` | `"remote"` |
+| `[backend] image_registry` | `host/repository` images are named for and looked up in (`FLYTE_IMAGE_REGISTRY` for the deploy children). Needed for `[deploy] auto = true` ([below](#auto-deploy-on-oss)); not read on `remote` | none | unused |
 | `[backend] config` | Flyte config file the CLI and the hand-deploy scripts use | none | none |
 | `[mcp] auth` | `"proxy"`: an authenticating proxy in front of the MCP app authenticates callers and the app does not. `"union"`: the app checks the caller's Union token | `"proxy"` | `"union"` |
 | `[union]` table (tier keys) | Union API keys the pods act as | not needed; leave it out | required |
@@ -54,8 +56,7 @@ predate the key still load. It is enforced where it matters, in `_profile_oss.en
 without it. Without the check a pod would fall back to the SDK's laptop default (`host.docker.internal:8090`) and
 fail at its first Flyte call, long after the deploy had succeeded.
 
-Keep `[deploy] auto = false`, as the example does: the in-pod self-deployer would need docker in the pod to use the
-local builder.
+`[deploy] auto = true` works for code-only changes: see [Auto-deploy on OSS](#auto-deploy-on-oss).
 
 ### 2. Secrets on the OSS cluster
 
@@ -114,6 +115,71 @@ names. `--dry-run` still initializes the backend and fetches code.
 one live project with the default resources ([small-nodes.md](small-nodes.md)). `ops/deploy_factory.py` deploys `--ref`
 (default `origin/main`) from a clean worktree of that commit, not the working tree.
 
+## Auto-deploy on OSS
+
+`[deploy] auto = true` works on OSS Flyte for a change that touches **code only**, which is most of them: the code
+ships as a code bundle and no image holds it. The deployer pod has no docker and no registry to push to, so it
+cannot build an image. It reuses the images a hand deploy pushed, and builds nothing.
+
+What you need: `[backend] image_registry` in the profile (`host/repository`), the registry a hand deploy pushes
+to and the deployer's pod can read, and one hand deploy after any change to an image input. It must be the same
+registry as `image.registry` in the Flyte config file a hand deploy uses (`[backend] config`): the SDK prefers that
+file's registry when it initialises from it, so two different values name the same image differently and the
+deployer would look for images the hand deploy never pushed.
+
+What a tick does (`_image_reuse`, `_deploy_child.deploy`; builders other than Union's `remote`):
+
+1. It plans: every stage (slots, factory, apps) runs as a dry run that only lists the images its environments use.
+   Nothing is built or deployed.
+2. It asks the registry whether each image's URI exists (`_registry`: an OCI `HEAD` of the manifest; a Google
+   registry is read with the node's metadata token, others with an anonymous bearer token or the login in
+   `~/.docker/config.json`; an in-cluster or private-address registry that has no TLS is asked over plain HTTP
+   when HTTPS cannot connect, a public one never is).
+3. All present: the stages deploy, and the SDK is given a builder that answers from step 2 and builds nothing.
+   The image URI is the SDK's own content hash of the image's inputs, so unchanged inputs are the same URI on a
+   laptop and in the pod, and `image_registry` is passed to both as `FLYTE_IMAGE_REGISTRY`.
+4. One image missing, or its registry unreadable, and **nothing is deployed**: the run fails with a message that
+   names each image, its URI and the inputs that changed since the last successful deploy (for example
+   `added pip: some-package`, or `changed source: _assets/browser/install.sh`). Without an earlier record it says so
+   and lists the inputs. It is not a credential failure and the deployer's credential fix is not suggested. The
+   next tick tries again, so a hand deploy that pushes the image is enough: run `ops/deploy_work.py` and
+   `ops/deploy_factory.py` from the same commit.
+5. After a successful deploy it records `{image name: {uri, breakdown}}` for the images it deployed, in the factory
+   state store under `deployer-images.json` (the lease's git branch, [state-store.md](state-store.md)). Losing the
+   record only makes the message in step 4 plainer.
+
+A deployer that **can** build (`image_builder = "local"` with `docker`, or `"local-podman"` with `podman`, on
+its PATH) builds only the images the registry lacks. The seam for another builder, an in-cluster one for example,
+is `_image_reuse.can_build` and `inner_builder`: add the builder's name to `_profile_oss.IMAGE_BUILDERS` and
+`_image_reuse.BUILDER_AVAILABLE`, and return it from `inner_builder`. On Union (`remote`) nothing changes: Flyte's own
+remote checker decides and builds changed images as before.
+
+### Verification
+
+The registry client run live, from this repository, against a public registry (2026-12-13, anonymous bearer token;
+`ghcr.io/flyteorg/flyte:py3.12-v2.13.5` is the SDK's default base image):
+
+```python
+from flyte_agent_factory import _registry
+
+client = _registry.RegistryClient()
+for uri in ("ghcr.io/flyteorg/flyte:py3.12-v2.13.5", "ghcr.io/flyteorg/flyte:no-such-tag-0000"):
+    print(uri, "->", client.exists(uri))
+```
+
+```text
+ghcr.io/flyteorg/flyte:py3.12-v2.13.5 -> Present()
+ghcr.io/flyteorg/flyte:no-such-tag-0000 -> Absent()
+```
+
+Not proven here, and the commands that prove them after the hand deploy that pushes the images:
+
+| Not run | Why | Confirm with |
+|---|---|---|
+| The GKE cluster: a real tick of `factory-deployer` | no cluster from the build host | `uv run python ops/deploy_status.py`, then after a code-only merge look at the tick's run: its deploy reports every stage deployed and no `Building image` line |
+| Artifact Registry auth from the deployer pod | the metadata server exists only on a node | `kubectl exec` into a running deployer pod, then from an engine checkout `PYTHONPATH=src python -c "from flyte_agent_factory import _registry; print(_registry.RegistryClient().exists('<one image URI from the hand deploy>'))"`: expect `Present()`. `Unknown(...)` names the HTTP status: 403 means the node's service account lacks `roles/artifactregistry.reader` on the repository |
+| The GitHub App-token reads of the deployer | no App credentials here | merge a one-line code change to the deploy repository's default branch and watch the next tick pick it up |
+
 ## Evidence and scope
 
 - Factory baseline: `ee05242229a61972d4f15ae156085d6e522bae8a`.
@@ -164,10 +230,10 @@ are still real Union coupling. SDK `_internal` imports in attachment are a separ
 | Apps: browser, personal browser, GitHub webhook | `src/flyte_agent_factory/browser.py:64`, `src/flyte_agent_factory/browser.py:101`; `src/flyte_agent_factory/_webhook.py:246` | **partial** | OSS `manager/cmd/components.go:268` enables internal apps; `app/internal/k8s/app_client.go:612` injects secret metadata and `app/internal/k8s/app_client.go:700` maps container resources. `flyte-gke/k8s/flyte/values.yaml:44` enables internal apps; Knative MCP is deployed at `flyte-gke/k8s/mcp/app/app.py:75`. `requires_auth` is not enforced by the OSS app path; preflight reports GPU/cluster-pool limitations. | Reuse Knative/Kourier and the stack's ingress/proxy pattern. Provision service accounts, routes and browser storage; protect browser and webhook ingress explicitly. CPU/memory support does not establish GPU app support. |
 | `flyte.sandbox.create` | `src/sandbox_probe.py:62`; `src/native_child_probe.py:78`; instructions: `_instructions._project_memory` | **partial** | SDK `sandbox/_code_sandbox.py:111` calls `flyte.build`; `sandbox/_code_sandbox.py:312` skips it when `image` is supplied. SDK `_initialize.py:762` forces remote building inside task initialization. OSS has no remote builder (next row). | Supply an existing, locally built `image=` or `.run(image=...)`; change the generated instructions that recommend runtime `packages=` builds. |
 | Remote image builder | `src/flyte_agent_factory/_deploy.py:_INIT`; sandbox instructions above | **no** (OSS has none); the factory does not ask for it on OSS | SDK `_internal/imagebuild/remote_builder.py:60` targets the `system` project, `_internal/imagebuild/remote_builder.py:61` production domain; `_internal/imagebuild/remote_builder.py:131` calls ImageService; `_internal/imagebuild/remote_builder.py:164` raises “remote image builder is not enabled”. OSS `manager/cmd/components.go:216` setup and `runs/setup.go:147` service mounting register no ImageService or build-image task. | Done: `_deploy._INIT` passes `image_builder=_profile_oss.builder(backend)`: `remote` on Union, `local` on OSS unless `[backend] image_builder` says otherwise. Sandbox instructions still need prebuilt images. |
-| Local builder (`local`, `local-podman`) | Factory image recipes: `src/flyte_agent_factory/_images.py:301`; builder selection: `src/flyte_agent_factory/_profile_oss.py:builder`, used by `_deploy._INIT` | **yes** outside task pods | `flyte-gke/k8s/flyte/config.yaml.tmpl:6` selects `local-podman`; `flyte-gke/scripts/up.sh:352` builds the MCP image with it. SDK `_initialize.py:456` honors configured builder. | Done: `local` is the OSS default; `local-podman` is `[backend] image_builder = "local-podman"`. The deploy host needs the container tool and push access to the registry. Keep `[deploy] auto = false`: the in-pod self-deployer has no docker. |
+| Local builder (`local`, `local-podman`) | Factory image recipes: `src/flyte_agent_factory/_images.py:301`; builder selection: `src/flyte_agent_factory/_profile_oss.py:builder`, used by `_deploy._INIT` | **yes** outside task pods | `flyte-gke/k8s/flyte/config.yaml.tmpl:6` selects `local-podman`; `flyte-gke/scripts/up.sh:352` builds the MCP image with it. SDK `_initialize.py:456` honors configured builder. | Done: `local` is the OSS default; `local-podman` is `[backend] image_builder = "local-podman"`. The deploy host needs the container tool and push access to the registry. `[deploy] auto = true` reuses images a hand deploy pushed ([Auto-deploy on OSS](#auto-deploy-on-oss)); an image-input change needs a hand deploy until a builder is available in the pod. |
 | `flyte.Secret` injection | `agent._credentials_secret`, `agent._secrets`, the `agent.env` task environment; `src/flyte_agent_factory/_webhook.py:253` | **partial** for this deployment | OSS `executor/pkg/webhook/secrets.go:11` creates the secret mutator; apps propagate requests at `app/internal/k8s/app_client.go:612`. flyte-gke's agent instead mounts Secret Manager CSI files (`flyte-gke/k8s/agent/chart/templates/secrets.yaml:9`). That CSI configuration alone does not satisfy arbitrary factory Flyte secret keys. | Populate matching project/domain Flyte secrets or explicitly mount the required CSI files and translate to existing environment bindings. Provision task/app identities and admit the resulting pods. |
 | Secret creation | `agent.gcp_bootstrap` (its `store` step); `scripts/export_local_credentials.sh:99` | **yes** in OSS source; deployment untested | SDK `remote/_secret.py:70` initializes the service client. OSS `manager/cmd/components.go:274` registers SecretService; `secret/service/secret_service.go:60` implements it using Kubernetes Secrets. This is distinct from GCP Secret Manager CSI. | Keep the SDK calls if using OSS-managed secrets; check namespace/scoping, webhook admission and refresh visibility. If choosing CSI instead, write-back requires an explicit Secret Manager integration. |
-| Scheduled `Trigger` (`FixedRate`/Cron) | `src/flyte_agent_factory/_factory.py:1132`; `src/flyte_agent_factory/_deployer.py:72`; `src/flyte_agent_factory/_reconcile.py:277`; `src/flyte_agent_factory/_loop_flow.py:484`; `src/flyte_agent_factory/_bench_flow.py:1270` | **yes** | SDK `_internal/runtime/trigger_serde.py:20` serializes both schedule types. OSS `runs/setup.go:176` mounts TriggerService, `runs/setup.go:202` starts the scheduler when enabled (default true: `runs/config/config.go:35`); `runs/scheduler/core/schedule_time.go:39` handles fixed rate and `runs/schedule/cron.go:12` parses cron. | Keep scheduled reconciliation and dispatch; check scheduler configuration and a real firing before cutover. Disable auto-deploy until image deployment is ported. |
+| Scheduled `Trigger` (`FixedRate`/Cron) | `src/flyte_agent_factory/_factory.py:1132`; `src/flyte_agent_factory/_deployer.py:72`; `src/flyte_agent_factory/_reconcile.py:277`; `src/flyte_agent_factory/_loop_flow.py:484`; `src/flyte_agent_factory/_bench_flow.py:1270` | **yes** | SDK `_internal/runtime/trigger_serde.py:20` serializes both schedule types. OSS `runs/setup.go:176` mounts TriggerService, `runs/setup.go:202` starts the scheduler when enabled (default true: `runs/config/config.go:35`); `runs/scheduler/core/schedule_time.go:39` handles fixed rate and `runs/schedule/cron.go:12` parses cron. | Keep scheduled reconciliation and dispatch; check scheduler configuration and a real firing before cutover. Auto-deploy works for code-only changes ([Auto-deploy on OSS](#auto-deploy-on-oss)). |
 | Artifact-driven `Trigger` | `src/flyte_agent_factory/voice.py:62`, `src/flyte_agent_factory/voice.py:68` | **no** | OSS `runs/repository/transformers/trigger.go:48` assigns schedule automation only when a schedule exists, otherwise TYPE_NONE. The source has no mounted ArtifactService, and the scheduler is schedule-based. | Leave optional voice retraining undeployed for the first factory launch; invoke its task directly with a `Dir` input if needed. Artifact events require a separate implementation. |
 | `remote.Artifact` catalog | Demo publishing: `_demo_checks._publish_demo_artifact`; voice model lookup: `_demo_checks._fetch_voice_model`, `voice.train`; generated instructions: `_instructions._project_memory` | **no** | SDK `remote/_artifact.py:610`, `remote/_artifact.py:683`, `remote/_artifact.py:799` require ArtifactService. OSS `manager/cmd/components.go:216` and `runs/setup.go:147` mount no ArtifactService; generated artifact protobufs are not a serving implementation. | Use existing task `Dir`/`File` outputs, GitHub demo packages and reports with explicit uploaded URIs. Change the generated discovery instructions; disable optional voice catalog lookup. Demo publication currently catches errors (`_demo_checks._publish_demo_artifact`), so core work can continue, but catalog access will fail. |
 | `remote.upload_dir` / `upload_file` | `_demo_checks._publish_demo_artifact`; `voice.train`; both APIs taught in `_instructions._project_memory`; `_slow_lane._upload_lane` uploads its tree with `upload_file` | **yes** | SDK `remote/_data.py:401` requests a signed upload location; `remote/_data.py:476`, `remote/_data.py:500` expose the two helpers. OSS `dataproxy/service/dataproxy_service.go:65` implements CreateUploadLocation. flyte-gke grants signing permission (`flyte-gke/README.md:187`). | Keep uploads independently of artifact registration. Check backend signed URLs and task access to the resulting GCS URI. |
@@ -193,15 +259,15 @@ Estimates are engineering time, assuming an operator has tailnet access, registr
 permissions. They exclude waiting for credentials or cluster capacity. Reuse existing profile fields and Flyte APIs.
 
 1. **Prepare the OSS deployment profile and credentials (0.5–1 day).** Set existing backend config, project/domain,
-   image registry, repositories, slots and secret bindings. Begin with `[deploy] auto = false`; leave optional
+   image registry, repositories, slots and secret bindings. Begin with `[deploy] auto = false` and turn it on once a hand deploy has pushed the images (set `image_registry`); leave optional
    voice/browser/webhook components undeployed unless needed. Provision factory task/app accounts, secret injection,
    network admission. Closes secret injection/write-back, workspace and endpoint rows.
 2. **Initialization and builds (done in code; 0.5 day to configure).** The API-key initializers and the remote builder
    are gone on OSS: `[backend] kind = "oss"` with `internal_endpoint` and the local builder
    ([Running the factory on OSS Flyte](#running-the-factory-on-oss-flyte)). Deploy from a build host with docker and
-   registry push access; do not run the in-pod self-deployer (`[deploy] auto = false`). Still open: update sandbox
-   instructions to require prebuilt images. Supporting automatic in-pod image builds is additional work, not
-   necessary for the first relaunch.
+   registry push access. The in-pod deployer (`[deploy] auto = true`) reuses those images and deploys code-only changes
+   ([Auto-deploy on OSS](#auto-deploy-on-oss)); a change to an image input needs a hand deploy. Still open: update
+   sandbox instructions to require prebuilt images. Building images in the pod is not part of the first relaunch.
 3. **Remove catalog assumptions (0.5–1 day).** Child attachment already passes the explicit OSS endpoint
    (`_union_identity.controller_kwargs`); probe it on the cluster. Keep native task outputs and GitHub demo packages; report uploaded URIs without artifact
    registration and replace artifact-discovery instructions. Keep voice artifact automation off or launch its task
