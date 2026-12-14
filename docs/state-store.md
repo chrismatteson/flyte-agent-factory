@@ -158,6 +158,7 @@ Tree layout (the same keys the old Flyte-bucket layout used; migration is a thre
 | `limits/<sha256[:16]>.json`, `limits/engine-<engine>.json` | remembered usage limits and their clears, shared by every pod (`_limit_share`; advisory: a failed read or write is logged and never fails a call) |
 | `github/intake/...`, `loop/backlog/...` | intake de-duplication markers and leases |
 | `deployer-lock/<sha256(project/domain/profile)>` | the deployer's lease: `{"run", "profile", "scope"}` of the `deploy_pair` run that may deploy (below) |
+| `deployer-images.json` | each image's URI and input breakdown at the deployer's last successful deploy (`_image_record`), so a later deploy that finds an image missing can say which input changed; always on the git state branch, like the lease; advisory: a failed read or write never fails a deploy |
 | `checkpoints/<run>.json` | checkpoint notes of runs started before the cutover, copied by the migration (read-only) |
 | `migration.json` | what the cutover migration has carried over, for its next pass, and the old Flyte-bucket layout's highest generation per project |
 

@@ -88,7 +88,7 @@ DOMAIN = os.environ.get("FLYTE_MCP_DOMAIN", os.environ.get("FLYTE_INTERNAL_DOMAI
 MAX_RUNTIME = timedelta(minutes=60)
 MAX_ATTEMPTS = 3
 #: How much of a failed run's error the tick repeats; the run has the rest.
-_ERROR_SHOWN = 400
+_ERROR_SHOWN = 1200
 #: Deploys one `deploy_pair` run makes when the heads move under it; a fourth head waits for a tick.
 MAX_DEPLOYS_PER_RUN = 3
 SETTLE = 10
@@ -257,13 +257,20 @@ def _deploy_repo(profile: _profile.Profile) -> str:
 
 
 def _deploy_reader(app: _github.GithubApp, repo: str) -> _github.GithubApp | _github.PublicGithub:
-    """Return the App where it is installed on `repo`, else anonymous reads (the deploy repo is public)."""
+    """Return the App where it is installed on `repo`, else reads of the public repo as another installation.
+
+    The deploy repo is public, so any installation of the App reads it at the authenticated rate limit, where
+    anonymous reads get 60 an hour from the cluster's shared address. Anonymous only if the App has none.
+    """
     try:
         # Contents-read, the scope the reads and the clone use: the probe mints no broader token.
         app.installation_token(repo, _github.CONTENTS_READ)
     except _github.GithubError as exc:
         if exc.status != 404:
             raise
+        reader = app.public_reader()
+        if reader is not None:
+            return reader
         return _github.PublicGithub()
     return app
 

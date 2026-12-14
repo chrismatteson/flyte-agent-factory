@@ -42,10 +42,10 @@ from typing import TYPE_CHECKING
 
 # Keep runtime imports usable when deployment tools load this file by path.
 if TYPE_CHECKING:
-    from . import _profile, _standards, _standards_bundle, _union_identity
+    from . import _image_reuse, _profile, _standards, _standards_bundle, _union_identity
     from ._errors import REMOTE_ERRORS
 else:
-    from flyte_agent_factory import _profile, _standards, _standards_bundle, _union_identity
+    from flyte_agent_factory import _image_reuse, _profile, _standards, _standards_bundle, _union_identity
     from flyte_agent_factory._errors import REMOTE_ERRORS
 
 if TYPE_CHECKING:
@@ -206,9 +206,17 @@ _INIT = (
     + f"""
 from flyte_agent_factory._union_identity import IdentityMissing, init_for_script
 try:
+    from flyte_agent_factory._image_reuse import child_builder
+except ModuleNotFoundError as exc:
+    # An older engine tree: its own `_deploy_child` runs no image preflight, so the profile's builder it is.
+    if exc.name != "flyte_agent_factory._image_reuse":
+        raise
+    def child_builder(profile, environ):
+        return _profile_oss.builder(profile.backend)
+try:
     init_for_script(_profile.require(), key_env=os.environ.get("{DEPLOY_KEY_ENV}", ""),
         project=sys.argv[3], domain=sys.argv[4], root_dir=root,
-        image_builder=_profile_oss.builder(_profile.require().backend))
+        image_builder=child_builder(_profile.require(), os.environ))
 except IdentityMissing as exc:
     raise SystemExit(str(exc))
 """
@@ -590,6 +598,7 @@ def _run_child(
     except ValueError as exc:
         raise DeployError(redact(str(exc))) from None
     env["PYTHONPATH"] = str(src)
+    env.update(_image_reuse.registry_env(profile))
     env.pop(DEPLOYER_ENV, None)
     env.pop(_standards_bundle.NO_STAGING_ENV, None)  # a deploy child builds the code bundle
     if deployer_env:

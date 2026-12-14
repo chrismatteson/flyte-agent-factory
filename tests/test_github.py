@@ -56,6 +56,10 @@ class FakeGithub:
         self.checks_forbidden = False  # an App without "Checks: read" gets 403 on check-runs
         self.checks_error = None  # (status, message) for check-runs alone
         self.head_sha = "a" * 40
+        # What `GET /app/installations` lists: the installations the App has, whatever repo they cover.
+        self.installations: list[dict[str, Any]] = [{"id": 77}]
+        self.installation_tokens: list[tuple[int, dict[str, Any]]] = []
+        self.sleeps: list[float] = []  # what the reader under test asked to wait; nothing really sleeps
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -66,7 +70,10 @@ class FakeGithub:
             return httpx.Response(301, headers={"Location": str(request.url).replace("acme/old-name", REPO)})
         if path == f"/repos/{REPO}/installation":
             return httpx.Response(200, json={"id": 77}) if self.installed else httpx.Response(404, json={})
-        if path == "/app/installations/77/access_tokens":
+        if path == "/app/installations":
+            return httpx.Response(200, json=self.installations)
+        if path.startswith("/app/installations/") and path.endswith("/access_tokens"):
+            self.installation_tokens.append((int(path.split("/")[3]), json.loads(request.content)))
             self.minted += 1
             return httpx.Response(
                 201, json={"token": f"ghs_token{self.minted}", "expires_at": iso(self.clock() + self.ttl)}
@@ -97,7 +104,9 @@ def gh():
     clock = Clock()
     fake = FakeGithub(clock)
     client = httpx.Client(base_url=_github.API, transport=httpx.MockTransport(fake.handler))
-    fake.app = _github.GithubApp("12345", PRIVATE_PEM, client=client, clock=clock, permissions=SCOPE)
+    fake.app = _github.GithubApp(
+        "12345", PRIVATE_PEM, client=client, clock=clock, permissions=SCOPE, sleep=fake.sleeps.append
+    )
     fake.clock_obj = clock
     return fake
 
@@ -884,3 +893,130 @@ def test_the_base_reader_has_no_way_to_call_github_of_its_own():
     )
     with pytest.raises(NotImplementedError):
         reader._call("org/repo", "GET", "/repos/org/repo")
+
+
+# --- rate limits: wait and try again, within a bound ------------------------------------------
+
+
+def _flaky(gh, *answers):
+    """Make the status endpoint answer `answers` in turn (then 200 with `gh.statuses`)."""
+    inner, queue = gh.handler, list(answers)
+
+    def handler(request):
+        if request.url.path.endswith("/status") and queue:
+            return queue.pop(0)
+        return inner(request)
+
+    gh.app._http = httpx.Client(base_url=_github.API, transport=httpx.MockTransport(handler))
+    return queue
+
+
+def _limited(status=429, message="API rate limit exceeded", **headers):
+    return httpx.Response(status, json={"message": message}, headers=headers)
+
+
+def test_a_429_is_retried_after_the_wait_retry_after_names(gh):
+    _flaky(gh, _limited(429, **{"retry-after": "7"}))
+    gh.statuses = [{"context": "ci", "state": "success"}]
+    assert gh.app.commit_health(REPO, "b" * 40)[0] == "ok"
+    assert gh.sleeps == [7.0]
+
+
+def test_a_rate_limit_403_waits_for_the_reset_when_the_quota_is_spent(gh):
+    reset = NOW + 25
+    _flaky(gh, _limited(403, **{"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)}))
+    gh.statuses = [{"context": "ci", "state": "success"}]
+    assert gh.app.commit_health(REPO, "b" * 40)[0] == "ok"
+    assert gh.sleeps == [25.0]
+
+
+def test_a_rate_limit_without_headers_backs_off_exponentially(gh):
+    _flaky(gh, _limited(429), _limited(429))
+    gh.statuses = [{"context": "ci", "state": "success"}]
+    assert gh.app.commit_health(REPO, "b" * 40)[0] == "ok"
+    assert gh.sleeps == [1.0, 2.0]
+
+
+def test_a_persistent_rate_limit_raises_after_the_attempts_without_a_longer_wait_than_the_bound(gh):
+    reset = NOW + 40
+    _flaky(gh, *[_limited(403, **{"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)})] * 5)
+    with pytest.raises(_github.GithubError, match="rate limited") as err:
+        gh.app.commit_health(REPO, "b" * 40)
+    assert err.value.status == 403
+    assert f"resets at {iso(reset)}" in str(err.value)
+    assert len(gh.sleeps) == _github.RATE_ATTEMPTS - 1
+    assert max(gh.sleeps) <= _github.MAX_RATE_WAIT
+
+
+def test_a_wait_past_the_bound_is_not_slept_at_all(gh):
+    _flaky(gh, _limited(429, **{"retry-after": "3600"}))
+    with pytest.raises(_github.GithubError, match="rate limited"):
+        gh.app.commit_health(REPO, "b" * 40)
+    assert gh.sleeps == []
+
+
+def test_a_missing_permission_403_is_not_retried(gh):
+    _flaky(gh, _limited(403, "Resource not accessible by integration"))
+    with pytest.raises(_github.GithubError, match="HTTP 403"):
+        gh.app.commit_health(REPO, "b" * 40)
+    assert gh.sleeps == []
+
+
+def test_a_403_that_is_not_a_rate_limit_is_not_retried(gh):
+    _flaky(gh, _limited(403, "Repository access blocked"))
+    with pytest.raises(_github.GithubError, match="Repository access blocked"):
+        gh.app.commit_health(REPO, "b" * 40)
+    assert gh.sleeps == []
+
+
+def test_public_github_waits_out_a_rate_limit_too():
+    fake = FakeGithub(Clock())
+    fake.statuses = [{"context": "ci", "state": "success"}]
+    limited = [_limited(429, **{"retry-after": "3"})]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return limited.pop() if limited else fake.handler(request)
+
+    client = httpx.Client(base_url=_github.API, transport=httpx.MockTransport(handler))
+    public = _github.PublicGithub(client=client, sleep=fake.sleeps.append)
+    assert public.commit_health(REPO, "a" * 40)[0] == "ok"
+    assert fake.sleeps == [3.0]
+
+
+# --- public repositories read as an installation the App already has --------------------------
+
+
+def test_a_public_reader_reads_as_the_lowest_installation_with_metadata_read_only(gh):
+    gh.installations = [{"id": 90}, {"id": 77}, {"id": 81}]
+    reader = gh.app.public_reader()
+    assert reader is not None
+    gh.statuses = [{"context": "ci", "state": "success"}]
+    assert reader.commit_health(REPO, "a" * 40)[0] == "ok"
+    assert gh.installation_tokens == [(77, {"permissions": {"metadata": "read"}})]
+    assert gh.requests[-1].headers["authorization"] == "Bearer ghs_token1"
+
+
+def test_a_public_reader_caches_its_token(gh):
+    reader = gh.app.public_reader()
+    assert reader is not None
+    reader.default_branch_sha(REPO, "trunk")
+    reader.default_branch_sha(REPO, "trunk")
+    assert gh.minted == 1
+
+
+def test_an_app_with_no_installation_has_no_public_reader(gh):
+    gh.installations = []
+    assert gh.app.public_reader() is None
+    assert gh.minted == 0
+
+
+def test_a_public_reader_reads_anonymously_what_its_installation_may_not(gh):
+    """An endpoint GitHub holds to the installation's own repos is read anonymously; the tick goes on."""
+    gh.statuses = [{"context": "ci", "state": "success"}]
+    _flaky(gh, httpx.Response(403, json={"message": "Resource not accessible by integration"}))
+    reader = gh.app.public_reader()
+    assert reader is not None
+    assert reader.commit_health(REPO, "a" * 40)[0] == "ok"
+    status_calls = [r for r in gh.requests if r.url.path.endswith("/status")]
+    assert "authorization" not in status_calls[-1].headers
+    assert gh.sleeps == []

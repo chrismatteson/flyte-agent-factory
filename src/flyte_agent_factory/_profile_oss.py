@@ -1,8 +1,8 @@
 """What an OSS backend (`[backend] kind = "oss"`) adds to the profile.
 
 OSS Flyte has no API-key service and no remote image builder, and pods are not told where Flyte is, so the
-profile says: `[backend] internal_endpoint`, `insecure`, `image_builder`, and `[mcp] auth`. The accessors take
-the parsed profile (or its backend) and apply the default for its kind.
+profile says: `[backend] internal_endpoint`, `insecure`, `image_builder`, `image_registry`, and
+`[mcp] auth`. The accessors take the parsed profile (or its backend) and apply the default for its kind.
 """
 
 from __future__ import annotations
@@ -31,6 +31,13 @@ def validate_keys(backend: Mapping[str, str], insecure: object, mcp_auth: object
     if backend.get("image_builder", "local") not in IMAGE_BUILDERS:
         raise ValueError(
             f"[backend] image_builder must be one of {IMAGE_BUILDERS}, not {backend['image_builder']!r}"
+        )
+    registry = backend.get("image_registry")
+    if registry is not None and (
+        not registry or "://" in registry or registry.endswith("/") or " " in registry
+    ):
+        raise ValueError(
+            f"[backend] image_registry must be a registry host and path (host/repository), not {registry!r}"
         )
     if not isinstance(insecure, bool):
         raise ValueError("[backend] insecure must be true or false")
