@@ -157,7 +157,7 @@ def test_flyte_claim_is_write_ahead_and_survives_lost_response(monkeypatch):
     class Claims:
         binding: str | None = None
 
-        async def read(self, name):
+        async def read(self, name, *, fresh=True):
             return self.binding
 
         async def claim(self, name, binding):
@@ -203,7 +203,7 @@ def test_flyte_concurrent_claim_and_owned_terminal_output(monkeypatch):
     class Claims:
         binding: str | None = None
 
-        async def read(self, name):
+        async def read(self, name, *, fresh=True):
             return self.binding
 
         async def claim(self, name, binding):

@@ -25,8 +25,10 @@ class StateClaims:
         identity = json.dumps([*self.namespace, name], ensure_ascii=True, separators=(",", ":"))
         return "lane-claims/" + hashlib.sha256(identity.encode()).hexdigest() + ".json"
 
-    async def read(self, name: str) -> str | None:
-        body = await asyncio.to_thread(self.store.read, self._build_claim_key(name), fresh=True)
+    async def read(self, name: str, *, fresh: bool = True) -> str | None:
+        # A claim is write-once: one present in the local snapshot is final, so `fresh=False` is safe
+        # whenever the caller re-reads fresh before acting on an absent or different value.
+        body = await asyncio.to_thread(self.store.read, self._build_claim_key(name), fresh=fresh)
         return None if body is None else body.decode("utf-8")
 
     async def claim(self, name: str, binding: str) -> bool:

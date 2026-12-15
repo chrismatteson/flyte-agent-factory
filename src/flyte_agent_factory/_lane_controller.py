@@ -83,6 +83,7 @@ class Controller:
             snapshot.config.budget_s,
         )
         self.journal = _lane_recovery.Journal(store, plan, _defer=True)
+        self._journal_deadline: float | None = None  # read once; see `_read_seconds_left`
         snapshot_key = _lane_snapshot._build_snapshot_key(snapshot.request_id, snapshot.lane)
         binding_key = snapshot_key.replace("lane-snapshots/", "lane-bindings/")
         encoded = binding.serialize("binding").encode()
@@ -330,8 +331,28 @@ class Controller:
         ).capture_definition()
 
     async def _read_seconds_left(self) -> float:
-        state = await asyncio.to_thread(self.journal.read)
-        return min(self.snapshot.deadline, state.deadline) - time.time()
+        # The journal's deadline is written once, with the plan, and every later journal write keeps it, so
+        # one read is enough. A read per poll queued behind every other fresh read in the pod (the state
+        # store takes one lock for each) and slowed every poll and Flyte call.
+        if self._journal_deadline is None:
+            state = await asyncio.to_thread(self.journal.read)
+            self._journal_deadline = state.deadline
+        return min(self.snapshot.deadline, self._journal_deadline) - time.time()
+
+    @staticmethod
+    async def _prepare(backend: Any, name: str) -> None:
+        """Let the backend read the state store before a call, so the call's cap covers Flyte only."""
+        prepare = getattr(backend, "prepare", None)
+        if prepare is not None:
+            await prepare(name)
+
+    async def _lookup(self, backend: Any, name: str) -> Any:
+        await self._prepare(backend, name)
+        return await self._call(backend.lookup(name))
+
+    async def _read_outputs(self, backend: Any, name: str) -> Any:
+        await self._prepare(backend, name)
+        return await self._call(backend.read_outputs(name))
 
     async def _call(self, operation: Any, *, capped: bool = True) -> Any:
         try:
@@ -494,7 +515,11 @@ class Controller:
                     )
                     if (
                         saved != expected
-                        or admitted.name != "lane-" + identity
+                        or admitted.name
+                        not in (
+                            _lane_recovery.build_run_name(identity),
+                            _lane_recovery.legacy_run_name(identity),
+                        )
                         or (
                             admitted.project,
                             admitted.domain,
@@ -553,8 +578,11 @@ class Controller:
                     raise ValueError("attempt binding changed")
                 binding = _lane_dynamic_remote.LaneBinding(**saved["lane"])
             backend = self.factory(binding)
+            # An attempt recorded under the old, longer name keeps it: its run is found, not submitted again.
+            legacy = _lane_recovery.legacy_run_name(identity)
+            recorded = previous is not None and getattr(previous.remote, "name", "") == legacy
             execution = _lane_recovery.RemoteExecution(
-                "lane-" + identity,
+                legacy if recorded else _lane_recovery.build_run_name(identity),
                 binding.project,
                 binding.domain,
                 binding.tree_uri,
@@ -587,10 +615,16 @@ class Controller:
             # The last submit's error while Flyte has not shown the child; reported if the shard gives up.
             submit_error = ""
             unknown_since: float | None = None
-            # Observed queued time; each gap between lookups counts for at most the continuity window, so
-            # slow lookups (a busy journal) delay the bound but can never keep restarting it.
+            # Observed queued time: the time between two queued lookups counts in full, however slow the
+            # polls between them were (a busy state store stretches a poll, not the child's time in the
+            # queue). Only when a lookup failed in between is the gap capped to the continuity window: the
+            # child was not seen then, and failures must neither restart the bound nor count unseen time.
             queued_for = 0.0
             last_queued_at: float | None = None
+            lookup_failed = False
+            # What the journal holds as this attempt's queued flag. Only this controller writes it (it won the
+            # claim), so a poll that sees no change writes nothing: each write fetches under the lock.
+            journaled_queued: bool | None = None
             try:
                 if (
                     previous
@@ -700,13 +734,14 @@ class Controller:
                                 submit_error = self._describe_submit_error(execution.name, exc)
                 while await self._read_seconds_left() > 0:
                     try:
-                        observation = await self._call(backend.lookup(execution.name))
+                        observation = await self._lookup(backend, execution.name)
                     except _lane_dynamic_remote.BindingMismatch:
                         raise
                     except REMOTE_ERRORS:
                         # A failed lookup says nothing about the child, so it keeps the queued time already
                         # observed (here and in the journal): lookups failing now and then must not restart
-                        # the queue bound. The next queued observation counts the gap, capped as usual.
+                        # the queue bound. The next queued observation counts the gap, capped.
+                        lookup_failed = True
                         await asyncio.sleep(min(self.delay, max(0, await self._read_seconds_left())))
                         continue
                     if observation.state == _lane_remote.State.NEVER_CREATED:
@@ -724,6 +759,7 @@ class Controller:
                         except REMOTE_ERRORS as exc:
                             submit_error = self._describe_submit_error(execution.name, exc)
                         unknown_since = None
+                        lookup_failed = True  # the child was not seen this poll
                         continue
                     if observation.state == _lane_remote.State.UNKNOWN and submit_error:
                         # The submit raised and Flyte does not know the child. It may still appear (the
@@ -732,6 +768,7 @@ class Controller:
                         # by then, and one that has not keeps its permit (`_cancel`).
                         now = time.monotonic()
                         unknown_since = now if unknown_since is None else unknown_since
+                        lookup_failed = True
                         if now - unknown_since >= SUBMIT_GRACE_S:
                             raise _lane_remote.RetryLater(submit_error, cleanup_confirmed=False)
                         await asyncio.sleep(min(self.delay, max(0, await self._read_seconds_left())))
@@ -806,7 +843,7 @@ class Controller:
                             )
                         if observation.state == _lane_remote.State.SUCCEEDED:
                             try:
-                                return await self._call(backend.read_outputs(execution.name))
+                                return await self._read_outputs(backend, execution.name)
                             except _lane_dynamic_remote.BindingMismatch:
                                 raise
                             except REMOTE_ERRORS as exc:
@@ -818,18 +855,23 @@ class Controller:
                         # Only the controller that won the claim can write queue history.
                         # A restart or an unknown observation cannot establish continuity; a failed lookup
                         # (above) neither breaks nor extends it.
+                        # `now` is taken as the lookup returns, before any state-store work of this poll.
                         now = time.monotonic()
                         if observation.queued:
                             if last_queued_at is not None and now >= last_queued_at:
-                                queued_for += min(now - last_queued_at, max(10.0, 2 * self.delay))
+                                gap = now - last_queued_at
+                                queued_for += min(gap, max(10.0, 2 * self.delay)) if lookup_failed else gap
                             last_queued_at = now
+                            lookup_failed = False
                         else:
                             queued_for = 0.0
                             last_queued_at = None
-                        if claimed:
+                            lookup_failed = False
+                        if claimed and journaled_queued != observation.queued:
                             await asyncio.to_thread(
                                 self.journal.observe_queue, shard, number, queued=observation.queued
                             )
+                            journaled_queued = observation.queued
                         bound = (
                             _lane_permit.QUEUE_BOUND
                             if binding.interruptible
@@ -854,6 +896,7 @@ class Controller:
                             queue_cleanup = True
                             try:
                                 try:
+                                    await self._prepare(backend, execution.name)
                                     await asyncio.wait_for(backend.abort(execution.name), CALL_CAP_S)
                                 except _lane_dynamic_remote.BindingMismatch:
                                     raise
@@ -935,7 +978,7 @@ class Controller:
                                 break
                             if observation.state == _lane_remote.State.SUCCEEDED:
                                 try:
-                                    return await self._call(backend.read_outputs(execution.name))
+                                    return await self._read_outputs(backend, execution.name)
                                 except _lane_dynamic_remote.BindingMismatch:
                                     raise
                                 except REMOTE_ERRORS as exc:
@@ -956,8 +999,9 @@ class Controller:
                     if observation.state != _lane_remote.State.RUNNING:
                         queued_for = 0.0
                         last_queued_at = None
-                        if claimed:
+                        if claimed and journaled_queued is not False:
                             await asyncio.to_thread(self.journal.observe_queue, shard, number, queued=False)
+                            journaled_queued = False
                     await asyncio.sleep(min(self.delay, max(0, await self._read_seconds_left())))
                 if terminal is None and reports and acquired and claimed and last_queued_at is None:
                     # The deadline reached a child that was running. Abort it here, so that a confirmed abort
@@ -1032,7 +1076,7 @@ class Controller:
         )
         if observation.state == _lane_remote.State.SUCCEEDED:
             try:
-                values = await self._call(backend.read_outputs(execution.name))
+                values = await self._read_outputs(backend, execution.name)
                 code, tail, junit = await self._call(_lane_report.read_outputs(values))
             except _lane_dynamic_remote.BindingMismatch:
                 raise
@@ -1117,6 +1161,7 @@ class Controller:
         """Abort the child and release its permit; return its terminal observation, None if unconfirmed."""
         # A missing run after a claimed create may still appear; it cannot free the permit.
         try:
+            await self._prepare(backend, execution.name)
             observation = await asyncio.wait_for(backend.lookup(execution.name), CALL_CAP_S)
             if observation.state == _lane_remote.State.RUNNING:
                 await asyncio.wait_for(backend.abort(execution.name), CALL_CAP_S)

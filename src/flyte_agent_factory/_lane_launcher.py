@@ -28,6 +28,10 @@ from flyte_agent_factory._resources import PROFILE_TOML_ENV
 INFRASTRUCTURE = 70
 
 
+class ImageMissing(ValueError):
+    """The pod has no FLYTE_INTERNAL_IMAGE: a configuration error, refused before anything is submitted."""
+
+
 async def run(
     junit: Path | None,
     args: list[str],
@@ -88,8 +92,9 @@ async def run(
                 plan = _slow_lane._plan_lane(args, knobs, _slow_lane.Budget(knobs.budget_s))
             config = get_init_config()
             image = os.environ.get("FLYTE_INTERNAL_IMAGE", "")
-            if not re.search(r"@sha256:[0-9a-f]{64}$", image):
-                raise ValueError("remote lanes require an immutable image digest") from None
+            # The image Flyte gave this pod, used as given (tag or digest), as Flyte does for its own tasks.
+            if not image:
+                raise ImageMissing("remote lanes need FLYTE_INTERNAL_IMAGE, the image this pod runs")
             tree, history = await _slow_lane._upload_lane(Path.cwd())
             snap = _lane_snapshot.LaunchSnapshot(
                 request, head, lane, plan, deadline, knobs, tree.path, history.path, selections
@@ -142,6 +147,13 @@ async def run(
         raise
     except _slow_lane.UploadFailed:
         raise
+    except ImageMissing as exc:
+        # Like LaneConcurrencyError: nothing was uploaded or submitted and a relaunch fails the same way, so
+        # EX_CONFIG (78) as the environment's ("setup"), not infrastructure that may still be running.
+        reason = f"configuration error: {exc}"
+        print(f"slow lane: {reason}; the lane did not run", file=sys.stderr)
+        _slow_lane._write_outcome(result, "setup", _slow_lane.SETUP_UNAVAILABLE, reason)
+        return _slow_lane.SETUP_UNAVAILABLE
     except (*REMOTE_ERRORS, TypeError, subprocess.SubprocessError) as exc:
         reason = f"remote lane infrastructure: {exc}"
         print(reason, file=sys.stderr)

@@ -180,16 +180,39 @@ class DynamicLaneBackend(FlyteBackend):
     def __init__(self, binding: LaneBinding, claims: Claims) -> None:
         self.binding = binding
         self.claims = claims
+        # Names whose claim this backend has seen match its binding. Claims are write-once, so the
+        # proof holds for the backend's life and a repeat poll needs no state-store fetch.
+        self._claimed: set[str] = set()
+
+    async def _check_claim(self, name: str) -> None:
+        if name in self._claimed:
+            return
+        expected = self.binding.serialize(name)
+        if await self.claims.read(name, fresh=False) != expected and await self.claims.read(name) != expected:
+            raise BindingMismatch("run does not have the expected submission claim")
+        self._claimed.add(name)
+
+    async def prepare(self, name: str) -> None:
+        """Do the claim check's state-store reads now, so the controller can do them outside a call's cap.
+
+        A claim that does not match is left for the operation itself to refuse (a missing one is how
+        `lookup` learns the child was never created), so this never raises `BindingMismatch`.
+        """
+        try:
+            await self._check_claim(name)
+        except BindingMismatch:
+            pass
 
     async def _check_owned(self, name: str, run: Any) -> None:
         from flyte.io import File
 
-        if await self.claims.read(name) != self.binding.serialize(name):
-            raise BindingMismatch("run does not have the expected submission claim")
+        await self._check_claim(name)
         details = await run.details.aio()
         task = details.action_details.pb2.metadata.task.id
         inputs = dict(await run.inputs.aio())
-        if (task.org, task.project, task.domain, task.name, task.version) != (
+        # OSS Flyte has no organizations: it reports a task's org as "" while the client initializes as
+        # "local". An empty org is the server having none, not another tenant's; a named one must match.
+        if (task.org or self.binding.org, task.project, task.domain, task.name, task.version) != (
             self.binding.org,
             self.binding.project,
             self.binding.domain,

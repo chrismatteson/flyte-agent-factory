@@ -196,17 +196,18 @@ def test_adapter_admission_and_outputs(tmp_path, api, lane):
 
     from flyte._internal.runtime.convert import Inputs, convert_from_inputs_to_native
 
-    from flyte_agent_factory._lane_recovery import build_attempt_id
+    from flyte_agent_factory._lane_recovery import build_attempt_id, build_run_name
 
     async def check_inputs():
         for request in api.creates:
             index = next(
                 i
                 for i in range(2)
-                if request.run_id.name == "lane-" + build_attempt_id(snap.request_id, snap.head, lane, i, 1)
+                if request.run_id.name
+                == build_run_name(build_attempt_id(snap.request_id, snap.head, lane, i, 1))
             )
             item = run._build_binding(index)
-            assert request.run_id.name.startswith("lane-")
+            assert request.run_id.name.startswith("lane-") and len(request.run_id.name) <= 30
             assert request.task_spec.task_template.id.version == item.compute_version(request.run_id.name)
             assert await cast(_lane_dynamic_remote.DynamicLaneBackend, run.factory(item)).claims.read(
                 request.run_id.name

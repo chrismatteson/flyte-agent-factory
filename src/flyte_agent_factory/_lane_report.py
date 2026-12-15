@@ -103,12 +103,26 @@ def _combine_lane_codes(codes: list[int]) -> int:
     return max(real) if real else 5
 
 
+def _report_file(values: dict[str, Any], name: str, position: str) -> Any:
+    """Return the report File output `name`, also when the server only gives positional names."""
+    if name in values:
+        return values[name]
+    # Older SDK interfaces expose tuple output names (o0, o1, ...) even for a named ContainerTask, and their
+    # order is not the declared one everywhere: OSS Flyte sorts them by name. Each report is the file the
+    # task wrote under its output name, so the file's own name identifies it.
+    named = [
+        value
+        for key, value in values.items()
+        if key[:1] == "o" and key[1:].isdigit() and str(getattr(value, "path", "")).rsplit("/", 1)[-1] == name
+    ]
+    return named[0] if len(named) == 1 else values[position]
+
+
 async def read_outputs(values: dict[str, Any]) -> tuple[int, str, str]:
     """Read the named ContainerTask outputs, including its file-backed reports."""
-    # Older SDK interfaces expose tuple output names even for a named ContainerTask.
     code = int(values["code"] if "code" in values else values["o0"])
-    tail = values["tail"] if "tail" in values else values["o1"]
-    junit = values["junit"] if "junit" in values else values["o2"]
+    tail = _report_file(values, "tail", "o1")
+    junit = _report_file(values, "junit", "o2")
     with tempfile.TemporaryDirectory(prefix="lane-report-") as directory:
         base = Path(directory)
         try:
