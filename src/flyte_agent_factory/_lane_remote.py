@@ -180,6 +180,21 @@ def _check_namespace(submission: Submission) -> None:
         raise RuntimeError("Flyte initialized in a different namespace")
 
 
+async def _action_error_info(name: str) -> Any:
+    """Read the root action's error, which Union reports there and not in the run's details (#190).
+
+    A lane that timed out in the queue or at its runtime limit otherwise reads as an unknown failure, which
+    the controller counts as a fault in the factory rather than as capacity.
+    """
+    from flyte import remote
+
+    try:
+        action = await remote.ActionDetails.get.aio(run_name=name, name="a0")
+    except REMOTE_ERRORS:
+        return None
+    return action.error_info
+
+
 class FlyteBackend:
     """Recover named runs, optionally submitting through a durable claim store."""
 
@@ -231,6 +246,8 @@ class FlyteBackend:
 
             details = await run.details.aio()
             info = details.action_details.error_info
+            if info is None:
+                info = await _action_error_info(name)
             error = convert_error_info_to_native(info) if info is not None else None
             failure = Failure.UNKNOWN
             if isinstance(error, flyte.errors.MaxQueuedTimeExceededError):
