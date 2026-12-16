@@ -425,12 +425,12 @@ class Paused:
 _FIX = {
     "claude": "replace CLAUDE_CODE_OAUTH_TOKEN",
     "codex": "replace the [secrets] codex_token secret",
-    "gemini": "check the [gemini.credential] Secret and the account's safety state",
+    "gemini": "check the slot's gemini_login secret and the account's safety state",
 }
 _ADD = {
     "claude": "add the [secrets] claude_token secret",
     "codex": "add the [secrets] codex_token secret",
-    "gemini": "add [gemini] account and [gemini.credential] to the profile",
+    "gemini": "add [gemini] account to the profile",
 }
 
 

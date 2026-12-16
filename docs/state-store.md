@@ -159,8 +159,36 @@ Tree layout (the same keys the old Flyte-bucket layout used; migration is a thre
 | `github/intake/...`, `loop/backlog/...` | intake de-duplication markers and leases |
 | `deployer-lock/<sha256(project/domain/profile)>` | the deployer's lease: `{"run", "profile", "scope"}` of the `deploy_pair` run that may deploy (below) |
 | `deployer-images.json` | each image's URI and input breakdown at the deployer's last successful deploy (`_image_record`), so a later deploy that finds an image missing can say which input changed; always on the git state branch, like the lease; advisory: a failed read or write never fails a deploy |
+| `gemini/account-leases/<sha256(account id)>.json` | the Gemini account lease: `{"holder", "expires", "generation"}`, one key, changed only by compare-and-swap; a holder renews every 60 s for 300 s, a takeover of an expired lease bumps `generation`, and `gemini-lease reset` adds `{"reset": {"by", "reason", "at"}}` (`_account_lease`) |
+| `gemini-logins/<secret>.json` | that the Flyte secret `<secret>` holds a Gemini login: `{"stored_at", "by"}`, nonsecret (`_gemini_secret.record_key`), written by `gemini_bootstrap_login` and by a refresh write-back, read to refuse a Gemini launch whose login is not stored |
 | `checkpoints/<run>.json` | checkpoint notes of runs started before the cutover, copied by the migration (read-only) |
 | `migration.json` | what the cutover migration has carried over, for its next pass, and the old Flyte-bucket layout's highest generation per project |
+
+### What Gemini keeps in the store
+
+Gemini adds two kinds of key to the same tree, next to the queue, admission and claim records the planner reads. The
+account lease is what keeps one Gemini process on the account; the login record is what lets a launch be refused
+before a turn is spent. Neither holds a login, and each is a single key, so no backend needs multi-key atomicity for
+Gemini. The login itself is a Flyte secret ([engines.md](engines.md#where-the-login-lives)).
+
+```mermaid
+flowchart LR
+    subgraph store[Factory state store: git, bucket or volume]
+        queue["queue/..., waits.json, reserve.json: admission"]
+        claims["deployer-lock/..., queue/.dispatch-lease.json: claims"]
+        lease["gemini/account-leases/ID.json: holder, expires, generation"]
+        record["gemini-logins/SECRET.json: a login is stored"]
+    end
+    planner[Planner and queue dispatch] --> queue
+    planner --> claims
+    operator["gemini-lease show / reset"] --> lease
+    launch[Gemini launch check] -->|"refuse if not recorded"| record
+    session[Gemini session: heartbeat, fence, release] --> lease
+    boot[gemini_bootstrap_login] --> record
+    boot -->|"clears a 401 mark"| safety["account-safety/ID-credential.json: bad-credential mark"]
+    writeback[Refresh write-back] --> record
+    session -.->|"login value, not the store"| secret[("Flyte secret: gemini_login")]
+```
 
 ## How concurrency is made safe (git backend)
 

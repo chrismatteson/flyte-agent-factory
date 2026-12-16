@@ -23,6 +23,7 @@ from flyte_agent_factory import (
     _factory_envs,
     _factory_meters,
     _factory_policy,
+    _gemini_secret,
     _issues,
     _meter,
     _pins,
@@ -31,6 +32,8 @@ from flyte_agent_factory import (
     _profile,
     _queue,
     _session_config,
+    _state_bucket,
+    _state_store,
     _timeline,
     _usage,
     agent,
@@ -779,11 +782,6 @@ async def test_gemini_pin_without_deployment_fails_closed():
 GEMINI_TEXT = """
 [gemini]
 account = "account-a"
-[gemini.credential]
-backend = "kubernetes"
-namespace = "agents"
-name = "gemini.login"
-key = "token.json"
 """
 
 
@@ -791,8 +789,15 @@ def test_a_gemini_pin_is_refused_early_unless_gemini_is_configured(monkeypatch):
     """A gemini pin names what is missing before launch; a configured profile admits it."""
     with pytest.raises(ValueError, match="pins gemini, but this profile has no gemini configured"):
         _factory._check_author_pin({PIN: "gemini"})
-    configured = _profile.parse(_factory_base.PROFILE.text + GEMINI_TEXT)
+    text = _factory_base.PROFILE.text.replace("[[slots]]", '[[slots]]\ngemini_login = "gemini_login_a"', 1)
+    configured = _profile.parse(text + GEMINI_TEXT)
     monkeypatch.setattr(_factory_base, "PROFILE", configured)
+    store = _state_bucket.BucketStore(_state_bucket.open_adapter("memory://"))
+    monkeypatch.setattr(_state_store, "current", lambda **kwargs: store)
+    # The login is configured but has not been stored: the launch is refused, naming the fix.
+    with pytest.raises(ValueError, match="Gemini login missing for slot .*gemini_bootstrap_login"):
+        _factory._check_author_pin({PIN: "gemini"})
+    _gemini_secret.mark_stored(store, "gemini_login_a", "test")
     _factory._check_author_pin({PIN: "gemini"})
 
 

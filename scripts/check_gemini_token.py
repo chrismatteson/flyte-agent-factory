@@ -69,7 +69,7 @@ def main() -> int:
         return 1
     print(
         "Offline check passed: private token file present. "
-        "To provision it, see scripts/provision_gemini_secret.py in docs/engines.md."
+        "To store it, run factory-setup.gemini_bootstrap_login (docs/engines.md)."
     )
     return 0
 

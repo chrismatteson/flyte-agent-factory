@@ -63,13 +63,16 @@ def test_rejects_unauthorized_and_malformed(tmp_path):
     assert journal.read().queue == []
 
 
+SENTINEL = "sentinel-7f3a9c-backend"
+
+
 def test_backend_failure_is_sanitized(tmp_path, capsys, monkeypatch):
     directory = tmp_path / "session"
     directory.mkdir(mode=0o700)
 
     class BrokenJournal:
         def enqueue(self, request_id, note):
-            raise RuntimeError("secret backend detail")
+            raise RuntimeError(f"secret backend detail {SENTINEL}")
 
     reported = threading.Event()
     handle_error = _done_ingress._Server.handle_error
@@ -82,11 +85,14 @@ def test_backend_failure_is_sanitized(tmp_path, capsys, monkeypatch):
     with _done_ingress.Ingress(directory, BrokenJournal()) as ingress:
         result = client(ingress.path, ingress.capability, "id", "note")
         assert result.returncode != 0
-        assert b"secret" not in result.stderr
+        # The sentinel, not the word "secret": a checkout path may contain it (a project named *-secret).
+        assert SENTINEL.encode() not in result.stderr
+        assert b"backend detail" not in result.stderr
         assert reported.wait(5)
     captured = capsys.readouterr()
     assert "DONE ingress request failed" in captured.err
-    assert "secret" not in captured.err
+    assert SENTINEL not in captured.err
+    assert "backend detail" not in captured.err
 
 
 def test_requires_private_directory(tmp_path):

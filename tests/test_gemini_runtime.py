@@ -1,4 +1,5 @@
 import asyncio
+import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -10,6 +11,15 @@ from flyte_agent_factory import _account_lease, _account_safety, _gemini_runtime
 @pytest.fixture
 def store():
     return _state_bucket.BucketStore(_state_bucket.open_adapter("memory://"))
+
+
+def lease_held(store, account="account-a"):
+    """Whether a live holder has the account's Gemini lease. Probes without leaving a lease behind."""
+    lease = _account_lease.acquire_gemini(store, account, time.time())
+    if lease is None:
+        return True
+    _account_lease.release_gemini(store, account, lease)
+    return False
 
 
 class Process:
@@ -53,6 +63,8 @@ def open_runtime(
     processes = []
 
     def factory(home, report):
+        # What a turn leaves behind: agy refreshed the login, so the close has something to write back.
+        (home / ".gemini/antigravity-cli/antigravity-oauth-token").write_bytes(b"refreshed")
         process = Process(report, diagnostic)
         processes.append(process)
         return process
@@ -70,7 +82,7 @@ async def test_exclusive_session_and_close(store):
     assert await runtime.turn("hello") == _gemini_runtime.Outcome.OK
     await runtime.close()
     assert processes[0].stops == 1
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert not lease_held(store)
 
 
 async def test_refusal_stops_and_blocks_later_turn(store):
@@ -91,23 +103,23 @@ async def test_rate_limit_is_distinct(store):
     await runtime.close()
 
 
-async def test_failed_write_keeps_lease_and_blocks_use(store):
+async def test_failed_write_back_is_logged_and_frees_the_lease(store, capsys):
     def fail(secret):
         raise OSError("write failed")
 
     runtime, _ = open_runtime(store, write=fail)
-    with pytest.raises(OSError):
-        await runtime.close()
+    await runtime.close()
+    assert "write failed" in capsys.readouterr().err
     with pytest.raises(RuntimeError):
         await runtime.turn("again")
-    assert _account_lease.acquire(store, "account-a") is None
+    assert not lease_held(store)
 
 
 async def test_unconfirmed_stop_keeps_lease(store):
     runtime, _ = open_runtime(store, stopped=lambda process: False)
     with pytest.raises(RuntimeError):
         await runtime.close()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 async def test_serializes_turns_and_rechecks_stop(store):
@@ -151,7 +163,7 @@ async def test_observation_failure_retains_lease(store, monkeypatch):
     with pytest.raises(RuntimeError):
         await runtime.close()
     assert processes[0].stops == 1
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 async def test_cancelled_turn_stops_process_and_releases_lease(store):
@@ -170,7 +182,7 @@ async def test_cancelled_turn_stops_process_and_releases_lease(store):
         await turn
     assert processes[0].stops == 1
     await runtime.close()
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert not lease_held(store)
 
 
 async def test_refusal_interrupts_hung_wait(store):
@@ -199,7 +211,7 @@ async def test_close_interrupts_hung_turn(store):
     await asyncio.wait_for(runtime.close(), 1)
     with pytest.raises(asyncio.CancelledError):
         await turn
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert not lease_held(store)
 
 
 def test_factory_failure_exposes_recovery_handle(store):
@@ -218,7 +230,7 @@ def test_factory_failure_exposes_recovery_handle(store):
         )
     assert isinstance(error.value.__context__, ValueError)
     assert error.value.credentials.home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
     error.value.credentials.close(lambda: True, lambda secret: None)
 
 
@@ -235,7 +247,7 @@ async def test_operation_failure_stops_process(store, method):
     assert processes[0].stops == 1
     with pytest.raises(RuntimeError):
         await runtime.close()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 async def test_cancelled_close_does_not_cancel_stop(store):
@@ -254,10 +266,10 @@ async def test_cancelled_close_does_not_cancel_stop(store):
     close.cancel()
     with pytest.raises(asyncio.CancelledError):
         await close
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
     release.set()
     await runtime.close()
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert not lease_held(store)
 
 
 async def test_process_group_must_be_gone_before_persistence(store):
@@ -267,7 +279,7 @@ async def test_process_group_must_be_gone_before_persistence(store):
     with pytest.raises(RuntimeError, match="termination"):
         await runtime.close()
     assert writes == []
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 async def test_cancelled_spawn_waits_for_operation_before_close(store):
@@ -294,11 +306,11 @@ async def test_cancelled_spawn_waits_for_operation_before_close(store):
     await asyncio.sleep(0)
     assert not close.done()
     assert writes == []
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
     finish.set()
     await close
-    assert writes == [b"secret"]
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert writes == [b"refreshed"]
+    assert not lease_held(store)
 
 
 async def test_repeated_cancelled_close_finishes_cleanup(store):
@@ -319,12 +331,12 @@ async def test_repeated_cancelled_close_finishes_cleanup(store):
         close.cancel()
         with pytest.raises(asyncio.CancelledError):
             await close
-        assert _account_lease.acquire(store, "account-a") is None
+        assert lease_held(store)
     finish.set()
     await runtime.close()
     await runtime.close()
-    assert writes == [b"secret"]
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert writes == [b"refreshed"]
+    assert not lease_held(store)
 
 
 def test_definite_pre_spawn_factory_failure_releases_lease(store):
@@ -346,8 +358,8 @@ def test_definite_pre_spawn_factory_failure_releases_lease(store):
             containment_proof=lambda process: True,
         )
     assert not homes[0].exists()
-    assert writes == [b"secret"]
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert writes == []  # the factory refreshed nothing
+    assert not lease_held(store)
 
 
 async def test_cancelled_turn_unconfirmed_termination_keeps_lease(store):
@@ -368,28 +380,30 @@ async def test_cancelled_turn_unconfirmed_termination_keeps_lease(store):
     with pytest.raises(RuntimeError, match="termination"):
         await runtime.close()
     assert writes == []
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
-def test_pre_spawn_cleanup_failure_exposes_recovery_handle(store):
+def test_pre_spawn_cleanup_failure_exposes_recovery_handle(store, monkeypatch):
     def factory(home, report):
         raise _gemini_runtime.PreSpawnError("private detail")
 
-    def fail(secret):
+    def fail(path):
         raise OSError("private detail")
+
+    monkeypatch.setattr(shutil, "rmtree", fail)
 
     with pytest.raises(_gemini_runtime.FactoryError) as error:
         _gemini_runtime.open_session(
             store,
             "account-a",
             lambda: b"secret",
-            fail,
+            lambda secret: None,
             factory,
             lambda p: True,
             containment_proof=lambda process: True,
         )
     assert error.value.credentials.home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 async def test_late_spawn_after_stop_does_not_release_lease(store):
@@ -418,7 +432,7 @@ async def test_late_spawn_after_stop_does_not_release_lease(store):
     with pytest.raises(RuntimeError, match="termination"):
         await close
     assert writes == []
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 async def test_failed_containment_proof_keeps_lease(store):
@@ -436,7 +450,7 @@ async def test_failed_containment_proof_keeps_lease(store):
     with pytest.raises(RuntimeError, match="termination"):
         await runtime.close()
     assert writes == []
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 async def test_late_report_during_stop_retains_lease(store):
@@ -458,7 +472,7 @@ async def test_late_report_during_stop_retains_lease(store):
     with pytest.raises(RuntimeError, match="recovery"):
         await close
     assert writes == []
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 async def test_close_waits_for_admitted_queue_write(store):
@@ -508,7 +522,7 @@ async def test_close_drains_callback_started_before_close(store, monkeypatch):
     finish.set()
     await report
     await close
-    assert writes == [b"secret"]
+    assert writes == [b"refreshed"]
 
 
 async def test_unknown_report_producer_retains_lease(store):
@@ -518,7 +532,7 @@ async def test_unknown_report_producer_retains_lease(store):
     with pytest.raises(RuntimeError, match="report producer"):
         await runtime.close()
     assert writes == []
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
     with pytest.raises(RuntimeError, match="closed"):
         processes[0].report(403, "late")
 
@@ -547,11 +561,11 @@ async def test_close_waits_for_cancellation_resistant_action(store):
     await asyncio.sleep(0)
     assert not close.done()
     assert writes == []
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
     release.set()
     await task
     await close
-    assert writes == [b"secret"]
+    assert writes == [b"refreshed"]
 
 
 async def test_close_waits_for_outer_nested_admission(store):

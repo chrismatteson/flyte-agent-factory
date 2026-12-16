@@ -18,6 +18,7 @@ with what it unlocks. Never paste a token on a command line: use `--from-file` (
 | `[repo_keys] <key>` | optional, only where the App is not installed | launching projects into a further `[repo]` entry, such as a repository of yours that is not the workspace | as `deploy_key`, one key per repository; it must differ from `deploy_key` | as `deploy_key` | env `GIT_DEPLOY_KEY_<KEY>` (`<KEY>` upper case), every slot; a session installs only the key of the repository it was launched on |
 | `[secrets] codex_token` | optional | Codex on every slot, on a Business or Enterprise workspace | the workspace's Access tokens page in ChatGPT. A personal Plus or Pro plan cannot create one: use `codex_login` | `flyte create secret <name> --from-file <file> -p <project> -d <domain>` | env `CODEX_ACCESS_TOKEN`, every slot |
 | `[[slots]] codex_login` | optional | Codex on one slot, on a personal ChatGPT Plus or Pro plan. The name must start with `codex_login`; one secret per slot, never shared and never also `codex_token` | either `codex_bootstrap_login` in the cluster ([quickstart.md](quickstart.md#codex-sign-in)), which creates the secret itself, or `CODEX_HOME=$(mktemp -d) codex login --device-auth` and use `$CODEX_HOME/auth.json` ([engines.md](engines.md#codex-credentials)) | `flyte create secret <name> --from-file "$CODEX_HOME/auth.json" -p <project> -d <domain>`, then `rm -rf "$CODEX_HOME"` | env `CODEX_ACCESS_TOKEN` (the `auth.json` text) on that slot only; the coordinator writes each refreshed login back to the secret |
+| `[[slots]] gemini_login` | optional | Gemini on one slot, with a Google AI Pro login. The name must start with `gemini_login`; one secret per slot | `factory-setup.gemini_bootstrap_login` in the cluster ([engines.md](engines.md#where-the-login-lives)), which stores the login in the secret itself; a deploy first creates a placeholder if the secret is missing | created by the deploy (placeholder) and by `gemini_bootstrap_login` (the login) | env `AGENT_FACTORY_GEMINI_LOGIN` on that slot and its `-sub` env; the coordinator writes a refreshed login back when it holds the account lease |
 | `[secrets] gateway_key` | optional | sending model traffic through an LLM gateway | your gateway's key | `flyte create secret <name> --from-file <file> -p <project> -d <domain>` | env `LLM_GATEWAY_KEY`, every slot |
 | `[secrets] api_key` | optional | an Anthropic API key for the project's own code (not the session) | the Anthropic console | as `gateway_key` | env `PROJECT_ANTHROPIC_API_KEY`, every slot (never `ANTHROPIC_API_KEY`: sessions do not see an API key) |
 | `[github] private_key_secret` | optional | the GitHub App: pull requests, commit statuses, the deployer's reads. Needs `app_id` | the App's settings, Generate a private key (a PEM file). Create the App with the permissions in [profiles/README.md](../profiles/README.md) | `flyte create secret <name> --from-file app-key.pem -p <project> -d <domain>` | env `GITHUB_APP_PRIVATE_KEY`, in the project slots' supervisor (never the session or delegate workers), `factory`, `factory-deployer`, `factory-reconcile` |
@@ -69,21 +70,7 @@ through a new pod.
    removed from the repository. A `codex_login` needs no rotation: the coordinator refreshes it and stores each
    copy. If it is refused, make a new one ([quickstart.md](quickstart.md#codex-sign-in)).
 
-Gemini credential acquisition uses the Secret account lease and operation journal. Configuring a
-`[gemini.credential]` requires the git state backend: deployment validation rejects bucket and volume
-state because neither commits multiple keys atomically. A `[gemini]` account without a credential is
-reporting only and can use any state backend.
-The journal binds each opaque account ID to a caller-supplied stable cluster ID and pinned
-Secret target, binds that target back to the same account, and blocks new operations while any record for that account is pending.
-Legacy account bindings are checked before the reverse binding is created; records without an account binding
-cannot be assigned a cluster safely and block new reservations until explicitly reconciled.
-Cluster IDs must identify the actual cluster consistently; the journal cannot authenticate them.
-Bindings cannot be changed through this API. It does not automatically reconcile pending records:
-current Secret state, elapsed time, and a missing response do not establish whether a request
-can still take effect or whether a process has died. It retains operation IDs,
-account and target identifiers, and finish workflow records indefinitely; a retention and
-access policy is required before use. Every journal reservation requires a store whose transactions
-atomically commit all keys (the git state store); the bucket store writes keys individually
-and the volume store share this limitation. Existing journal records need an explicit migration and reconciliation
-plan before upgrades. A pending operation or interrupted finish requires manual
-reconciliation; timestamps never establish process death or authorize another cleanup.
+The Gemini login is a Flyte secret like `codex_login`, and nothing about it needs a particular `[state]` backend. The
+one-process-per-account lease and a nonsecret "a login is stored" record live in the factory state store, which works
+on git, bucket and volume alike ([engines.md](engines.md#the-account-lease)). A `[gemini]` account without a slot
+`gemini_login` is reporting only.

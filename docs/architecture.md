@@ -498,6 +498,13 @@ planner) run on Claude, and the judges run on Codex when the profile has a `code
 The usage meters are a hint, not the chooser: they move a call off an engine only when that engine is exhausted or
 has refused the call. [engines.md](engines.md) lists what each engine supports.
 
+Gemini (`agy`) is a third engine, off unless the profile has `[gemini]`. Its login is a Flyte secret like Codex's, and
+the one thing it adds to the state store is the account lease: one live `agy` process per Google account, held across
+the whole factory, beside the admission and claim records, plus a nonsecret record of which login secrets are stored.
+Because the lease is a single compare-and-swap key it works on every `[state]` backend. The diagram of what the state
+store holds is in [state-store.md](state-store.md#what-gemini-keeps-in-the-store); the login's path and the session
+sequence are in [engines.md](engines.md#where-the-login-lives).
+
 ### Policy keys
 
 Policy keys are set in the profile's `[policy]` table (or `[slots.policy]` per slot), in a launch's `policy`, or as
@@ -549,9 +556,9 @@ factory's and are not listed.
 | `AGENT_FACTORY_BROWSER`, `AGENT_FACTORY_BROWSER_ISOLATED`, `AGENT_FACTORY_BROWSER_EXIT_NODE`, `AGENT_FACTORY_BROWSER_TAILSCALE_SECRET` | the browser: on or off per deploy, isolated per project, and the optional exit-node egress ([browser-exit-node.md](browser-exit-node.md)) |
 | `AGENT_FACTORY_BROWSER_IDENTITIES`, `AGENT_FACTORY_BROWSER_GATE` | a project's personal browser grant (identity names) and the address of the supervisor's gate that serves it; set per run, never in a profile ([personal-browser.md](personal-browser.md)) |
 | `AGENT_FACTORY_CLAUDE_TOKEN_SECRET`, `AGENT_FACTORY_CODEX_TOKEN_SECRET` | the secrets holding the Claude and Codex tokens, from `[secrets]` |
-| `AGENT_FACTORY_GEMINI_ACCOUNT`, `AGENT_FACTORY_GEMINI_SECRET` | the `[gemini]` account and its credential Secret (`<namespace>/<name>/<key>`); set only when the profile has `[gemini.credential]` |
+| `AGENT_FACTORY_GEMINI_ACCOUNT`, `AGENT_FACTORY_GEMINI_SECRET` | the `[gemini]` account and the name of the slot's `gemini_login` Flyte secret; set only when the profile has `[gemini]` and a slot names a `gemini_login` |
 | `AGENT_FACTORY_GEMINI_MODE`, `AGENT_FACTORY_GEMINI_PROJECT`, `AGENT_FACTORY_GEMINI_LOCATION` | the `[gemini]` authentication route (`subscription` by default; `api_key` and `adc` are opt-in) and, for `adc` only, the Google Cloud project and location |
-| `AGENT_FACTORY_GEMINI_LOGIN` | the slot's `gemini_login` (the agy subscription login), which seeds a credential Secret holding the `slot-login` placeholder; hidden from the session, only `agy` uses it |
+| `AGENT_FACTORY_GEMINI_LOGIN` | the slot's `gemini_login` Flyte secret (the agy login, or the API key in `api_key` mode); hidden from the session, only `agy` uses it. A deploy creates it with a placeholder if it is missing, and `factory-setup.gemini_bootstrap_login` stores the login |
 | `AGENT_FACTORY_TOKEN_IN_ENV` | `1` hands the Claude token to the session as `CLAUDE_CODE_OAUTH_TOKEN` instead of through a pipe, for a Claude Code build that ignores the descriptor |
 | `AGENT_FACTORY_REPO_KEYS`, `AGENT_FACTORY_SECRETS` | which deploy key belongs to which repository; the optional extra secrets a deploy mounts |
 | `AGENT_FACTORY_BACKEND_KIND` | the profile's `[backend] kind` (`union` or `oss`), set by the deploy on every pod, so a pod without the profile text (a sub-agent, a browser app) knows whether it needs a Union key ([oss-flyte-compat.md](oss-flyte-compat.md)) |

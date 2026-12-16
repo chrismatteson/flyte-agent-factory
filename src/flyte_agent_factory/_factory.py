@@ -39,6 +39,7 @@ from flyte_agent_factory import (
     _factory_usage,
     _gardening,
     _gates,
+    _gemini_secret,
     _git,
     _issues,
     _names,
@@ -247,6 +248,10 @@ def launch_on_slot(
         raise ValueError(
             f"refusing to start sealed project {name} with a workspace_in: a sealed run inherits nothing"
         )
+    if refusal := _gemini_secret.launch_refusal(
+        _factory_base.PROFILE, policy or {}, task=slot, engine=engine
+    ):
+        raise ValueError(refusal)
     task = remote.Task.get(slot, auto_version="latest")
     run = run_project(task, brief, name, model, demo, repo, policy, **run_kwargs)
     if _factory_base.PROFILE.shared:
@@ -610,6 +615,9 @@ def _check_author_pin(policy: Mapping[str, str]) -> None:
                 else f"this profile has no {pin} token"
             )
             raise ValueError(f"{key} pins {pin}, but {missing}")
+    # The login is stored by `gemini_bootstrap_login`; a Gemini turn without it would fail on the slot.
+    if refusal := _gemini_secret.launch_refusal(_factory_base.PROFILE, policy):
+        raise ValueError(refusal)
 
 
 def prepare_launch(

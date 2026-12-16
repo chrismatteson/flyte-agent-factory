@@ -158,8 +158,8 @@ def word_gemini_busy(account: str) -> str:
 
 
 def has_gemini(profile: _profile.Profile) -> bool:
-    """Whether `[gemini]` names the account and its Secret; that one account serves every slot."""
-    return bool(profile.gemini_account and profile.gemini_target)
+    """Whether the profile has `[gemini]`; that one account serves every slot."""
+    return bool(profile.gemini_account)
 
 
 def _has_token(engine: str) -> bool:
@@ -175,7 +175,7 @@ def _has_token(engine: str) -> bool:
 def word_no_token_message(engine: str) -> str:
     """Why `engine` cannot run on this profile, for a refused or waiting pin."""
     if engine == "gemini":
-        return "no gemini is configured (add [gemini] account and [gemini.credential] to the profile)"
+        return "no gemini is configured (add [gemini] account to the profile)"
     return f"no {engine} login is configured"
 
 

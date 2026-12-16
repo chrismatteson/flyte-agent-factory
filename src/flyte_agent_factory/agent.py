@@ -48,6 +48,7 @@ import httpx
 from flyte.io import Dir
 
 # Gemini's modules are reached through `_engine` or lazily (`_gemini_worker`); import them for the bundle.
+from flyte_agent_factory import _account_lease as _account_lease
 from flyte_agent_factory import _account_safety as _account_safety
 from flyte_agent_factory import (
     _auth,
@@ -108,9 +109,6 @@ from flyte_agent_factory import _gemini_refusal as _gemini_refusal
 from flyte_agent_factory import _gemini_runtime as _gemini_runtime
 from flyte_agent_factory import _gemini_secret as _gemini_secret
 from flyte_agent_factory import _gemini_worker as _gemini_worker
-from flyte_agent_factory import _secret_account_lease as _secret_account_lease
-from flyte_agent_factory import _secret_credentials as _secret_credentials
-from flyte_agent_factory import _secret_operation_journal as _secret_operation_journal
 from flyte_agent_factory._auth import (
     assert_claude_available,
     mark_trusted,
@@ -180,7 +178,7 @@ def _codex_token_secret_env() -> dict[str, str]:
 
 
 def _gemini_env() -> dict[str, str]:
-    """Return the `[gemini]` account and credential Secret for pods; {} unless the deploy configured both."""
+    """Return the `[gemini]` account and the slot's login secret name for pods; {} without an account."""
     if not _session_config._gemini_deployed():
         return {}
     return {
@@ -189,15 +187,26 @@ def _gemini_env() -> dict[str, str]:
     }
 
 
-def _with_gemini(image: flyte.Image) -> flyte.Image:
-    """Add the Antigravity CLI and the Kubernetes client to `image` when the deploy configured Gemini.
+def _gemini_login_secret() -> list[flyte.Secret]:
+    """Mount the slot's `gemini_login` as `AGENT_FACTORY_GEMINI_LOGIN`; the deploy creates it first."""
+    if not _PROFILE_SLOT or not _PROFILE_SLOT.gemini_login:
+        return []
+    return [flyte.Secret(key=_PROFILE_SLOT.gemini_login, as_env_var=_gemini_secret.LOGIN_ENV)]
 
-    The credential is a Kubernetes Secret read through the API (`_gemini_secret`), not a mounted Flyte secret,
-    so there is nothing to add to `secrets=`; the pod's service account needs get and patch on it.
-    """
+
+def _gemini_state_secrets() -> list[flyte.Secret]:
+    """Return the state store's deploy key, for `gemini_bootstrap_login` to record the login as stored."""
+    profile = _session_config._PROFILE
+    if not profile or not profile.gemini_account or not profile.secrets.deploy_key:
+        return []
+    return [flyte.Secret(key=profile.secrets.deploy_key, as_env_var=_git.GIT_DEPLOY_KEY_ENV_VAR)]
+
+
+def _with_gemini(image: flyte.Image) -> flyte.Image:
+    """Add the Antigravity CLI to `image` when the deploy configured Gemini."""
     if not _session_config._gemini_deployed():
         return image
-    return with_antigravity(image.with_pip_packages("kubernetes>=31.0.0"))
+    return with_antigravity(image)
 
 
 def _credentials_secret() -> list[flyte.Secret]:
@@ -292,11 +301,7 @@ env = flyte.TaskEnvironment(
     # Unpacked into a fresh list so it takes `TaskEnvironment`'s `list[str | Secret]` (lists are invariant).
     secrets=[
         *_secrets(),
-        *(
-            [flyte.Secret(key=_PROFILE_SLOT.gemini_login, as_env_var="AGENT_FACTORY_GEMINI_LOGIN")]
-            if _PROFILE_SLOT and _PROFILE_SLOT.gemini_login
-            else []
-        ),
+        *_gemini_login_secret(),
         *_project_secrets,
         # Every slot carries every identity's token, for the supervisor only (`_secret_env.session_env`).
         *(
@@ -347,7 +352,9 @@ setup_env = flyte.TaskEnvironment(
         else agent_image()
     ),
     resources=_resources.for_component(_session_config._PROFILE, "setup").to_flyte(),
-    secrets=[*_project_secrets],
+    secrets=[*_project_secrets, *_gemini_state_secrets()],
+    # `gemini_bootstrap_login` records the stored login in the state store, as the slot's pods read it.
+    **(_state_pod.environment_kwargs(_session_config._PROFILE, "factory") if _gemini_state_secrets() else {}),
     env_vars={"PYTHONUNBUFFERED": "1", **_project_env, **_profile.pod_env()},
 )
 
@@ -359,7 +366,11 @@ subagent_env = flyte.TaskEnvironment(
     name=_SUBAGENT_ENV_NAME,
     image=_with_gemini(agent_image()),
     resources=_resources.for_component(_session_config._PROFILE, "subagent").to_flyte(),
-    secrets=[*_credentials_secret(), *_session_secrets],  # see `env` above: typed as `list[str | Secret]`
+    secrets=[
+        *_credentials_secret(),
+        *_gemini_login_secret(),
+        *_session_secrets,
+    ],  # see `env` above: typed as `list[str | Secret]`
     env_vars={
         "PYTHONUNBUFFERED": "1",
         **_session_env_vars,
@@ -369,7 +380,7 @@ subagent_env = flyte.TaskEnvironment(
         **_token_secret_env(),
         **_codex_token_secret_env(),
         **_gemini_env(),
-        # TODO(codex-everywhere): a Gemini worker keeps its account safety state and journal in the state
+        # TODO(codex-everywhere): a Gemini worker keeps its account safety state and lease in the state
         # store, which needs the profile in the pod; Codex workers need none.
         **(_profile.pod_env() if _session_config._gemini_deployed() else {}),
     },
@@ -812,7 +823,7 @@ async def project(
                     stop=stop,
                 )
                 break
-            except (_gemini.GeminiUnavailable, _secret_account_lease.LeaseError) as caught:
+            except (_gemini.GeminiUnavailable, _account_lease.LeaseError) as caught:
                 refusal = _gemini_coordinator.classify_refusal(caught, author_engine, timeline)
                 if refusal is None or refusal.outcome not in (
                     _gemini_runtime.Outcome.DISABLED,
@@ -1331,7 +1342,7 @@ async def gemini_bootstrap_login(secret_name: str = "", attempts: int = 3) -> st
     _union_identity.establish()
     name, timeline = _gemini_login.login_secret(secret_name), _timeline._Timeline()
     return await _gemini_login.bootstrap(
-        name, store=_author._replace_secret, timeline=timeline, attempts=attempts
+        name, store=_gemini_login.store_login, timeline=timeline, attempts=attempts
     )
 
 

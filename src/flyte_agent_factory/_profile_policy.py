@@ -7,14 +7,14 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from . import _gemini_target, _names
+from . import _names
 from . import _policy as _model_policy
 
 ENGINES = ("claude", "codex", "gemini")
 
 NO_GEMINI_FOR_CAP = (
     "[concurrency] per_engine names gemini, but the profile has no [gemini] "
-    "(add its account and [gemini.credential], or remove the cap)"
+    "(add its account, or remove the cap)"
 )
 
 
@@ -37,15 +37,14 @@ def find_gemini_pins(policy: Mapping[str, str]) -> list[str]:
 def word_gemini_pins(keys: list[str]) -> str:
     """Why a profile without `[gemini]` cannot pin `keys` to gemini."""
     return (
-        f"{', '.join(keys)} pins gemini, but the profile has no [gemini] "
-        "(add its account and [gemini.credential], or remove the pin)"
+        f"{', '.join(keys)} pins gemini, but the profile has no [gemini] (add its account, or remove the pin)"
     )
 
 
 def find_pin_problem(merged: Mapping[str, str], slot_env: str, has_codex: bool, has_gemini: bool) -> str:
     """Return why a slot's merged policy pins an engine the profile has no credential for, or "".
 
-    `has_gemini` is whether `[gemini]` names both the account and its credential.
+    `has_gemini` is whether the profile has `[gemini]`.
     """
     if merged.get("COORDINATOR_ENGINE") == "codex" and not has_codex:
         return (
@@ -145,8 +144,8 @@ def parse_gemini(data: Mapping[str, Any]) -> str:
         raise PolicyError("missing table [gemini]")
     if not isinstance(table, dict):
         raise PolicyError("[gemini] must be a table")
-    # The shared profile field parser raises ProfileError and cannot be imported without a cycle.
-    unknown = sorted(set(table) - {"account", "credential", "mode", "project", "location"})
+    # `_profile.parse` drops a legacy [gemini.credential] table with a warning before this runs.
+    unknown = sorted(set(table) - {"account", "mode", "project", "location"})
     if unknown:
         raise PolicyError(f"unknown key(s) in [gemini]: {', '.join(unknown)}")
     if "account" not in table:
@@ -163,26 +162,7 @@ def parse_gemini(data: Mapping[str, Any]) -> str:
     return account
 
 
-def parse_gemini_target(data: Mapping[str, Any]) -> _gemini_target.Target | None:
-    """Parse an optional credential target without contacting its backend."""
-    table = data.get("gemini", {})
-    if "credential" not in table:
-        return None
-    target = table["credential"]
-    if not isinstance(target, dict):
-        raise PolicyError("[gemini.credential] must be a table")
-    keys = {"backend", "namespace", "name", "key"}
-    unknown = sorted(set(target) - keys)
-    if unknown:
-        raise PolicyError(f"unknown key(s) in [gemini.credential]: {', '.join(unknown)}")
-    if set(target) != keys or target.get("backend") != "kubernetes":
-        raise PolicyError("[gemini.credential] requires backend = 'kubernetes', namespace, name and key")
-    if not _gemini_target.valid(target["namespace"], target["name"], target["key"]):
-        raise PolicyError("[gemini.credential] has an invalid Kubernetes Secret target")
-    return _gemini_target.Target(**target)
-
-
-def parse_gemini_mode(data: Mapping[str, Any], target: _gemini_target.Target | None) -> tuple[str, str, str]:
+def parse_gemini_mode(data: Mapping[str, Any]) -> tuple[str, str, str]:
     """Validate the selected authentication mode and its nonsecret metadata."""
     table = data.get("gemini", {})
     mode = table.get("mode", "subscription")
@@ -191,12 +171,7 @@ def parse_gemini_mode(data: Mapping[str, Any], target: _gemini_target.Target | N
     if mode in ("subscription", "api_key"):
         if "project" in table or "location" in table:
             raise PolicyError("[gemini] project and location are only valid for adc")
-        if "mode" in table and target is None:
-            raise PolicyError("[gemini] explicit mode requires a credential target")
         return mode, "", ""
-    if target is None:
-        # ADC has no credential to store, but the Secret is still the account's lease authority.
-        raise PolicyError("[gemini] adc requires a credential target to hold the account lease")
     project, location = table.get("project"), table.get("location")
     if not isinstance(project, str) or not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project):
         raise PolicyError("[gemini] adc requires a valid project identifier")

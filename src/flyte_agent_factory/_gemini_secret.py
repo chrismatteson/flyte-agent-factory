@@ -1,170 +1,121 @@
-"""Optional Kubernetes Secret storage for callers holding a Gemini account lease.
+"""Gemini's login as a plain Flyte secret: the placeholder, the stored-login record and the writes.
 
-Construct KubernetesSecret with an injected CoreV1Api, namespace, existing Secret
-name, data key, lease store, account, and acquired holder token. Call read()
-only after acquiring the lease, then update(snapshot, new_bytes) while still
-holding it. Each operation checks ownership; a false result or verifier failure
-stops the operation. Expected store failures are reported as SecretError; other exceptions propagate.
-
-The service account needs get and patch on that named Secret. This module does
-not configure Kubernetes or establish compatibility with any Union backend.
-The separate ownership check cannot fence a concurrent administrative reset,
-a provider refresh crash, or unauthorized writers. Resource-version conflicts
-must be handled by the caller; an ambiguous update failure must not be retried
-blindly because the server may have committed it.
+The slot's `gemini_login` secret is the only credential store. Only `flyte.remote.Secret` create, update
+and get are used, with env-var mounts, so Union and OSS Flyte need no different path.
 """
 
-import base64
-import binascii
-import re
-from dataclasses import dataclass, field
-from typing import Any, Protocol
+from __future__ import annotations
 
-from flyte_agent_factory import _account_lease, _gemini_target
-from flyte_agent_factory._state_store import StateError, Store
+import json
+import time
+from collections.abc import Mapping
 
-MAX_SECRET_BYTES = 1024 * 1024
+from connectrpc.code import Code
+from connectrpc.errors import ConnectError
 
+from . import _profile, _profile_policy, _state_store
+from ._state_store import Store
 
-class SecretError(RuntimeError):
-    """A Secret operation failed without exposing its contents."""
-
-
-class SecretConflict(SecretError):
-    """A Secret changed since it was read."""
-
-
-class SecretClient(Protocol):
-    """The CoreV1Api operations used by this backend."""
-
-    def read_namespaced_secret(self, name: str, namespace: str) -> Any:
-        """Read an existing Secret."""
-        ...
-
-    def patch_namespaced_secret(self, name: str, namespace: str, body: Any, *, _content_type: str) -> Any:
-        """Patch an existing Secret."""
-        ...
+LOGIN_ENV = "AGENT_FACTORY_GEMINI_LOGIN"
+#: What a `gemini_login` secret holds until `factory-setup.gemini_bootstrap_login` stores the login. A mount
+#: of a secret that does not exist fails the pod, so the deploy creates every one with this, never over a
+#: real value.
+PLACEHOLDER = "unset:run factory-setup.gemini_bootstrap_login"
 
 
-@dataclass(frozen=True)
-class SecretSnapshot:
-    """Opaque value and version read under the caller's lease."""
-
-    value: bytes = field(repr=False)
-    version: str = field(repr=False)
-    _target: tuple[str, str, str] = field(repr=False)
-    _holder: str = field(repr=False)
+class LoginMissing(RuntimeError):
+    """The slot's Gemini login has not been stored; only a Gemini turn or launch fails for it."""
 
 
-def _get_field(value: Any, name: str) -> Any:
-    if isinstance(value, dict):
-        return value.get(name)
-    return getattr(value, name, None)
-
-
-def _valid_version(version: Any) -> bool:
+def missing_message(slot: str, secret: str) -> str:
     return (
-        isinstance(version, str)
-        and bool(version)
-        and version.isprintable()
-        and not any(c.isspace() for c in version)
+        f"Gemini login missing for slot {slot}: secret {secret} holds no login. "
+        f"Run factory-setup.gemini_bootstrap_login (secret_name={secret})."
     )
 
 
-def _validate_value(value: Any) -> bytes:
-    if not isinstance(value, bytes) or not 0 < len(value) <= MAX_SECRET_BYTES:
-        raise SecretError("Invalid Secret payload")
-    return value
+def is_unset(value: bytes | str) -> bool:
+    """Whether `value` is no login: empty, or the deploy's placeholder."""
+    text = value.decode("utf-8", "replace") if isinstance(value, bytes) else value
+    return not text.strip() or text.strip() == PLACEHOLDER
 
 
-class KubernetesSecret:
-    """Read and conditionally update one key in an existing Kubernetes Secret."""
+def record_key(secret: str) -> str:
+    return f"gemini-logins/{secret}.json"
 
-    def __init__(
-        self,
-        client: SecretClient,
-        namespace: str,
-        name: str,
-        key: str,
-        lease_store: Store,
-        account: str,
-        holder: str,
-    ) -> None:
-        if not _gemini_target.valid(namespace, name, key):
-            raise SecretError("Invalid Secret target")
-        try:
-            self._lease_key = _account_lease._key(account)
-        except ValueError:
-            raise SecretError("Invalid lease identity") from None
-        if not isinstance(holder, str) or not re.fullmatch(r"[0-9a-f]{64}", holder):
-            raise SecretError("Invalid lease identity")
-        self._client = client
-        self._namespace = namespace
-        self._name = name
-        self._key = key
-        self._target = (namespace, name, key)
-        self._lease_store = lease_store
-        self._holder = holder
 
-    def _check_ownership(self) -> None:
-        try:
-            body = self._lease_store.read(self._lease_key, fresh=True)
-            owned = _account_lease._read_holder(body) == self._holder
-        except (StateError, _account_lease.LeaseError):
-            raise SecretError("Ownership verification failed") from None
-        if owned is not True:
-            raise SecretError("Ownership verification failed")
+def mark_stored(store: Store, secret: str, by: str) -> None:
+    """Record that `secret` holds a login. Nonsecret: neither the login nor a digest of it is kept."""
+    body = json.dumps({"stored_at": int(time.time()), "by": by}).encode()
+    store.write({record_key(secret): body}, f"gemini login stored in {secret}")
 
-    def read(self) -> SecretSnapshot:
-        """Read current bytes and resource version after verifying lease ownership."""
-        from kubernetes.client.exceptions import ApiException
-        from urllib3.exceptions import HTTPError
 
-        self._check_ownership()
-        try:
-            secret = self._client.read_namespaced_secret(self._name, self._namespace)
-        except (ApiException, HTTPError, OSError):
-            raise SecretError("Secret read failed") from None
-        metadata = _get_field(secret, "metadata")
-        version = _get_field(metadata, "resource_version")
-        if version is None:
-            version = _get_field(metadata, "resourceVersion")
-        data = _get_field(secret, "data")
-        if not _valid_version(version) or not isinstance(data, dict):
-            raise SecretError("Malformed Secret")
-        encoded = data.get(self._key)
-        if not isinstance(encoded, str) or len(encoded) > 4 * ((MAX_SECRET_BYTES + 2) // 3):
-            raise SecretError("Invalid Secret payload")
-        try:
-            value = base64.b64decode(encoded, validate=True)
-        except (ValueError, binascii.Error):
-            raise SecretError("Invalid Secret payload") from None
-        if base64.b64encode(value).decode("ascii") != encoded:
-            raise SecretError("Invalid Secret payload")
-        return SecretSnapshot(_validate_value(value), version, self._target, self._holder)
+def is_stored(store: Store, secret: str) -> bool:
+    return store.read(record_key(secret), fresh=True) is not None
 
-    def update(self, snapshot: SecretSnapshot, value: bytes) -> None:
-        """Replace the selected key if the Secret still has the snapshot's version."""
-        from kubernetes.client.exceptions import ApiException
-        from urllib3.exceptions import HTTPError
 
-        self._check_ownership()
-        if (
-            not isinstance(snapshot, SecretSnapshot)
-            or snapshot._target != self._target
-            or snapshot._holder != self._holder
-            or not _valid_version(snapshot.version)
-        ):
-            raise SecretError("Invalid Secret snapshot")
-        encoded = base64.b64encode(_validate_value(value)).decode("ascii")
-        body = {"metadata": {"resourceVersion": snapshot.version}, "data": {self._key: encoded}}
-        try:
-            self._client.patch_namespaced_secret(
-                self._name, self._namespace, body, _content_type="application/merge-patch+json"
+def save(name: str, value: str | bytes) -> None:
+    """Replace the secret's value, creating it when it does not exist.
+
+    Never delete-then-create: a window with no secret would fail the mount of a pod starting in it.
+    """
+    from flyte import remote
+
+    try:
+        remote.Secret.update(name=name, value=value)
+    except ConnectError as exc:
+        if exc.code != Code.NOT_FOUND:
+            raise
+        remote.Secret.create(name=name, value=value)
+
+
+def _exists(name: str) -> bool:
+    from flyte import remote
+
+    try:
+        remote.Secret.get(name)
+    except ConnectError as exc:
+        if exc.code == Code.NOT_FOUND:
+            return False
+        raise
+    return True
+
+
+def create_placeholder(name: str) -> None:
+    """Create `name` holding the placeholder unless it exists; never overwrites."""
+    from flyte import remote
+
+    try:
+        remote.Secret.create(name=name, value=PLACEHOLDER)
+    except ConnectError:
+        # Whatever code a backend gives for "exists", an existing secret is what we wanted.
+        if not _exists(name):
+            raise
+
+
+def launch_refusal(
+    profile: _profile.Profile, policy: Mapping[str, str], *, task: str = "", engine: str = ""
+) -> str:
+    """Why a launch that pins a role to Gemini is refused for want of a stored login, else "".
+
+    `task` is the slot the launch is going to; without one (a queued request, no slot chosen yet) the launch
+    needs a login on at least one slot. A launch with no Gemini pin never asks. adc mode has no login.
+    """
+    if profile.gemini_mode == "adc" or not (engine == "gemini" or _profile_policy.find_gemini_pins(policy)):
+        return ""
+    slots = [s for s in profile.slots if not task or s.task == task]
+    if not slots:
+        return ""
+    store = _state_store.current()
+    refusals = []
+    for slot in slots:
+        if not slot.gemini_login:
+            refusals.append(
+                f"Gemini login missing for slot {slot.env}: it names no gemini_login secret. Add "
+                "[[slots]] gemini_login and run factory-setup.gemini_bootstrap_login."
             )
-        except ApiException as exc:
-            if exc.status == 409:
-                raise SecretConflict("Secret update conflicted") from None
-            raise SecretError("Secret update failed; outcome may be unknown") from None
-        except (HTTPError, OSError):
-            raise SecretError("Secret update failed; outcome may be unknown") from None
+        elif is_stored(store, slot.gemini_login):
+            return ""
+        else:
+            refusals.append(missing_message(slot.env, slot.gemini_login))
+    return refusals[0]

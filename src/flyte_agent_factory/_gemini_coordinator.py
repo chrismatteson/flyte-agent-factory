@@ -5,9 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from flyte_agent_factory import (
+    _account_lease,
     _gemini,
     _gemini_runtime,
-    _secret_account_lease,
     _session_config,
     _timeline,
 )
@@ -40,20 +40,16 @@ def classify_refusal(
 ) -> _gemini.GeminiUnavailable | None:
     """Return the admission refusal a failed Gemini coordinator start amounts to, or None if it is not one.
 
-    `GeminiUnavailable` is one already. `AccountBusy` (another live run holds the account) is
-    `GeminiAccountBusy`: the start loop waits and retries, whatever `ENGINE_FALLBACK` says. Any other
-    `LeaseError` is an unusable lease, the same refusal, so the start loop falls back or hands off as
-    `ENGINE_FALLBACK` allows instead of crashing the pod. The adapter itself
-    keeps raising it: a failed acquisition leaves a journal entry its callers must see.
+    `GeminiUnavailable` is one already, `GeminiAccountBusy` (another live run holds the account) among them:
+    the start loop waits and retries, whatever `ENGINE_FALLBACK` says. A `LeaseError` is an unusable
+    (malformed) lease, the same refusal, so the start loop falls back or hands off as `ENGINE_FALLBACK`
+    allows instead of crashing the pod.
     """
     if engine != "gemini":
         return None
     if isinstance(caught, _gemini.GeminiUnavailable):
         return caught
-    if isinstance(caught, _secret_account_lease.AccountBusy):
-        # Held by another live run: a wait, so no warning row (the start loop polls every 2 minutes).
-        return _gemini.GeminiAccountBusy()
-    if isinstance(caught, _secret_account_lease.LeaseError):
+    if isinstance(caught, _account_lease.LeaseError):
         timeline.row("⚠️", f"the Gemini account cannot be leased ({caught}); not starting Gemini")
         return _gemini.GeminiUnavailable(
             f"Gemini account lease unavailable: {caught}", _gemini_runtime.Outcome.LEASE_LOST

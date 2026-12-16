@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from . import (
         _deploy,
+        _gemini_secret,
         _image_record,
         _image_reuse,
         _profile,
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
 else:
     from flyte_agent_factory import (
         _deploy,
+        _gemini_secret,
         _image_record,
         _image_reuse,
         _profile,
@@ -195,13 +197,54 @@ def _list_existing_secrets(profile: _profile.Profile, project: str, domain: str)
         return {secret.name for secret in remote.Secret.listall()}
 
 
+def provision_gemini_logins(profile: _profile.Profile, project: str, domain: str) -> dict[str, str]:
+    """Create each slot's missing `gemini_login` secret holding the placeholder, so mounting it cannot fail.
+
+    Create-only: a login already stored is never overwritten. The slot's pods mount the secret whether or
+    not a login was bootstrapped, so a missing login fails only the Gemini turns that need it
+    (`_gemini_secret`), never the slot's start. Returns each secret that could not be created, with why:
+    a pod that mounts a missing secret cannot start, so `find_missing_secrets` makes the deploy wait on it.
+    """
+    failed: dict[str, str] = {}
+    names = [slot.gemini_login for slot in profile.slots if slot.gemini_login]
+    if not names:
+        return failed
+    try:
+        existing = _list_existing_secrets(profile, project, domain)
+    except (_union_identity.IdentityMissing, _union_identity.IdentityDenied):
+        raise
+    except REMOTE_ERRORS:
+        # Cannot tell which exist: `create_placeholder` is create-only, so trying each is safe.
+        existing = set()
+    for name in names:
+        if name in existing:
+            continue
+        try:
+            _gemini_secret.create_placeholder(name)
+        except REMOTE_ERRORS as exc:
+            failed[name] = f"{type(exc).__name__}: {exc}"
+            print(
+                f"could not create Gemini login placeholder {name}: {type(exc).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(f"created Gemini login placeholder secret {name}", file=sys.stderr, flush=True)
+    return failed
+
+
 def find_missing_secrets(
-    profile: _profile.Profile, needed: Mapping[str, list[str]], project: str, domain: str
+    profile: _profile.Profile,
+    needed: Mapping[str, list[str]],
+    project: str,
+    domain: str,
+    unprovisioned: Mapping[str, str] | None = None,
 ) -> dict[str, list[str]]:
     """Return each secret that `needed` mounts and `project`/`domain` lacks, with the envs needing it.
 
     `needed` maps environment -> secret names. Empty when none is missing, or when that cannot be told: a
-    deploy that cannot look is not refused for it, and says so on stderr.
+    deploy that cannot look is not refused for it, and says so on stderr. A `gemini_login` counts as present
+    unless `unprovisioned` (from `provision_gemini_logins`) says its placeholder could not be created.
     """
     if not any(needed.values()):
         return {}
@@ -216,10 +259,12 @@ def find_missing_secrets(
             flush=True,
         )
         return {}
+    # A `gemini_login` is provisioned with a placeholder before this (`provision_gemini_logins`).
+    provisioned = {slot.gemini_login for slot in profile.slots} - set(unprovisioned or ())
     missing: dict[str, list[str]] = {}
     for env, secrets in sorted(needed.items()):
         for secret in secrets:
-            if secret not in existing:
+            if secret not in existing and secret not in provisioned:
                 missing.setdefault(secret, []).append(env)
     if not missing:
         names = sorted({secret for secrets in needed.values() for secret in secrets})
@@ -231,10 +276,17 @@ def find_missing_secrets(
     return dict(sorted(missing.items()))
 
 
-def _describe_missing_secrets(missing: Mapping[str, list[str]], project: str, domain: str) -> str:
+def _describe_missing_secrets(
+    missing: Mapping[str, list[str]], project: str, domain: str, unprovisioned: Mapping[str, str]
+) -> str:
     needs = ", ".join(f"{secret} (needed by {', '.join(envs)})" for secret, envs in missing.items())
+    why = "".join(
+        f" The placeholder for {secret} could not be created ({unprovisioned[secret]})."
+        for secret in missing
+        if secret in unprovisioned
+    )
     return (
-        f"missing Flyte secrets in {project}/{domain}: {needs}. "
+        f"missing Flyte secrets in {project}/{domain}: {needs}.{why} "
         "Create each with `flyte create secret <name>`; "
         "nothing was deployed, and the deployer retries every tick."
     )
@@ -363,11 +415,12 @@ def main(argv: list[str] | None = None) -> int:
             needed = collect_planned_secrets(profile, src, os.environ)
             project = os.environ.get("FLYTE_MCP_PROJECT", profile.backend.project)
             domain = os.environ.get("FLYTE_MCP_DOMAIN", profile.backend.domain)
-            missing = find_missing_secrets(profile, needed, project, domain)
+            unprovisioned = provision_gemini_logins(profile, project, domain)
+            missing = find_missing_secrets(profile, needed, project, domain, unprovisioned)
             if missing:
                 # Not the last-line contract of a success: the deployer reads this line, then the error file.
                 print(json.dumps({"missing_secrets": missing}), flush=True)
-                message = _describe_missing_secrets(missing, project, domain)
+                message = _describe_missing_secrets(missing, project, domain, unprovisioned)
                 args.error.write_text(message)
                 print(message, file=sys.stderr)
                 return _deploy.MISSING_SECRETS_EXIT

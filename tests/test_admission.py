@@ -215,7 +215,6 @@ def shared_without_gemini(flyte_world, monkeypatch):
     profile = dataclasses.replace(
         token_profile(GEMINI_TEXT),
         gemini_account="",
-        gemini_target=None,
         policy={"COORDINATOR_ENGINE": "gemini"},
         state=_factory_base.PROFILE.state,
     )

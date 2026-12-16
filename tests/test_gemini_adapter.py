@@ -6,6 +6,7 @@ from typing import Any, cast
 import pytest
 
 from flyte_agent_factory._gemini import GeminiAdapter, GeminiProcess
+from tests.test_gemini_runtime import lease_held
 
 
 async def _admitted():
@@ -562,7 +563,7 @@ async def test_runtime_cancellation_stops_process_and_preserves_queue(fake_agy, 
     import asyncio
     import json
 
-    from flyte_agent_factory import _account_lease, _gemini_runtime, _state_bucket
+    from flyte_agent_factory import _gemini_runtime, _state_bucket
 
     journal = tmp_path / "pending.json"
     processes = []
@@ -598,7 +599,7 @@ async def test_runtime_cancellation_stops_process_and_preserves_queue(fake_agy, 
     await runtime.close()
     assert not bool(processes[0].running)
     assert json.loads(journal.read_text()) == ["interrupted"]
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert not lease_held(store)
 
 
 @pytest.mark.asyncio
@@ -869,7 +870,7 @@ async def test_adapter_admission_refusal_and_close(tmp_path, monkeypatch):
 
     process = await start()
     assert reads == [True]
-    with pytest.raises(RuntimeError, match="admission"):
+    with pytest.raises(RuntimeError, match="in use by another live run"):
         await start()
     assert reads == [True]
     _account_safety.observe(store, "account-a", status=403, diagnostic="refused")
@@ -877,7 +878,7 @@ async def test_adapter_admission_refusal_and_close(tmp_path, monkeypatch):
     assert not await adapter.resume(process, "blocked")
     assert process._proc is None
     await adapter.stop(process)
-    assert writes == [b"secret"]
+    assert writes == []  # the login was not refreshed, so nothing is written back
     with pytest.raises(RuntimeError, match="admission"):
         await start()
     assert reads == [True]
@@ -1131,7 +1132,7 @@ async def test_unsupported_group_signal_leaves_termination_unconfirmed(fake_agy,
 async def test_unidentified_group_retains_account_lease(tmp_path, monkeypatch):
     from unittest.mock import Mock
 
-    from flyte_agent_factory import _account_lease, _gemini_runtime, _state_bucket
+    from flyte_agent_factory import _gemini_runtime, _state_bucket
 
     store = _state_bucket.BucketStore(_state_bucket.open_adapter("memory://"))
     process = GeminiProcess(cwd=tmp_path, env={}, report=lambda *_: None)
@@ -1155,14 +1156,14 @@ async def test_unidentified_group_retains_account_lease(tmp_path, monkeypatch):
     monkeypatch.setattr(process, "stop", stop)
     with pytest.raises(RuntimeError):
         await runtime.close()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 @pytest.mark.asyncio
 async def test_detached_descendant_without_containment_proof_keeps_lease(tmp_path):
     import signal
 
-    from flyte_agent_factory import _account_lease, _gemini_runtime, _state_bucket
+    from flyte_agent_factory import _gemini_runtime, _state_bucket
 
     cli = tmp_path / "agy"
     pid_file = tmp_path / "child.pid"
@@ -1205,7 +1206,7 @@ async def test_detached_descendant_without_containment_proof_keeps_lease(tmp_pat
         with pytest.raises(RuntimeError, match="termination"):
             await runtime.close()
         assert writes == []
-        assert _account_lease.acquire(store, "account-a") is None
+        assert lease_held(store)
     finally:
         if pid_file.exists():
             with contextlib.suppress(ProcessLookupError):

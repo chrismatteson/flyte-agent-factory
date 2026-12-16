@@ -13,8 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from flyte_agent_factory import _account_lease, _gemini_containment, _gemini_runtime, _state_bucket
+from flyte_agent_factory import _gemini_containment, _gemini_runtime, _state_bucket
 from flyte_agent_factory._gemini import GeminiAdapter, GeminiProcess, descendants_contained
+from tests.test_gemini_runtime import lease_held
 
 RESULT = json.dumps({"event": "result", "result": {"status": "SUCCESS"}})
 SLEEPER = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
@@ -91,6 +92,8 @@ def make_runtime(tmp_path, cli, escaped, proof=descendants_contained):
     processes: list[GeminiProcess] = []
 
     def factory(home, report):
+        # agy refreshed the login during the turn, so the close has something to write back.
+        (home / ".gemini/antigravity-cli/antigravity-oauth-token").write_bytes(b"refreshed")
         process = GeminiProcess(
             cwd=tmp_path,
             env={**os.environ, "ESCAPED": str(escaped)},
@@ -125,8 +128,8 @@ async def test_finished_turn_kills_escaped_descendants_and_proves_it(tmp_path, e
     assert pids and not any(alive(pid) for pid in pids)
     assert descendants_contained(processes[0])
     await runtime.close()
-    assert writes == [b"secret"]
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert writes == [b"refreshed"]
+    assert not lease_held(store)
 
 
 @pytest.mark.asyncio
@@ -170,7 +173,7 @@ async def test_killed_shim_proves_nothing_and_the_lease_is_kept(tmp_path, escape
     with pytest.raises(RuntimeError):
         await runtime.close()
     assert writes == []
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
     # One unproven turn keeps failing the proof.
     assert not descendants_contained(process)
 

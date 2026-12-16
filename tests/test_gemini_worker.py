@@ -69,12 +69,14 @@ def setup(tmp_path, monkeypatch):
 
         def owned_factory(home, report):
             homes.append(home)
+            # What a turn leaves behind: agy refreshed the login, so the close writes it back.
+            (home / ".gemini/antigravity-cli/antigravity-oauth-token").write_bytes(b"secret-value")
             return factory(home, report)
 
         session = _gemini_runtime.open_session(
             store,
             "account-a",
-            lambda: b"secret-value",
+            lambda: b"initial-value",
             lambda token: state.append("released"),
             owned_factory,
             lambda process: process.terminated(),

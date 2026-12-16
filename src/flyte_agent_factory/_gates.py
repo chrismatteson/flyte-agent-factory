@@ -167,7 +167,7 @@ _TEST_HARNESS = re.compile(
     r"|(^|/)_pytest/|(^|/)(pytest|py)/__init__\.py$|\.pth$"
     r"|(^|/)src/flyte_agent_factory/(__init__|child|_capacity|_lane_permit|_lane_script|_names|_resources|_profile_resources)\.py$"
     r"|(^|/)src/flyte_agent_factory/(_lane_[a-z_]+|_state_[a-z_]+|_errors|_auth|_git|_github"
-    r"|_policy|_roles|_gemini_target|_profile(?:_[a-z_]+)?|_standards(?:_bundle|_select)?)\.py$"
+    r"|_policy|_roles|_profile(?:_[a-z_]+)?|_standards(?:_bundle|_select)?)\.py$"
     r"|(^|/)ops/package_skill\.py$"  # checks.sh runs its --check on the skill zips
 )
 

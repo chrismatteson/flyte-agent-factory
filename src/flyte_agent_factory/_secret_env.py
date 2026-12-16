@@ -22,7 +22,7 @@ CODEX_TOKEN_ENV_VAR = "CODEX_ACCESS_TOKEN"
 #: Everything of the Codex credential a spawned process must not inherit.
 CODEX_SECRET_VARS = (CODEX_TOKEN_ENV_VAR,)
 #: The slot's Gemini subscription login (`agent.py` mounts the slot's `gemini_login` under it). Only the
-#: Gemini adapter reads it, to seed the credential Secret (`_secret_credentials`); only agy uses the token.
+#: Gemini adapter reads it, to stage the login for agy (`_gemini_credentials`); only agy uses the token.
 GEMINI_LOGIN_ENV_VAR = "AGENT_FACTORY_GEMINI_LOGIN"
 
 #: Variables that make Claude Code bill the Anthropic API instead of the

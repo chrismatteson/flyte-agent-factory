@@ -3,10 +3,14 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 
 import pytest
 
 from flyte_agent_factory import _account_lease, _gemini_credentials, _state_bucket
+from tests.test_gemini_runtime import lease_held
+
+TOKEN = ".gemini/antigravity-cli/antigravity-oauth-token"
 
 
 @pytest.fixture
@@ -42,16 +46,16 @@ def test_lifecycle_and_contention(store):
     credential.close(stopped, events.append)
     assert events == ["read", "stopped", b"refreshed\x00bytes"]
     assert not credential.home.exists()
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert not lease_held(store)
 
 
-def test_read_failure_retains_lease(store):
+def test_read_failure_gives_the_lease_back(store):
     def fail():
         raise OSError("read failed")
 
     with pytest.raises(OSError):
         _gemini_credentials.acquire(store, "account-a", fail)
-    assert _account_lease.acquire(store, "account-a") is None
+    assert not lease_held(store)  # nothing started under it
 
 
 @pytest.mark.parametrize("result", [False, None])
@@ -61,20 +65,28 @@ def test_unconfirmed_process_retains_lease_and_file(store, result):
     with pytest.raises(RuntimeError):
         credential.close(lambda: result, lambda value: pytest.fail("write before termination"))
     assert credential.home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
-def test_write_failure_retains_lease_and_file(store):
-    credential = _gemini_credentials.acquire(store, "account-a", lambda: b"secret")
+def test_a_failed_write_back_is_logged_not_raised_and_the_lease_is_freed(store, capsys):
+    credential = _gemini_credentials.acquire(
+        store, "account-a", lambda: b"secret", secret_name="gemini_login_one"
+    )
     assert credential is not None
+    (credential.home / TOKEN).write_bytes(b"refreshed")
+    calls = []
 
     def fail(value):
+        calls.append(value)
         raise OSError("write failed")
 
-    with pytest.raises(OSError):
-        credential.close(lambda: True, fail)
-    assert credential.home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
+    credential.close(lambda: True, fail)
+    assert calls == [b"refreshed"]  # one attempt, no retry loop
+    row = capsys.readouterr().err
+    assert "gemini_login_one" in row and "OSError" in row and "write failed" in row
+    assert "refreshed" not in row.replace("refreshed login", "")  # the value itself is never logged
+    assert not credential.home.exists()
+    assert not lease_held(store)
 
 
 @pytest.mark.parametrize(
@@ -96,7 +108,7 @@ def test_symlinks_rejected_on_close(store, tmp_path, part):
     with pytest.raises(OSError):
         credential.close(lambda: True, lambda value: pytest.fail("symlink read"))
     assert target.read_bytes() == b"outside"
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 def test_cleanup_failure_retains_lease(store, monkeypatch):
@@ -107,11 +119,12 @@ def test_cleanup_failure_retains_lease(store, monkeypatch):
     def fail(path):
         raise OSError("cleanup failed")
 
+    (credential.home / TOKEN).write_bytes(b"refreshed")
     monkeypatch.setattr(shutil, "rmtree", fail)
     with pytest.raises(OSError):
         credential.close(lambda: True, written.append)
-    assert written == [b"secret"]
-    assert _account_lease.acquire(store, "account-a") is None
+    assert written == [b"refreshed"]
+    assert lease_held(store)
 
 
 def test_termination_check_failure_retains_lease(store):
@@ -124,7 +137,7 @@ def test_termination_check_failure_retains_lease(store):
     with pytest.raises(OSError):
         credential.close(fail, lambda value: pytest.fail("write before termination"))
     assert credential.home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 def test_hard_link_rejected_on_close(store, tmp_path):
@@ -137,7 +150,7 @@ def test_hard_link_rejected_on_close(store, tmp_path):
     token.hardlink_to(target)
     with pytest.raises(OSError):
         credential.close(lambda: True, lambda value: pytest.fail("hard link read"))
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 def test_wrong_owner_rejected_on_close(store, monkeypatch):
@@ -146,15 +159,15 @@ def test_wrong_owner_rejected_on_close(store, monkeypatch):
     monkeypatch.setattr(os, "geteuid", lambda: -1)
     with pytest.raises(OSError):
         credential.close(lambda: True, lambda value: pytest.fail("wrong owner read"))
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
-def test_oversized_input_retains_lease(store):
+def test_oversized_input_gives_the_lease_back(store):
     with pytest.raises(ValueError):
         _gemini_credentials.acquire(
             store, "account-a", lambda: b"x" * (_gemini_credentials._MAX_TOKEN_BYTES + 1)
         )
-    assert _account_lease.acquire(store, "account-a") is None
+    assert not lease_held(store)  # nothing started under it
 
 
 def test_oversized_output_retains_lease(store):
@@ -164,7 +177,7 @@ def test_oversized_output_retains_lease(store):
     token.write_bytes(b"x" * (_gemini_credentials._MAX_TOKEN_BYTES + 1))
     with pytest.raises(ValueError):
         credential.close(lambda: True, lambda value: pytest.fail("oversized token written"))
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 def test_staging_failure_removes_partial_home(store, monkeypatch, tmp_path):
@@ -179,7 +192,7 @@ def test_staging_failure_removes_partial_home(store, monkeypatch, tmp_path):
     with pytest.raises(OSError):
         _gemini_credentials.acquire(store, "account-a", lambda: b"secret")
     assert not home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert not lease_held(store)  # nothing started under it
 
 
 def test_partial_cleanup_retry_does_not_persist_again(store, monkeypatch):
@@ -187,6 +200,7 @@ def test_partial_cleanup_retry_does_not_persist_again(store, monkeypatch):
     assert credential is not None
     original = shutil.rmtree
     written: list[bytes] = []
+    (credential.home / TOKEN).write_bytes(b"refreshed")
 
     def partial(path):
         (path / ".gemini/antigravity-cli/antigravity-oauth-token").unlink()
@@ -197,40 +211,40 @@ def test_partial_cleanup_retry_does_not_persist_again(store, monkeypatch):
         credential.close(lambda: True, written.append)
     monkeypatch.setattr(shutil, "rmtree", original)
     credential.close(lambda: True, written.append)
-    assert written == [b"secret"]
+    assert written == [b"refreshed"]
     assert not credential.home.exists()
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert not lease_held(store)
 
 
-def test_reassigned_lease_prevents_persistence(store):
+def test_a_fenced_holder_does_not_write_back(store, capsys):
+    credential = _gemini_credentials.acquire(
+        store, "account-a", lambda: b"secret", secret_name="gemini_login_one"
+    )
+    assert credential is not None
+    (credential.home / TOKEN).write_bytes(b"refreshed")
+    assert _account_lease.release_gemini(store, "account-a", credential._lease)
+    other = _account_lease.acquire_gemini(store, "account-a", time.time())
+    assert other is not None
+    credential.close(lambda: True, lambda value: pytest.fail("stale holder wrote"))
+    assert "gemini_login_one" in capsys.readouterr().err
+    assert not credential.home.exists()
+    assert lease_held(store)  # the new holder's lease is untouched by the old holder's close
+
+
+def test_a_closed_credential_does_not_write_again(store):
     credential = _gemini_credentials.acquire(store, "account-a", lambda: b"secret")
     assert credential is not None
-    assert _account_lease.release(store, "account-a", credential._holder)
-    assert _account_lease.acquire(store, "account-a") is not None
-    with pytest.raises(RuntimeError):
-        credential.close(lambda: True, lambda value: pytest.fail("stale holder wrote"))
-    assert credential.home.exists()
+    (credential.home / TOKEN).write_bytes(b"refreshed")
+    written: list[bytes] = []
+    credential.close(lambda: True, written.append)
+    credential.close(lambda: True, lambda value: pytest.fail("written twice"))
+    assert written == [b"refreshed"]
 
 
-def test_ambiguous_write_failure_cannot_be_retried(store):
-    credential = _gemini_credentials.acquire(store, "account-a", lambda: b"secret")
-    assert credential is not None
-
-    def fail(value):
-        raise OSError("unknown write outcome")
-
-    with pytest.raises(OSError):
-        credential.close(lambda: True, fail)
-    with pytest.raises(RuntimeError):
-        credential.close(lambda: True, lambda value: pytest.fail("ambiguous write retried"))
-    assert credential.home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
-
-
-def test_empty_input_retains_lease(store):
+def test_empty_input_gives_the_lease_back(store):
     with pytest.raises(ValueError):
         _gemini_credentials.acquire(store, "account-a", lambda: b"")
-    assert _account_lease.acquire(store, "account-a") is None
+    assert not lease_held(store)  # nothing started under it
 
 
 def test_empty_output_retains_lease(store):
@@ -241,7 +255,7 @@ def test_empty_output_retains_lease(store):
     with pytest.raises(ValueError):
         credential.close(lambda: True, lambda value: pytest.fail("empty token written"))
     assert credential.home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 @pytest.mark.parametrize("mode", [0o640, 0o604, 0o660, 0o606, 0o644])
@@ -264,7 +278,7 @@ def test_loose_token_mode_is_tightened_and_the_refresh_kept(store, mode, capsys)
     credential.close(lambda: True, write_secret)
     assert written == [b"refreshed-login"] and modes == [0o600]
     assert "refreshed-login" not in capsys.readouterr().out
-    assert _account_lease.acquire(store, "account-a") is not None
+    assert not lease_held(store)
 
 
 @pytest.mark.parametrize("part", [".", ".gemini", ".gemini/antigravity-cli"])
@@ -276,7 +290,7 @@ def test_insecure_directory_mode_retains_lease(store, part, mode):
     with pytest.raises(OSError):
         credential.close(lambda: True, lambda value: pytest.fail("insecure directory read"))
     assert credential.home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 @pytest.mark.parametrize("part", [".", ".gemini", ".gemini/antigravity-cli"])
@@ -298,7 +312,7 @@ def test_wrong_directory_owner_retains_lease(store, part, monkeypatch):
     with pytest.raises(OSError):
         credential.close(lambda: True, lambda value: pytest.fail("wrong owner directory read"))
     assert credential.home.exists()
-    assert _account_lease.acquire(store, "account-a") is None
+    assert lease_held(store)
 
 
 # Built by concatenation so the source holds no string shaped like a token.

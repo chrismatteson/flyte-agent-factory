@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from flyte_agent_factory import _factory as factory
-from flyte_agent_factory import _factory_base, _profile, _queue
+from flyte_agent_factory import _factory_base, _gemini_secret, _profile, _queue, _state_store
 from tests.conftest import TEST_PROFILE
 from tests.test_queue import request as _request
 
@@ -21,11 +21,6 @@ WORK = TEST_PROFILE.read_text() if hasattr(TEST_PROFILE, "read_text") else open(
 GEMINI_TEXT = """
 [gemini]
 account = "account-a"
-[gemini.credential]
-backend = "kubernetes"
-namespace = "agents"
-name = "gemini.login"
-key = "token.json"
 """
 
 
@@ -201,9 +196,14 @@ def test_the_profiles_author_engine_counts_toward_its_cap(shared_world):
     assert world.created[0]["context"]["labels"][_factory_base.LABEL_ENGINE] == "codex"
 
 
-def test_a_second_gemini_request_waits_for_the_one_account_while_a_run_is_on_it(shared_world):
+def test_a_second_gemini_request_waits_for_the_one_account_while_a_run_is_on_it(shared_world, monkeypatch):
     """One Google account serves the factory: a queued Gemini request is held, not launched to fail."""
     world = shared_world("\n[concurrency]\nmax_projects = 2\n" + GEMINI_TEXT)
+    # A Gemini launch needs a stored login on its slot; the shared slot names one only here.
+    login = "gemini_login_shared"
+    slot = dataclasses.replace(_profile.SHARED_SLOT, gemini_login=login)
+    monkeypatch.setattr(_factory_base, "PROFILE", dataclasses.replace(_factory_base.PROFILE, slots=(slot,)))
+    _gemini_secret.mark_stored(_state_store.current(), login, "test")
     gemini = {"COORDINATOR_ENGINE": "gemini"}
     first = factory.launch_project("brief", "alpha", policy=gemini)
     second = factory.launch_project("brief", "bravo")
