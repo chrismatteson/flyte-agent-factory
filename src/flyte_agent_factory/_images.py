@@ -35,6 +35,7 @@ from __future__ import annotations
 import base64
 import shlex
 from pathlib import Path
+from typing import Literal
 
 import flyte
 from flyte._image import _CREATE_FLYTE_USER_CMD
@@ -62,6 +63,11 @@ CODEX_SHA256 = "582646c6bf0561eb0de540f7fc85b9121b0091a826bc6e96830b7f1722122182
 # GitHub release digest for agy_cli_linux_x64.tar.gz; these images target linux/amd64.
 ANTIGRAVITY_VERSION = "1.5.16"
 ANTIGRAVITY_SHA256 = "9bdab234d06bad1a61be2321072652eb06be78baff1acbfae47331da5a090abc"
+
+#: Every factory image is built for linux/amd64 only. The pinned Codex, Antigravity and Tailscale downloads
+#: are x86-64 binaries, and the SDK's default (amd64 + arm64) put them in an arm64 image too: the Antigravity
+#: layer runs `agy --version`, which fails there, so a local build of any image with Gemini failed.
+PLATFORMS: tuple[Literal["linux/amd64"], ...] = ("linux/amd64",)
 
 TAILSCALE_VERSION = "1.82.5"
 # Official tailscale_1.82.5_amd64.tgz.sha256; these images target linux/amd64.
@@ -301,6 +307,7 @@ def agent_image(
         flyte.Image.from_debian_base(
             name="agent-factory-browser" if browser else "agent-factory",
             python_version=(3, 12),
+            platform=PLATFORMS,
         )
         .with_apt_packages(
             "git",
@@ -424,7 +431,7 @@ def browser_image(
 ) -> flyte.Image:
     """Return the image the browser app runs in: Chromium + Playwright MCP + noVNC."""
     image = (
-        flyte.Image.from_debian_base(name="claude-browser", python_version=(3, 12))
+        flyte.Image.from_debian_base(name="claude-browser", python_version=(3, 12), platform=PLATFORMS)
         # Not with_apt_packages: the remote builder reuses a cached package index, so a Debian security
         # update that removes a pinned .deb fails the install with a 404. Refreshing it in the same step
         # avoids that.

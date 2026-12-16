@@ -186,3 +186,14 @@ def test_claude_cli_pin_is_not_below_the_floor():
     """v2.1.283 is the oldest release the engine supports (see the pin's comment)."""
     pinned = tuple(int(part) for part in _images.CLAUDE_VERSION.split("."))
     assert pinned >= (2, 1, 283)
+
+
+def test_every_factory_image_is_built_for_amd64_only():
+    # The pinned Codex, Antigravity and Tailscale downloads are x86-64; an arm64 variant failed to build.
+    for image in (
+        _images.agent_image(),
+        _images.agent_image(browser=True),
+        _images.with_antigravity(_images.agent_image()),
+        _images.browser_image(),
+    ):
+        assert tuple(image.platform) == ("linux/amd64",)
