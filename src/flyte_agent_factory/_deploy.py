@@ -243,6 +243,16 @@ if {e.name for e in envs} != set(sys.argv[5].split(",")):
     raise SystemExit(f"the slot recipe gave {[e.name for e in envs]}, not {sys.argv[5]}")
 check_unprivileged(*envs)
 add_to_environments(*envs, strict=True)
+if not dry and agent._PROFILE_SLOT and agent._PROFILE_SLOT.gemini_login:
+    # The slot mounts its Gemini login whether or not one was stored: a missing secret fails the pod.
+    from flyte_agent_factory import _gemini_secret
+    try:
+        _gemini_secret.create_placeholder(agent._PROFILE_SLOT.gemini_login)
+    except Exception as exc:
+        raise SystemExit(
+            f"could not create the Gemini login secret {agent._PROFILE_SLOT.gemini_login}, which the slot "
+            f"mounts: {type(exc).__name__}: {exc}. Create it with `flyte create secret` and deploy again."
+        ) from None
 deployments = flyte.deploy(*envs, dry_run=dry)
 for d in deployments:
     print(d.summary_repr() if hasattr(d, "summary_repr") else d)

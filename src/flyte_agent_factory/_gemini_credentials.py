@@ -1,24 +1,30 @@
 """Lease an account while its opaque credential is in a private temporary home.
 
-Never reset or reassign a lease while its holder may run. The secret store has no
-atomic fencing, so even a fresh ownership check cannot prevent a concurrent reset.
-Ambiguous failures require operator recovery after the holder has stopped.
+The lease lives in the state store and expires unless a heartbeat renews it (`_account_lease`); a holder
+that stopped renewing is taken over, and its generation no longer matches, so it cannot write back.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import stat
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from pathlib import Path
 
-from . import _account_lease, _bridge
+from . import _account_lease, _bridge, _timeline
+from ._errors import REMOTE_ERRORS
 from ._state_store import Store
 
+log = logging.getLogger(__name__)
+
+HEARTBEAT_SECONDS = 60
 _TOKEN = "antigravity-oauth-token"
 # Alternate modes keep the Secret's value under a name the CLI never reads as a login.
 _FACTORY_CREDENTIAL = "factory-credential"
@@ -184,49 +190,122 @@ def _check_private_dir(fd: int) -> None:
 class Credentials:
     """A leased temporary home; callers must confirm their process has stopped before closing."""
 
-    def __init__(self, store: Store, account: str, holder: str, home: Path):
+    def __init__(
+        self,
+        store: Store,
+        account: str,
+        lease: _account_lease.GeminiLease,
+        home: Path,
+        staged: bytes,
+        secret_name: str = "",
+    ):
         self._store = store
         self._account = account
-        self._holder = holder
+        self._lease = lease
         self.home = home
+        self._staged = staged
+        # Only for the log row of a refresh that could not be stored; the login itself is never logged.
+        self._secret_name = secret_name
         self._cleaned = False
         self._persisted = False
-        self._write_uncertain = False
         self._closed = False
+        self._beat_stop = threading.Event()
+        self._beat_thread: threading.Thread | None = None
+        # Set when the lease is found taken over: this holder is fenced and must stop.
+        self.lease_lost = threading.Event()
+        self._last_renewal = time.monotonic()
+
+    def start_heartbeat(self, interval: float = HEARTBEAT_SECONDS) -> None:
+        """Renew the lease expiry until close; a renewal that finds the lease gone sets `lease_lost`."""
+        self._beat_thread = threading.Thread(target=self._beat, args=(interval,), daemon=True)
+        self._beat_thread.start()
+
+    def _beat(self, interval: float) -> None:
+        while not self._beat_stop.wait(interval):
+            started = time.monotonic()
+            try:
+                renewed = _account_lease.renew_gemini(self._store, self._account, self._lease, time.time())
+            # A store failure is not a verdict: keep trying, and `lease_unconfirmed` trips before expiry.
+            except (*REMOTE_ERRORS, _account_lease.LeaseError) as exc:
+                log.warning("Gemini lease renewal failed (%s); retrying", type(exc).__name__)
+                continue
+            if not renewed:
+                log.warning("Gemini lease was taken over; holder must stop")
+                self.lease_lost.set()
+                return
+            self._last_renewal = started
+
+    def lease_unconfirmed(self) -> bool:
+        # Leave a full heartbeat interval for stopping before the expiry.
+        return self.lease_lost.is_set() or time.monotonic() - self._last_renewal >= (
+            _account_lease.GEMINI_TTL_SECONDS - HEARTBEAT_SECONDS
+        )
+
+    def _stop_heartbeat(self) -> None:
+        self._beat_stop.set()
+        if self._beat_thread is not None:
+            self._beat_thread.join()
 
     def close(self, stopped: Callable[[], bool], write_secret: Callable[[bytes], None]) -> None:
-        """Persist the current token and release the lease only after confirmed termination and cleanup."""
+        """Store a refreshed login while the lease is ours, clean up, and release, once the process is gone.
+
+        A failed or fenced write-back is logged and not retried: the next process starts from the stored
+        login, and the CLI refreshes the access token again. Reading or cleaning the home still fails the
+        close and keeps the lease, since then a credential may be left on disk.
+        """
         if self._closed:
             return
         if stopped() is not True:
             raise RuntimeError("process termination was not confirmed")
-        if self._write_uncertain:
-            raise RuntimeError("credential write outcome is unknown; operator recovery required")
+        self._stop_heartbeat()
         if not self._persisted:
-            # This check detects a previous reassignment; it cannot fence a concurrent one.
-            body = self._store.read(_account_lease._key(self._account), fresh=True)
-            if _account_lease._read_holder(body) != self._holder:
-                raise RuntimeError("account lease is no longer held")
-            secret = _read_token(self.home)
-            self._write_uncertain = True
-            write_secret(secret)
+            refreshed = _read_token(self.home)
+            # Whatever happens next, this login is not tried again by a retried close.
             self._persisted = True
-            self._write_uncertain = False
+            if refreshed != self._staged:
+                self._write_back(refreshed, write_secret)
         if not self._cleaned:
             if self.home.exists():
                 shutil.rmtree(self.home)
             self._cleaned = True
-        if not _account_lease.release(self._store, self._account, self._holder):
-            raise RuntimeError("account lease was not released")
+        _account_lease.release_gemini(self._store, self._account, self._lease)
         self._closed = True
 
+    def _write_back(self, refreshed: bytes, write_secret: Callable[[bytes], None]) -> None:
+        where = f"secret {self._secret_name!r}" if self._secret_name else "the login secret"
+        try:
+            # The fence: a holder whose lease expired and was taken over must not overwrite the login the
+            # new holder may have refreshed.
+            if not _account_lease.holds_gemini(self._store, self._account, self._lease, time.time()):
+                raise _account_lease.LeaseError("the account lease is no longer ours")
+            write_secret(refreshed)
+        # The session is over; only the refresh is lost.
+        except (*REMOTE_ERRORS, _account_lease.LeaseError) as exc:
+            _timeline._log_line(
+                f"[gemini] refreshed login not stored in {where}: {type(exc).__name__}: {exc}; the next "
+                "start uses the stored login (run factory-setup.gemini_bootstrap_login if Google rejects it)",
+                err=True,
+            )
 
-def acquire(store: Store, account: str, read_secret: Callable[[], bytes]) -> Credentials | None:
-    """Acquire the lease before reading the secret; any failure leaves the lease held."""
-    holder = _account_lease.acquire(store, account)
-    if holder is None:
+
+def acquire(
+    store: Store, account: str, read_secret: Callable[[], bytes], *, secret_name: str = ""
+) -> Credentials | None:
+    """Acquire the lease before reading the secret; None while a live holder has it.
+
+    A failure reading the secret or staging it gives the lease back: nothing was started under it.
+    """
+    lease = _account_lease.acquire_gemini(store, account, time.time())
+    if lease is None:
         return None
-    return Credentials(store, account, holder, _stage_token(read_secret()))
+    try:
+        secret = read_secret()
+        credentials = Credentials(store, account, lease, _stage_token(secret), secret, secret_name)
+    except BaseException:
+        _account_lease.release_gemini(store, account, lease)
+        raise
+    credentials.start_heartbeat()
+    return credentials
 
 
 def _read_token(home: Path, mode: str | None = None) -> bytes:

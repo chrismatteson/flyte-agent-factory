@@ -16,14 +16,12 @@ An operator can run `factory-setup.gemini_bootstrap_login` from chat, passing a
 the Google AI Pro account. The owner signs in and pastes the code shown on the
 callback page back into the `gemini-login` prompt. Name a different secret on
 each slot with `gemini_login = "gemini_login_<slot>"` and redeploy. The slot
-mounts it as `AGENT_FACTORY_GEMINI_LOGIN`. If the `[gemini.credential]` Secret holds the placeholder
-`slot-login`, the first Gemini turn on that slot seeds the Secret from it (see "Seed the Secret from the slot
-login").
+mounts it as `AGENT_FACTORY_GEMINI_LOGIN` (see [Where the login lives](#where-the-login-lives)).
 
 The single-use authorization code passes through the HITL answer (and chat once).
 It expires in minutes and cannot be redeemed without the PKCE verifier held by
-the task's `agy` process. The token itself leaves the task only into the Union
-secret. The factory's sealed-credential path (`fgc1`, `_grant_seal`) is not used:
+the task's `agy` process. The token itself leaves the task only into the Flyte
+secret (Union or OSS). The factory's sealed-credential path (`fgc1`, `_grant_seal`) is not used:
 it seals to a live project supervisor's key published in its run report, travels
 through that project's `direct-` inbox, and accepts only the `aws` kind. A setup
 task has none of these; extending that path would add security surface. The
@@ -46,30 +44,26 @@ The shim writes `agy`'s own exit status after the nonce and exits with a dedicat
 (`CONTAINED_EXIT`, 0); it never forwards `agy`'s status as its own. The registered deployed adapter releases
 the account lease and writes the token back only when every turn's shim delivered its nonce and exited
 with that code. A shim that was killed, exited with any other code (a timeout, an error), could not become
-a subreaper, or ran out of time proves nothing, whatever the pipe holds: the lease stays held and the recovery procedure below applies. Containment has been tested offline against fake CLIs that escape their process
+a subreaper, or ran out of time proves nothing, whatever the pipe holds: the lease stays held until it expires (see [The account lease](#the-account-lease)). Containment has been tested offline against fake CLIs that escape their process
 group; it has not yet run against the real `agy` in a pod.
 
-To enable it, put the account and its credential Secret in the profile (see
-[profiles/README.md](../profiles/README.md#gemini)):
+To enable it, set `[gemini]` in the profile (see [profiles/README.md](../profiles/README.md#gemini)), name a Flyte
+secret for the login on the slot, deploy, and run `factory-setup.gemini_bootstrap_login`:
 
 ```toml
 [gemini]
 account = "account-a"
-[gemini.credential]
-backend = "kubernetes"
-namespace = "agents"
-name = "gemini-login"
-key = "token"
+
+[[slots]]
+gemini_login = "gemini_login_main"
 ```
 
-The deploy then adds the `agy` CLI and the Kubernetes client to the slot and sub-agent images and sets
-`AGENT_FACTORY_GEMINI_ACCOUNT` and `AGENT_FACTORY_GEMINI_SECRET` (`<namespace>/<name>/<key>`) on them, on both
-Union and OSS backends. Provision the Secret separately (for the subscription login, with `scripts/provision_gemini_secret.py`; see "Transfer the token into the Secret" below): its configured key holds the nonempty credential
-bytes; `state`, `holder`, and `operation` hold `free`, an empty value, and an empty value respectively.
-The lease also maintains `expires`. These lease field names are reserved and cannot be the credential key.
-Use one Secret per account and preserve its UID and lease fields when updating the credential. The pod's
-service account needs get and patch on that Secret. A profile with only
-`[gemini] account` stays reporting-only, and one without `[gemini]` is unchanged.
+The deploy adds the `agy` CLI to the slot and sub-agent images, sets `AGENT_FACTORY_GEMINI_ACCOUNT` and
+`AGENT_FACTORY_GEMINI_SECRET` (the `gemini_login` secret's name) on them, and mounts that secret as
+`AGENT_FACTORY_GEMINI_LOGIN` on the slot and its `-sub` env, on both Union and OSS backends. There is no
+Kubernetes Secret, Role or service-account grant to set up: only Flyte secrets and the factory state store are
+used. A profile that still has the old Kubernetes-Secret credential table under `[gemini]` still loads: the table is ignored, and a
+warning at load tells you to delete it. A profile with only `[gemini] account` stays reporting-only, and one without `[gemini]` is unchanged.
 
 Then pick Gemini per role in `[policy]` (or a slot's policy, or the environment), with the model beside it:
 
@@ -136,12 +130,12 @@ engine waits or the work moves on as for any limited engine. Four things are not
 
 `[concurrency] per_engine` accepts `gemini` beside `claude` and `codex`
 (`_profile_policy.ENGINES`). A pin to Gemini, on any role (`DELEGATE_ENGINE`, `JUDGE_ENGINE`, `PLANNER_ENGINE` and so on), is refused or
-held early when the profile lacks `[gemini] account` and `[gemini.credential]`, at three gates: the profile
+held early when the profile lacks `[gemini] account`, at three gates: the profile
 does not parse (`_profile_policy.find_gemini_pins`, naming the key); a launch fails with "this profile has no
 gemini configured" (`_factory._check_author_pin`, whose message begins with the pin's key, as
 `AGENT_FACTORY_COORDINATOR_ENGINE pins gemini, but ...` for the coordinator); and a queued request whose pin
-outlived the profile's `[gemini]` waits with the reason "no gemini is configured (add [gemini] account and
-[gemini.credential] to the profile)" (`word_no_token_message`, `_factory_policy.has_gemini`).
+outlived the profile's `[gemini]` waits with the reason "no gemini is configured (add [gemini] account
+to the profile)" (`word_no_token_message`, `_factory_policy.has_gemini`).
 Gemini is never a default and never a fallback when Claude is exhausted: the planner offers
 Gemini capacity only to work pinned to it (the request's pin, else the profile's `COORDINATOR_ENGINE`), and
 unpinned work waits for its own engine (`_planner.plan`). The same holds in the pod: the router drops Gemini from
@@ -191,9 +185,9 @@ impact on your broader Google account."
 The design fits those terms in three ways, each pinned by a test:
 
 - **Only `agy` uses the token (a).** The factory moves the token file between `agy`'s private `HOME` and the
-  `gemini_login_*` Union secret or lease Secret, and checks its size, mode and JSON shape locally. No factory
-  module that touches it imports a network client or names a Google endpoint; the only client is the
-  Kubernetes one, which talks to the cluster API. `tests/test_gemini_terms.py` scans those modules and the
+  `gemini_login_*` Flyte secret, and checks its size, mode and JSON shape locally. No factory
+  module that touches it imports a network client or names a Google endpoint; the only client is Flyte's own
+  Secrets API, which talks to the Flyte backend. `tests/test_gemini_terms.py` scans those modules and the
   Gemini scripts.
 - **`agy` runs unmodified, as a subagent (b).** The image installs the pinned release by SHA-256 and never
   patches it. Every turn is `agy -p` (headless mode) by absolute path with no flag that replaces its system
@@ -216,65 +210,155 @@ a kill switch and alert the owner rather than retry or switch accounts. They hav
 fake `agy` processes; ask the owner before any live testing.
 
 A 401 or other bad-credential response blocks the login. If the refusal recorded a fingerprint, a
-different credential clears that mark on admission; an unknown-credential mark does not clear when the
-Secret changes. The current runtime records an unknown credential, and there is no supported operator
-command to clear that mark after replacing the login. Do not delete safety records to work around it:
-a safe recovery needs authenticated, audited replacement evidence and lease and containment checks.
+different credential clears that mark on admission. The runtime records the mark without a fingerprint (`agy` may
+have refreshed the login before the refusal), so a changed secret alone does not clear it. The supported recovery is
+rerunning `factory-setup.gemini_bootstrap_login`: the owner signs in again, and storing that fresh login clears the
+bad-credential mark (`_account_safety.clear_credential`). Do not delete safety records by hand to work around it.
 A 403 or Terms of Service stop is separate and is not cleared by replacing the login; investigate the
 refusal. There is no supported reset for that stop either.
 
-**Dead lease holder.** The account lease lives in the credential Secret. A running holder renews its
-expiry every minute (it expires after five). Expiry alone does not prove the holder or its
-credential-bearing descendants have stopped: a paused or partitioned process may still use the account.
+### Where the login lives
 
-*Automatic recovery.* When a holder acquires the account it records, in the same write, its pod namespace,
-name and UID and its agent container's name and `restartCount` (`holder_pod` in the Secret; the pod is read
-through the Kubernetes API, using `POD_NAMESPACE`, `POD_NAME`, `POD_UID` and `POD_CONTAINER` from the
-downward API when set, else the service account's namespace, `HOSTNAME`, and the pod's only container). A
-later start recovers an expired lease, five minutes after expiry, only when the API shows that holder
-cannot still be running: its pod is NotFound, or exists with a different UID, or is `Succeeded` or `Failed`,
-or the recorded container's `restartCount` is higher (everything `agy` started lived inside that container).
-Any API error or doubt means no recovery. The pod's service account needs `get` on `pods` in its own
-namespace. A holder that could not identify its pod records nothing, and its lease needs the reset below.
-Recovery keeps the token last written to the Secret; a refresh held only in the dead pod's home is lost. If
-that token is rejected, the owner must log in again.
+The subscription login is one Flyte secret, the slot's `gemini_login` (`[[slots]] gemini_login = "gemini_login_..."`).
+Nothing about it is a Kubernetes object, and the factory needs only `flyte.remote.Secret` (create, update, get,
+listall) and Flyte's environment-variable secret mounts, the same on Union and OSS Flyte. Those calls have not been
+checked live on every backend: a backend that answers UNIMPLEMENTED to an update shows up as the write-back log row
+below, not as a crash.
 
-*Operator reset.* When automatic recovery cannot prove death (no `get` on pods, an unidentified holder, a
-holder still shown running), an operator confirms by other means that the holder and all its descendants
-are permanently stopped and that no cleanup is in progress, then runs, in the session shell of a slot
-where Gemini is deployed (the command is installed on `PATH` only there, beside `credential-grant`):
+```mermaid
+flowchart LR
+    owner[Account owner] -->|"signs in, pastes the code"| boot["factory-setup.gemini_bootstrap_login"]
+    boot -->|"Secret.update, create on NOT_FOUND"| secret[("Flyte secret: slot gemini_login")]
+    boot -->|"nonsecret record: a login is stored"| state[("State store: gemini-logins/NAME.json")]
+    deploy["Deploy: placeholder for a missing login"] -->|"create only, if missing"| secret
+    secret -->|"mounted as AGENT_FACTORY_GEMINI_LOGIN"| slot[Slot pod]
+    secret -->|"mounted as AGENT_FACTORY_GEMINI_LOGIN"| sub[Slot -sub pod: workers, reviewers]
+    slot -->|"staged in a private home"| agy[agy]
+    sub -->|"staged in a private home"| agy
+    agy -->|"refreshed token file, at session close"| wb{"Lease still held at its generation?"}
+    wb -->|yes| secret
+    wb -->|"no, or the API call fails"| row["Log line naming the secret (pod stderr)"]
+    factory[Factory: Gemini-pinned launch] -.->|"launch check: is a login recorded?"| state
+```
+
+- **Storing it.** `factory-setup.gemini_bootstrap_login` runs `agy`'s sign-in in a setup task and stores the result
+  with `Secret.update`, falling back to create when the secret is NOT_FOUND, then writes a record that a login is
+  stored under `gemini-logins/<secret>.json` in the factory state store (`_gemini_secret.record_key`). The record is
+  nonsecret: it holds when and by what it was written, never the login or a digest of it. The `agy` sign-in child
+  gets only `HOME`, `PATH`, `TERM` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE`. factory-setup mounts the state deploy
+  key when Gemini is configured, so that it can write the record.
+- **Mounting it.** The slot and its `-sub` env mount the secret as `AGENT_FACTORY_GEMINI_LOGIN`. A pod holds the
+  value it started with: a refreshed login that is saved is seen by pods started afterwards, not by running ones.
+- **Staging it.** A turn writes the value into a private (0700/0600) temporary home outside the workspace and
+  runs `agy` there with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`. The variable is hidden from the session; only `agy`
+  reads it.
+
+### The account lease
+
+Google accounts allow one live `agy` process. The factory enforces that with a lease in the factory state store
+(`_account_lease.acquire_gemini`, `renew_gemini`, `release_gemini`, `holds_gemini`, `reset_gemini`):
+
+- One key per account, `gemini/account-leases/<sha256 of the account id>.json`, holding the holder token, an expiry
+  and a **generation**. Every change is a compare-and-swap on that one key, so it works on the git, bucket and
+  volume `[state]` backends alike.
+- The expiry is 300 seconds ahead and the holder renews it every 60 seconds (`HEARTBEAT_SECONDS`). A holder that
+  cannot confirm a renewal before the last heartbeat interval stops its own turn.
+- A start that finds the lease free, or expired, takes it and **bumps the generation**. The old holder's renew,
+  release and write-back all compare the generation and no longer match: it is fenced, and cannot overwrite a
+  login the new holder has since refreshed.
+- A start that finds a live holder gets "Account is not free" and, for a coordinator, waits
+  (see [Planner and admission](#planner-and-admission)).
+
+```mermaid
+sequenceDiagram
+    participant P as Project pod (adapter)
+    participant S as State store
+    participant G as agy (private home)
+    participant F as Flyte Secrets API
+    P->>S: admission: planner and queue allow one Gemini run
+    P->>S: acquire lease (key gemini/account-leases/...)
+    alt free, or expired
+        S-->>P: holder + generation N+1
+    else live holder
+        S-->>P: refused: account busy, retry later
+    end
+    P->>G: stage AGENT_FACTORY_GEMINI_LOGIN, start turn
+    loop every 60 s while the turn runs
+        P->>S: renew (CAS on holder + generation), expiry +300 s
+    end
+    G-->>P: turn result, refreshed token file
+    P->>S: holds lease at generation N+1? (fresh read, the fence)
+    alt held
+        P->>F: Secret.update (create on NOT_FOUND, never delete)
+        P->>S: record login stored
+    else lost
+        P->>P: log row naming the secret, no retry
+    end
+    P->>S: release lease
+    Note over P,S: A holder that stops renewing expires after 300 s, and the next start takes the lease at generation N+2 and the old holder is fenced
+```
+
+**Operator reset.** An expired lease frees itself: the next start takes it over. Reset is for freeing it sooner,
+for example when a holder is wedged but its heartbeat still renews. A refused start names the holder id, its
+generation and expiry; `gemini-lease show` prints the same. Confirm by other means that the holder should stop, then
+run, in the session shell of a slot where Gemini is deployed (the command is installed on `PATH` only there):
 
 ```sh
+gemini-lease show --account NAME
 gemini-lease reset --account NAME --confirm-holder HOLDER_ID --reason "why"
 ```
 
-`HOLDER_ID` is the Secret's current holder; a lease that has changed hands since is refused, as is one that
-has not yet expired. The operator (`--operator`, default the current user), reason and holder are written to
-the journal under `secret-lease-reset/` before the lease is fenced and freed. Pending journal operations
-still need reconciling by hand first.
+Reset works on a live or an expired lease. It refuses a lease whose holder is not the one named, or that changed
+while the reset ran. A reset bumps the generation and records the operator (`--operator`, default the current
+user), the reason and the time in the lease record. That fences the old holder: its next heartbeat finds the lease
+lost and stops it, and its write-back is refused. The write-back fence also refuses a lease past its expiry, even
+before anyone has taken it over.
 
-*Residual risks.*
+*Residual risks.* Containment assumes `agy`'s descendants do not deliberately attack sibling processes. With
+`kernel.yama.ptrace_scope` 0, other same-user processes in the container stay ptrace-able; the shim and the
+supervisor are non-dumpable, but nothing else is. Set `ptrace_scope` to 1 or higher on nodes. Expiry alone does not
+prove that a paused or partitioned holder has stopped; the generation fence stops its write-back, not its use of the
+account for the rest of its turn.
 
-- Containment assumes `agy`'s descendants do not deliberately attack sibling processes. With
-  `kernel.yama.ptrace_scope` 0, other same-user processes in the container stay ptrace-able; the shim and
-  the supervisor are non-dumpable, but nothing else is. Set `ptrace_scope` to 1 or higher on nodes.
-- Automatic recovery treats a pod that is NotFound, has a new UID, is in a terminal phase or whose container
-  has a higher `restartCount` as proof of death. That is wrong after a force-delete
-  (`kubectl delete pod --force --grace-period=0`) or deletion of the Node object during a network
-  partition: the old container may still be running. Never force-delete a Gemini holder pod.
-- Automatic recovery needs the pod's service account to have `get` on pods, and either `HOSTNAME` equal to
-  the pod name or `POD_NAME`/`POD_NAMESPACE`/`POD_UID` from the downward API (plus `POD_CONTAINER` for a
-  pod with several containers). Without them recovery stays manual, through the operator reset above
-  (`gemini-lease reset` in the slot's session shell).
+### Refresh write-back
 
-### Recreated credential Secret
+`agy` refreshes the access token during a session. At session close, when the staged file changed and the lease is
+still held at its generation, the factory saves the new login with `flyte.remote.Secret.update` (create on
+NOT_FOUND, never delete, so a pod starting at that moment never finds the secret missing) and refreshes the stored
+record.
 
-The lease and its journal are pinned to the Secret's UID. If the Secret is deleted and recreated, its UID
-changes, and journal operations for this account that were still pending against the old UID would never be
-reconciled. Starting Gemini then fails with a "was recreated" error naming this section. There is no
-command to resolve them yet: an operator has to establish what those operations did (compare the new
-Secret's token with the last one written) and decide, without deleting journal records. Gemini stays off
-for that account until then.
+When it cannot be saved (the lease was lost, the Secrets API failed, or the backend answers UNIMPLEMENTED) the
+factory writes a log line naming the secret and the error to the pod's stderr (not a timeline row) and does
+**not** retry. Nothing else is needed: the next
+process stages the stored login again, and `agy` refreshes it again, because Google's refresh tokens are
+long-lived. Only if Google rejects the stored login does the bad-credential state (a 401 above) stop Gemini for the
+account; the owner then reruns `factory-setup.gemini_bootstrap_login`, which stores the fresh login and clears
+that bad-credential mark (`_account_safety.clear_credential`), so the next Gemini launch is admitted again.
+
+### A login that is not stored
+
+The deploy never waits for a login. The deploy child (`_deploy_child`, before `flyte.deploy`) creates
+each `gemini_login` secret holding a placeholder when it does not exist (create only: a stored login is never
+overwritten), because mounting a missing secret fails the pod. The missing-secret check skips a `gemini_login` that
+exists or was just provisioned, so the slot's start-up and the auto-deployer are never blocked by a missing login.
+If the placeholder itself cannot be created (a Secrets API error), that secret is reported missing with the reason
+and the deploy waits, rather than deploying a pod that cannot mount it; the hand deploy (`ops/deploy_work.py`) stops
+with an error naming the secret.
+
+- A launch pinned to Gemini whose login is not recorded as stored is refused, with a message that names the secret
+  and `factory-setup.gemini_bootstrap_login` (`_gemini_secret.launch_refusal`, called from
+  `_factory._check_author_pin` and `launch_on_slot`, which the planner calls with the engine it chose). A launch
+  that neither pins nor is admitted to Gemini never asks, and `adc` has no login.
+- If the placeholder is staged at run time anyway, only that Gemini turn fails, with the same message.
+
+### State backends and the `-sub` env
+
+The lease and the stored-login record need only the state store's single-key compare-and-swap, so Gemini works on a
+git, bucket or volume `[state]`; there is no longer a git-only requirement.
+
+Gemini workers and reviewers in the `-sub` env have the profile (`pod_env`) and the mounted login but **no deploy
+key**, as before. They therefore need a state backend reachable without it: a bucket or a volume. A git `[state]`
+is reached with the deploy key, so do not rely on it for Gemini workers and reviewers.
 
 ### Interrupted author turn
 
@@ -390,9 +474,11 @@ On a cluster slot, the pinned CLI with this staging (private home, token file, n
 ([gemini-live-evidence.md](gemini-live-evidence.md)). On an owner's own machine, the selector and private
 environment have only been exercised with fake CLI processes.
 
-The check helper itself never transfers the token. Run the local smoke test below first, then transfer the
-token with the provisioning helper (next section). Until then, keep the home protected, or remove it if the
-bootstrap is abandoned.
+The check helper itself never transfers the token, and no factory command takes a login from an owner's machine:
+the supported way to store one is `factory-setup.gemini_bootstrap_login` in the cluster ([Where the login
+lives](#where-the-login-lives)). This local home is only a way to check that a sign-in works, so remove it
+when you are done (`rm -rf "$HOME/.agy-owner-home"`): a second copy signed in elsewhere is a second client of the
+same login.
 
 #### Local smoke test (owner's machine)
 
@@ -429,40 +515,6 @@ Report back only: whether the helper passed, the smoke test's exit status and wh
 `agy --version` line, and whether any keyring or password prompt appeared during sign-in or the smoke test.
 Never paste the token, the home's contents, or any other output.
 
-#### Seed the Secret from the slot login
-
-No `kubectl` transfer is needed when the slot names `gemini_login` (see above). Create the `[gemini.credential]`
-Secret with its key set to `slot-login`, `state` `free`, and `holder` and `operation` empty. On the first
-Gemini turn in subscription mode the adapter stages the slot's `AGENT_FACTORY_GEMINI_LOGIN` instead of the
-placeholder, and closing the turn writes the refreshed token into the Secret through the normal journaled,
-conditional update. From then on the Secret is the authority: a real token in it always wins over the slot's
-login. With the placeholder but no `gemini_login` on the slot (or in `api_key` or `adc` mode), the turn is
-refused before the lease is taken. The transfer below remains an alternative.
-
-#### Transfer the token into the Secret (owner's machine)
-
-After the check helper and the smoke test pass, the owner transfers the token with their own `kubectl` access
-to the cluster, from this checkout:
-
-```sh
-python3 scripts/provision_gemini_secret.py --namespace agents --name gemini-login --key token \
-  "$HOME/.agy-owner-home"
-```
-
-Use the namespace, Secret name and key from the profile's `[gemini.credential]` (add `--context <name>` to pick a
-kubectl context). The helper reads the token through the same private-file checks as `check_gemini_token.py`
-and gives it to `kubectl` only on standard input, never in arguments, the environment, a file or its output; it
-refuses a `kubectl` that is not an absolute path on `PATH` or is group/world-writable, and refuses a reserved key
-(`state`, `holder`, `operation`, `expires`). If the Secret does not exist it creates it with the token and a free
-lease. If it exists, it updates only the credential key, and only while the lease is `free`: the JSON Patch
-tests the Secret's UID, resourceVersion and lease state, so the UID and lease fields are preserved and a
-concurrent change makes it fail rather than overwrite. A held lease is refused: stop Gemini use, or follow
-**Dead lease holder** above, and run it again. A failure prints `kubectl`'s last error line unless that line
-could contain the token. The helper does not grant the pod's service account get and patch on the Secret.
-
-Then delete the local home (`rm -rf "$HOME/.agy-owner-home"`): the factory refreshes the token and writes it
-back to the Secret, and a second copy signed in elsewhere is a second client of the same login.
-
 #### Recovery
 
 - The home is always `$HOME/.agy-owner-home`; a rerun refuses to start while it exists. Older attempts may have
@@ -476,38 +528,46 @@ back to the Secret, and a second copy signed in elsewhere is a second client of 
 #### Alternate auth routes
 
 Both alternates are opt-in and off by default: the factory arms one only when the profile names it with
-`[gemini] mode`, and never falls back from one route to another. Omit `mode` (or set `mode = "subscription"`)
-for the subscription login above. Every route keeps the same single-runner lease, kill switch and 429
-handling, because all three use the `[gemini.credential]` Secret as the account's lease authority.
+`[gemini] mode` (`subscription` by default, `api_key` or `adc`; `_profile_policy.parse_gemini_mode`), and never
+falls back from one route to another. Omit `mode` (or set `mode = "subscription"`) for the subscription login
+above. Every route keeps the same single-runner [account lease](#the-account-lease), kill switch and 429 handling.
 
 **API key** ([Antigravity docs](https://antigravity.google/docs/install/)): `agy` uses a Gemini API key only
 when `~/.gemini/antigravity-cli/settings.json` has `"modelProvider": "gemini"` *and* `GEMINI_API_KEY` is set.
 This is billed per token on the key's Google Cloud project, not on the Google AI Pro subscription.
 
-1. Put the key, and nothing else, in the Secret's key: `kubectl -n agents create secret generic gemini-key
-   --from-file=token=/path/to/key-file` (create the file locally; never paste the key into chat).
-2. In the profile:
+The key is the slot's `gemini_login` secret, in the place of the subscription login: the same deploy mounts it
+as `AGENT_FACTORY_GEMINI_LOGIN`, and it is subject to the same missing-login rules. Create its value from a
+file, never by pasting it into chat or a command line (the value is the whole file, nothing else):
 
-   ```toml
-   [gemini]
-   account = "my-gemini-key"
-   mode = "api_key"
-   [gemini.credential]
-   backend = "kubernetes"
-   namespace = "agents"
-   name = "gemini-key"
-   key = "token"
-   ```
+```sh
+flyte create secret gemini_login_main --from-file /path/to/key-file -p <project> -d <domain>
+```
+
+Deploy first if you would rather replace the placeholder: a deploy creates a missing `gemini_login` with the
+placeholder, and `flyte create` refuses a name that exists, so then delete the placeholder secret and wait for
+the delete before creating it (the same steps as [secrets.md](secrets.md#rotation)). In the profile:
+
+```toml
+[gemini]
+account = "my-gemini-key"
+mode = "api_key"
+
+[[slots]]
+gemini_login = "gemini_login_main"
+```
 
 Each run stages the key in a private (0700/0600) temporary home outside the workspace, writes the
 `settings.json` there, and passes the key to `agy` as `GEMINI_API_KEY`. Ambient `GEMINI_API_KEY`,
 `GOOGLE_API_KEY`, ADC variables and gcloud configuration are stripped. A malformed key (not one printable
-ASCII token) fails closed with a message that does not quote it. The key is written back unchanged when
-the lease is released. Like the OAuth token in subscription mode, the key is visible to the `agy` process
-and the tools it runs.
+ASCII token) fails closed with a message that does not quote it. Like the OAuth token in subscription mode, the
+key is visible to the `agy` process and the tools it runs. The write-back at session close compares the staged
+file with what it started with, so an unchanged key is not written again.
 
 **ADC** (`AGY_ADC_AUTH=true`): `agy` uses Application Default Credentials, which here means the pod's
-workload identity; the factory mounts no credential file and strips `GOOGLE_APPLICATION_CREDENTIALS`.
+workload identity; the factory mounts no credential file and strips `GOOGLE_APPLICATION_CREDENTIALS`. There is
+no login to store, so `gemini_bootstrap_login` is not run and a Gemini launch is never refused for a missing
+login.
 
 ```toml
 [gemini]
@@ -515,16 +575,12 @@ account = "my-gcp-identity"
 mode = "adc"
 project = "my-quota-project"   # becomes GOOGLE_CLOUD_QUOTA_PROJECT
 location = "us-central1"       # becomes GOOGLE_CLOUD_LOCATION
-[gemini.credential]            # the lease Secret; its key holds any nonempty placeholder, e.g. "adc"
-backend = "kubernetes"
-namespace = "agents"
-name = "gemini-adc-lease"
-key = "token"
 ```
 
-ADC still needs the Secret because the Secret is where the factory-wide lease and safety journal live.
-The ADC and workload-identity route has been tested only against fake `agy` processes, never live.
-Do not put credential values in the profile; an unknown `[gemini]` key is rejected without echoing it.
+ADC still takes the account lease in the state store, as every route does. A slot with `gemini_login` set mounts
+whatever the secret holds; with none, the staged value is the placeholder `adc`. The ADC and workload-identity
+route has been tested only against fake `agy` processes, never live. Do not put credential values in the
+profile; an unknown `[gemini]` key is rejected without echoing it.
 
 
 ### Roles that may pin Gemini
@@ -560,7 +616,7 @@ Set the `COORDINATOR_ENGINE` policy key to `claude`, `codex` or (when the profil
 - per launch, in the launch's `policy`;
 - or, for a run, the environment variable `AGENT_FACTORY_COORDINATOR_ENGINE`.
 
-A value other than `claude`, `codex` or `gemini` is a profile error. Pinning `gemini` (this key or any role's `*_ENGINE`) without `[gemini]` `account` and `[gemini.credential]` is refused when the profile is parsed (`_profile_policy.find_gemini_pins`) or the project is launched (`_factory._check_author_pin`), or held in the queue (`word_no_token_message`); in a run where Gemini is not deployed the router waits on a hard pin ("pin gemini not configured") and drops a soft one with "pin gemini ignored: not configured" (`_router.py`). Pinning `codex` needs a Codex credential on the slot
+A value other than `claude`, `codex` or `gemini` is a profile error. Pinning `gemini` (this key or any role's `*_ENGINE`) without `[gemini]` `account` is refused when the profile is parsed (`_profile_policy.find_gemini_pins`) or the project is launched (`_factory._check_author_pin`), or held in the queue (`word_no_token_message`); in a run where Gemini is not deployed the router waits on a hard pin ("pin gemini not configured") and drops a soft one with "pin gemini ignored: not configured" (`_router.py`). Pinning `codex` needs a Codex credential on the slot
 (`[secrets] codex_token`, or the slot's `codex_login`); the pin is refused when the slot has neither rather than
 run on Claude. The `project` task's `engine`
 input beats the policy.

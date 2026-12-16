@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import json
 import time
@@ -13,39 +12,38 @@ from typing import Any
 import pytest
 
 from flyte_agent_factory import (
+    _account_lease,
     _account_safety,
     _engine,
     _factory_usage,
     _gemini,
     _gemini_runtime,
+    _gemini_secret,
     _gemini_worker,
     _meter,
     _profile,
     _review,
     _router,
     _session_config,
+    _state_bucket,
     _state_store,
     _usage,
 )
-from tests.test_secret_account_lease import FakeAPI
-from tests.test_secret_operation_journal import stores as stores
 
 ROOT = Path(__file__).resolve().parents[1]
-CREDENTIAL = """
+CONFIGURED = """
 [gemini]
 account = "account-a"
-[gemini.credential]
-backend = "kubernetes"
-namespace = "agents"
-name = "gemini-login"
-key = "token"
 """
+LOGIN = "gemini_login_one"
+LIVE_LOGIN = "x" * 40  # not the placeholder, not empty
 
 
 @pytest.fixture
 def deployed(monkeypatch):
     monkeypatch.setenv("AGENT_FACTORY_GEMINI_ACCOUNT", "account-a")
-    monkeypatch.setenv("AGENT_FACTORY_GEMINI_SECRET", "agents/gemini-login/token")
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_SECRET", LOGIN)
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_LOGIN", LIVE_LOGIN)
 
 
 @pytest.fixture
@@ -60,21 +58,13 @@ def _no_pins(monkeypatch):
         monkeypatch.delenv(f"AGENT_FACTORY_{key}_ENGINE", raising=False)
     monkeypatch.delenv("AGENT_FACTORY_GEMINI_ACCOUNT", raising=False)
     monkeypatch.delenv("AGENT_FACTORY_GEMINI_SECRET", raising=False)
+    monkeypatch.delenv("AGENT_FACTORY_GEMINI_LOGIN", raising=False)
 
 
 def test_gemini_is_offered_last_and_only_when_deployed(monkeypatch, tokens):
     assert _usage._author_engines() == ("claude", "codex")
     monkeypatch.setenv("AGENT_FACTORY_GEMINI_ACCOUNT", "account-a")
-    assert _usage._author_engines() == ("claude", "codex"), "an account without its Secret is reporting only"
-    monkeypatch.setenv("AGENT_FACTORY_GEMINI_SECRET", "agents/gemini-login/token")
     assert _usage._author_engines() == ("claude", "codex", "gemini")
-
-
-@pytest.mark.parametrize("secret", ["", "agents/gemini-login", "Agents/x/y", "a/b/c/d", "a/b/.."])
-def test_a_malformed_secret_is_not_a_deployment(monkeypatch, tokens, secret):
-    monkeypatch.setenv("AGENT_FACTORY_GEMINI_ACCOUNT", "account-a")
-    monkeypatch.setenv("AGENT_FACTORY_GEMINI_SECRET", secret)
-    assert "gemini" not in _usage._author_engines()
 
 
 def test_the_registered_adapter_resolves():
@@ -91,58 +81,47 @@ async def test_the_registered_adapter_refuses_to_start_when_not_deployed():
 
 
 @pytest.fixture
-def cluster(monkeypatch, stores):
-    """The Kubernetes client faked at its edge: in-cluster config is a no-op and the API is the lease fake."""
-    api = FakeAPI()
-    api.secret["data"]["token"] = api.secret["data"].pop("credential")
-    import kubernetes
-
-    monkeypatch.setattr(kubernetes.config, "load_incluster_config", lambda: None)
-    monkeypatch.setattr(kubernetes.client, "CoreV1Api", lambda: api)
-    monkeypatch.setattr(_state_store, "current", lambda **kwargs: stores[0])
-    return api, stores[0]
+def store(monkeypatch):
+    """The state store the deployed adapter reads its lease and account safety from."""
+    store = _state_bucket.BucketStore(_state_bucket.open_adapter("memory://"), retries=100)
+    monkeypatch.setattr(_state_store, "current", lambda **kwargs: store)
+    return store
 
 
-def test_the_authority_comes_from_the_deployed_profile_config(deployed, cluster):
-    _, store = cluster
-    got_store, account, journal, lease = _gemini._deployed_secret_authority()
+def test_the_authority_comes_from_the_deployed_config(deployed, store):
+    got_store, account, read_secret, _ = _gemini._deployed_authority()
     assert got_store is store
     assert account == hashlib.sha256(b"account-a").hexdigest()
-    assert journal._store is store
-    assert lease.read().state == "free"
+    assert read_secret() == LIVE_LOGIN.encode()
 
 
-def _old_secret_journal(store, *, confirm, uid="uid-old", account="account-a"):
-    """Journal an acquire of the account against a Secret that has since been deleted and recreated."""
-    from flyte_agent_factory._secret_account_lease import LeaseError, SecretAccountLease
-    from flyte_agent_factory._secret_operation_journal import Journal
-
-    old = FakeAPI()
-    old.secret["metadata"]["uid"] = uid
-    old.secret["metadata"]["resourceVersion"] = "old-1"  # a Secret observation the live one never shows
-    old.secret["data"]["token"] = old.secret["data"].pop("credential")
-    cluster = hashlib.sha256(f"agent-factory-gemini-cluster:{uid}".encode()).hexdigest()
-    lease = SecretAccountLease(old, "agents", "gemini-login", uid, key="token")
-    old.lose_response = not confirm  # an unanswered request leaves its record pending
-    try:
-        Journal(store, cluster=cluster).acquire(
-            hashlib.sha256(account.encode()).hexdigest(), lease, lease.read(), "a" * 64
-        )
-    except LeaseError:
-        assert not confirm
+@pytest.mark.parametrize("value", ["", "  ", _gemini_secret.PLACEHOLDER])
+def test_staging_no_login_fails_only_that_turn_with_the_clear_message(deployed, store, monkeypatch, value):
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_LOGIN", value)
+    monkeypatch.setenv("AGENT_FACTORY_ENV_NAME", "agent-a")
+    _, _, read_secret, _ = _gemini._deployed_authority()
+    with pytest.raises(_gemini.GeminiUnavailable) as raised:
+        read_secret()
+    assert str(raised.value) == (
+        "Gemini login missing for slot agent-a: secret gemini_login_one holds no login. "
+        "Run factory-setup.gemini_bootstrap_login (secret_name=gemini_login_one)."
+    )
 
 
-def test_a_recreated_secret_with_unresolved_journal_entries_is_refused(deployed, cluster):
-    _, store = cluster
-    _old_secret_journal(store, confirm=False)
-    with pytest.raises(RuntimeError, match="recreated.*Recreated credential Secret"):
-        _gemini._deployed_secret_authority()
+def test_adc_mode_stages_without_a_stored_login(deployed, store, monkeypatch):
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_LOGIN", _gemini_secret.PLACEHOLDER)
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_MODE", "adc")
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_PROJECT", "example-project")
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_LOCATION", "us-central1")
+    assert _gemini._deployed_authority()[2]()
 
 
-def test_a_recreated_secret_whose_old_entries_are_resolved_starts(deployed, cluster):
-    _, store = cluster
-    _old_secret_journal(store, confirm=True)
-    assert _gemini._deployed_secret_authority()[1] == hashlib.sha256(b"account-a").hexdigest()
+def test_the_deployed_write_back_saves_the_secret_and_records_it(deployed, store, monkeypatch):
+    saved = []
+    monkeypatch.setattr(_gemini_secret, "save", lambda name, value: saved.append((name, value)))
+    _gemini._deployed_authority()[3](b"refreshed")
+    assert saved == [(LOGIN, b"refreshed")]
+    assert _gemini_secret.is_stored(store, LOGIN)
 
 
 def _marker_cli(tmp_path):
@@ -185,30 +164,7 @@ async def _run_marker_worker(tmp_path, monkeypatch):
     )
 
 
-async def test_adapter_refuses_to_start_agy_with_unresolved_entries_under_another_secret_uid(
-    deployed, cluster, tmp_path, monkeypatch
-):
-    api, store = cluster
-    _old_secret_journal(store, confirm=False)
-    before = copy.deepcopy(api.secret)
-    with pytest.raises(RuntimeError, match="recreated.*Recreated credential Secret"):
-        await _run_marker_worker(tmp_path, monkeypatch)
-    assert not (tmp_path / "spawned").exists(), "agy must not be spawned"
-    assert api.secret == before, "no lease was taken"
-
-
-async def test_adapter_starts_agy_when_only_another_accounts_entries_are_unresolved_under_another_uid(
-    deployed, cluster, tmp_path, monkeypatch
-):
-    # The live Secret's UID is the one the journal binds this account to: nothing of this account is stale.
-    _, store = cluster
-    _old_secret_journal(store, confirm=False, account="account-b")
-    assert await _run_marker_worker(tmp_path, monkeypatch) == "worked"
-    assert (tmp_path / "spawned").read_text() == "spawned"
-
-
-async def test_a_worker_runs_through_the_engine_path(deployed, cluster, tmp_path, monkeypatch):
-    api, _ = cluster
+async def test_a_worker_runs_through_the_engine_path(deployed, store, tmp_path, monkeypatch):
     monkeypatch.setattr(_session_config, "STATE_ROOT", tmp_path / "state")
     cli = tmp_path / "agy"
     cli.write_text(
@@ -241,7 +197,10 @@ async def test_a_worker_runs_through_the_engine_path(deployed, cluster, tmp_path
         partial_base="",
     )
     assert answer == "worked"
-    assert api.secret["data"]["state"]  # the lease was taken from the deployed Secret
+    # The lease was taken in the state store, and released at the end.
+    account = _account_safety.account_id("account-a")
+    again = _account_lease.acquire_gemini(store, account, time.time())
+    assert again is not None and again.generation == 2
 
 
 async def test_a_429_from_agy_is_a_usage_limit_like_codexs(tmp_path):
@@ -346,50 +305,43 @@ def test_an_unconfigured_profile_behaves_as_before(meters):
 def test_both_backends_deploy_gemini_only_when_the_profile_configures_it(name):
     text = (ROOT / "profiles" / name).read_text()
     plain = _profile.parse(text)
-    configured = _profile.parse(text + CREDENTIAL)
-    reporting = _profile.parse(text + '\n[gemini]\naccount = "account-a"\n')
-    slot = plain.slots[0]
+    configured = _profile.parse(
+        text.replace("[[slots]]", f'[[slots]]\ngemini_login = "{LOGIN}"', 1) + CONFIGURED
+    )
     keys = {"AGENT_FACTORY_GEMINI_ACCOUNT", "AGENT_FACTORY_GEMINI_SECRET"}
-    assert not keys & set(plain.deploy_env(slot))
-    assert not keys & set(reporting.deploy_env(slot))
+    assert not keys & set(plain.deploy_env(plain.slots[0]))
     env = configured.deploy_env(configured.slots[0])
     assert env["AGENT_FACTORY_GEMINI_ACCOUNT"] == "account-a"
-    assert env["AGENT_FACTORY_GEMINI_SECRET"] == "agents/gemini-login/token"
+    assert env["AGENT_FACTORY_GEMINI_SECRET"] == LOGIN
     # Defaults are unchanged: no role is moved to Gemini.
     assert "gemini" not in json.dumps(dict(configured.policy))
 
 
-def test_the_images_get_the_cli_and_client_only_when_deployed(monkeypatch):
+def test_the_images_get_the_cli_only_when_deployed(monkeypatch):
     from flyte_agent_factory import agent
 
     calls: list[Any] = []
-
-    class Image:
-        def with_pip_packages(self, *packages):
-            calls.append(packages)
-            return self
 
     def antigravity(image):
         calls.append("agy")
         return image
 
     monkeypatch.setattr(agent, "with_antigravity", antigravity)
-    img: Any = Image()
+    img: Any = object()
     assert agent._with_gemini(img) is img and not calls
     monkeypatch.setenv("AGENT_FACTORY_GEMINI_ACCOUNT", "account-a")
-    monkeypatch.setenv("AGENT_FACTORY_GEMINI_SECRET", "agents/gemini-login/token")
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_SECRET", LOGIN)
     agent._with_gemini(img)
-    assert calls == [("kubernetes>=31.0.0",), "agy"]
+    assert calls == ["agy"]  # and no Kubernetes client: the login is a plain Flyte secret
     assert agent._gemini_env() == {
         "AGENT_FACTORY_GEMINI_ACCOUNT": "account-a",
-        "AGENT_FACTORY_GEMINI_SECRET": "agents/gemini-login/token",
+        "AGENT_FACTORY_GEMINI_SECRET": LOGIN,
     }
 
 
-def test_a_deployed_accounts_429_is_reported(deployed, stores, monkeypatch):
-    monkeypatch.setattr(_state_store, "current", lambda **kwargs: stores[0])
+def test_a_deployed_accounts_429_is_reported(deployed, store):
     account = _account_safety.account_id("account-a")
-    _account_safety.observe(stores[0], account, status=429)
+    _account_safety.observe(store, account, status=429)
     assert _factory_usage.gemini_safety("account-a")["rate_limited"] is True
     assert _factory_usage.gemini_safety("account-b")["rate_limited"] is False
 
@@ -402,7 +354,7 @@ def test_the_slot_meters_include_gemini_only_when_the_profile_configures_it(monk
     plain = _profile.parse(text)
     monkeypatch.setattr(_factory_base, "PROFILE", plain)
     assert "gemini" not in _factory_meters._engine_meters(plain.slots[0], {"gemini": reading}, {})
-    configured = _profile.parse(text + CREDENTIAL)
+    configured = _profile.parse(text + CONFIGURED)
     monkeypatch.setattr(_factory_base, "PROFILE", configured)
     slot = configured.slots[0]
     assert _factory_meters._engine_meters(slot, {"gemini": reading}, {})["gemini"] is reading
@@ -424,41 +376,16 @@ def test_registered_adapter_carries_the_subreaper_containment_proof():
     assert adapter._containment_proof is _gemini.descendants_contained
 
 
-async def test_deployed_adapter_refuses_before_acquiring_without_containment(deployed, cluster):
-    api, _ = cluster
+async def test_deployed_adapter_refuses_before_acquiring_without_containment(deployed, store):
     adapter = _gemini.GeminiAdapter(from_deploy=True)
-    before = copy.deepcopy(api.secret)
     with pytest.raises(RuntimeError, match="containment"):
         await adapter.start(
             candidates=[], timeline=None, model="", effort="", grant_env={}, stop=asyncio.Event()
         )
     with pytest.raises(RuntimeError, match="containment"):
         adapter._open_worker_session(lambda home, report: pytest.fail("worker factory called"))
-    assert api.secret == before
+    assert not store.list("gemini/")
     assert not adapter._sessions
-
-
-@pytest.mark.parametrize(
-    "state",
-    [
-        '[state]\nbackend = "bucket"\nbucket = "s3://example/state"\n',
-        '[state]\nbucket = "s3://example/state"\n',
-        '[state]\nbackend = "volume"\nvolume = "/tmp/state"\nvolume_claim = "state"\n',
-        '[state]\nvolume = "/tmp/state"\nvolume_claim = "state"\n',
-    ],
-)
-def test_gemini_credential_rejects_non_atomic_state(state):
-    text = (ROOT / "profiles" / "example.toml").read_text()
-    with pytest.raises(_profile.ProfileError, match="(?i)gemini.*atomic.*git"):
-        _profile.parse(text + CREDENTIAL + "\n" + state)
-    assert _profile.parse(text + '\n[gemini]\naccount = "account-a"\n' + state).state.backend != "git"
-    assert _profile.parse(text + state).state.backend != "git"
-
-
-def test_gemini_credential_accepts_git_state():
-    text = (ROOT / "profiles" / "example.toml").read_text()
-    assert _profile.parse(text + CREDENTIAL).state.backend == "git"
-    assert _profile.parse(text + CREDENTIAL + '\n[state]\nbackend = "git"\n').state.backend == "git"
 
 
 def test_the_lease_reset_command_is_installed_only_where_gemini_is_deployed(tmp_path, monkeypatch):

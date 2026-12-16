@@ -20,7 +20,14 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from flyte_agent_factory import _gemini_credentials, _session_config, _timeline
+from flyte_agent_factory import (
+    _account_safety,
+    _gemini_credentials,
+    _gemini_secret,
+    _session_config,
+    _state_store,
+    _timeline,
+)
 from flyte_agent_factory._conditions import open_condition
 
 log = logging.getLogger(__name__)
@@ -174,6 +181,24 @@ async def _attempt(timeline: _timeline._Timeline, attempt: int, max_wait_s: floa
         if slave != -1:
             os.close(slave)
         shutil.rmtree(home)
+
+
+async def store_login(name: str, token: str) -> None:
+    """Store the login as secret `name` (update, else create), record that it is stored, clear a 401 mark.
+
+    The record is what lets the factory refuse a Gemini launch while the secret still holds the deploy's
+    placeholder; it holds no part of the login.
+    """
+    await asyncio.to_thread(_gemini_secret.save, name, token)
+    store = _state_store.current()
+    await asyncio.to_thread(_gemini_secret.mark_stored, store, name, "gemini_bootstrap_login")
+    # A fresh sign-in by the owner is the replacement a bad-credential (401) mark waits for; a 403 or Terms of
+    # Service stop is a different record and stays.
+    profile = _session_config._PROFILE
+    if profile and profile.gemini_account:
+        await asyncio.to_thread(
+            _account_safety.clear_credential, store, _account_safety.account_id(profile.gemini_account)
+        )
 
 
 async def bootstrap(

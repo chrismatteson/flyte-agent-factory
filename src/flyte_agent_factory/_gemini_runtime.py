@@ -20,10 +20,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, TypeVar
 
-from . import _account_safety, _gemini_credentials, _secret_credentials, _timeline
+from . import _account_safety, _gemini_credentials, _timeline
 from ._errors import REMOTE_ERRORS
-from ._secret_account_lease import SecretAccountLease
-from ._secret_operation_journal import Journal
 from ._state_store import Store
 
 _T = TypeVar("_T")
@@ -67,7 +65,7 @@ class Session:
         self,
         store: Store,
         account: str,
-        credentials: _gemini_credentials.Credentials | _secret_credentials.Credentials,
+        credentials: _gemini_credentials.Credentials,
         write_secret: Callable[[bytes], None],
         stopped: Callable[[Process], bool],
         containment_proof: Callable[[Process], bool] | None,
@@ -99,12 +97,11 @@ class Session:
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def start_watchdog(self) -> None:
-        if isinstance(self._credentials, _secret_credentials.Credentials) and self._watch_task is None:
+        if self._watch_task is None:
             self._loop = asyncio.get_running_loop()
             self._watch_task = asyncio.create_task(self._watch_lease())
 
     async def _watch_lease(self) -> None:
-        assert isinstance(self._credentials, _secret_credentials.Credentials)
         while not self._closing and not self._closed:
             if self._credentials.lease_unconfirmed():
                 self._outcome = Outcome.LEASE_LOST
@@ -113,10 +110,7 @@ class Session:
             await asyncio.sleep(1)
 
     def lease_unconfirmed(self) -> bool:
-        return (
-            isinstance(self._credentials, _secret_credentials.Credentials)
-            and self._credentials.lease_unconfirmed()
-        )
+        return self._credentials.lease_unconfirmed()
 
     @asynccontextmanager
     async def admit_action(self) -> AsyncIterator[None]:
@@ -273,8 +267,6 @@ class Session:
                 return self._outcome
             except asyncio.CancelledError:
                 cancelled = True
-                if isinstance(self._credentials, _secret_credentials.Credentials):
-                    self._failed = True
                 raise
             finally:
                 self._turn_task = None
@@ -293,12 +285,7 @@ class Session:
             if self._turn_task is not None:
                 self._turn_task.cancel()
             self._close_task = asyncio.create_task(self._close())
-        try:
-            await asyncio.shield(self._close_task)
-        except asyncio.CancelledError:
-            if isinstance(self._credentials, _secret_credentials.Credentials) and not self._close_task.done():
-                self._failed = True
-            raise
+        await asyncio.shield(self._close_task)
 
     async def _close(self) -> None:
         if self._closed:
@@ -344,10 +331,7 @@ class Session:
             with self._report_lock:
                 if self._failed or self._reports or not quiescent():
                     raise RuntimeError("report producer has not stopped; operator recovery required")
-                if isinstance(self._credentials, _secret_credentials.Credentials):
-                    self._credentials.close(lambda: not self._failed, contained)
-                else:
-                    self._credentials.close(contained, self._write_secret)
+                self._credentials.close(contained, self._write_secret)
                 self._closed = True
             completed = True
         finally:
@@ -364,12 +348,13 @@ def open_session(
     stopped: Callable[[Process], bool],
     *,
     containment_proof: Callable[[Process], bool] | None = None,
+    secret_name: str = "",
 ) -> Session | None:
     """Acquire a session, or return None when the account is stopped or leased.
 
     containment_proof must independently establish that all credential-holding
     descendants are gone; process-group death alone cannot establish that.
-    Without it, closing retains the lease for operator recovery.
+    Without it, closing keeps the lease, which the heartbeat renews until the process exits.
     """
     if not _account_safety.admit(store, account) or _account_safety.limited_until(store, account):
         return None
@@ -377,7 +362,7 @@ def open_session(
         store, account, read_secret()
     ):
         return None
-    credentials = _gemini_credentials.acquire(store, account, read_secret)
+    credentials = _gemini_credentials.acquire(store, account, read_secret, secret_name=secret_name)
     if credentials is None:
         return None
     session = Session(store, account, credentials, write_secret, stopped, containment_proof)
@@ -394,42 +379,5 @@ def open_session(
     finally:
         if not created and not cleaned:
             # A failed factory may have started a process without returning its handle.
-            raise FactoryError(credentials) from None
-    return session
-
-
-def open_secret_session(
-    store: Store,
-    account: str,
-    journal: Journal,
-    lease: SecretAccountLease,
-    process_factory: Callable[[Path, Callable[[int | None, str], None]], Process],
-    stopped: Callable[[Process], bool],
-    *,
-    containment_proof: Callable[[Process], bool] | None = None,
-) -> Session | None:
-    """Open an offline session using the Secret as its only credential authority.
-
-    The producer's quiescence proof must rule out all future reports, and the
-    containment proof must independently cover escaped descendants. Neither
-    assertion can be established by this runtime or by process-group death.
-    """
-    if journal._store is not store:
-        raise ValueError("safety and journal must use the same store")
-    if not _account_safety.admit(store, account) or _account_safety.limited_until(store, account):
-        return None
-    if _account_safety.credential_bad(store, account) and not _account_safety.credential_changed(
-        store, account, lease.read().value
-    ):
-        return None
-    credentials = _secret_credentials.acquire(journal, account, lease)
-    session = Session(store, account, credentials, lambda value: None, stopped, containment_proof)
-    created = False
-    try:
-        session._process = process_factory(credentials.home, session._report)
-        created = True
-    finally:
-        if not created:
-            # A pre-spawn claim does not prove that report producers are quiescent.
             raise FactoryError(credentials) from None
     return session

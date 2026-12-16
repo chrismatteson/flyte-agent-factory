@@ -255,7 +255,7 @@ def _install_bridge_commands(
         "ci-status": ("flyte_agent_factory._bridge", "main", ["ci-status"]),
     }
     if _names.getenv(_session_config.GEMINI_ACCOUNT_ENV).strip():
-        # The operator's lease reset (docs/engines.md, "Dead lease holder"), only where Gemini is deployed.
+        # The operator's lease reset (docs/engines.md, "The account lease"), only where Gemini is deployed.
         commands["gemini-lease"] = ("flyte_agent_factory.gemini_lease", "main", [])
     else:
         (bin_dir / "gemini-lease").unlink(missing_ok=True)

@@ -1,5 +1,10 @@
 # Gemini live smoke test: evidence (2026-12-07)
 
+> **Note, 2026-12-16 (#189).** This is a historical record of the 2026-12-07 run and is kept as written. The credential
+> design it describes has since changed: the login is the slot's `gemini_login` Flyte secret, the account lease lives
+> in the factory state store, and there is no Kubernetes Secret, pod-liveness check or credential table in the profile.
+> Read [engines.md](engines.md#where-the-login-lives) for how it works now.
+
 The live `agy -p` smoke test required by #124 (requirement 7), run once the offline tests passed and the owner
 had signed in. It used one personal slot's stored login, the official pinned binary, and this branch's own
 staging and stream parsing (`scripts/gemini_live_smoke.py`, which ships `src/flyte_agent_factory` as a tarball

@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import stat
+import time
 
 import pytest
 
@@ -152,8 +153,9 @@ async def test_lease_is_exclusive_and_released_in_alternate_modes(monkeypatch, s
     assert session is not None
     assert open_runtime(store)[0] is None
     await session.close()
-    assert written == [b"secret"]
-    assert _account_lease.acquire(store, "account-a") is not None
+    # An unchanged login is not written back; the lease is free again.
+    assert written == []
+    assert _account_lease.acquire_gemini(store, "account-a", time.time()) is not None
 
 
 @pytest.mark.parametrize("mode", ["api_key", "adc"])

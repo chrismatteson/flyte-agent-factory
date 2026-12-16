@@ -453,6 +453,7 @@ def execute(
             repo=target_repo,
             demo=request.demo_package if request else "",
             policy=policy,
+            engine=launch.engine,
             identities=request.browser if request else (),
             seal=request.seal if request else "",
             workspace_in=workspace,

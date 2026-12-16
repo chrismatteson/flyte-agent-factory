@@ -27,7 +27,6 @@ from typing import Any, TypedDict, cast
 
 from . import (
     _capacity,
-    _gemini_target,
     _git,
     _github,
     _names,
@@ -262,7 +261,6 @@ class Profile:
     secrets: Secrets
     policy: Mapping[str, str]  # AGENT_FACTORY_<key> -> value
     gemini_account: str = ""  # [gemini] reporting identifier, never a credential or an engine switch
-    gemini_target: _gemini_target.Target | None = None
     gemini_mode: str = "subscription"
     gemini_project: str = ""
     gemini_location: str = ""
@@ -417,10 +415,11 @@ class Profile:
         env.update(_browser_exit_node.deploy_env(self))
         if codex := self.codex_secret(slot):
             env["AGENT_FACTORY_CODEX_TOKEN_SECRET"] = codex
-        if self.gemini_account and (target := self.gemini_target):
-            # Off unless `[gemini]` names both the account and its credential Secret.
+        if self.gemini_account:
+            # Off unless the profile has `[gemini]`. The pod learns which secret is its slot's login (the
+            # secret itself is mounted as AGENT_FACTORY_GEMINI_LOGIN), for the write-back and its messages.
             env["AGENT_FACTORY_GEMINI_ACCOUNT"] = self.gemini_account
-            env["AGENT_FACTORY_GEMINI_SECRET"] = f"{target.namespace}/{target.name}/{target.key}"
+            env["AGENT_FACTORY_GEMINI_SECRET"] = slot.gemini_login
             # Alternate auth is opt-in: only an explicit `[gemini] mode` reaches the pod.
             if self.gemini_mode != "subscription":
                 env["AGENT_FACTORY_GEMINI_MODE"] = self.gemini_mode
@@ -676,6 +675,13 @@ def _repo_keys(
 _warned: set[str] = set()
 
 
+#: The warning for a profile that still has the Kubernetes credential table of earlier releases.
+_GEMINI_CREDENTIAL_IGNORED = (
+    "[gemini.credential] is no longer used and is ignored: delete the table. The login is the slot's "
+    "gemini_login Flyte secret, stored by factory-setup.gemini_bootstrap_login"
+)
+
+
 def _warn_once(message: str) -> None:
     if message not in _warned:
         _warned.add(message)
@@ -804,10 +810,14 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
     if not secrets.claude_token:
         raise ProfileError(f"{where}: {_NO_CLAUDE_TOKEN}")
     policy = _policy(_table(data, "policy", where, required=False), "policy", where)
+    gemini_table = data.get("gemini")
+    if isinstance(gemini_table, dict) and "credential" in gemini_table:
+        # The Kubernetes Secret credential of earlier releases: a profile that still has it keeps loading.
+        data = {**data, "gemini": {k: v for k, v in gemini_table.items() if k != "credential"}}
+        _warn_once(f"{where}: {_GEMINI_CREDENTIAL_IGNORED}")
     try:
         gemini_account = _profile_policy.parse_gemini(data)
-        gemini_target = _profile_policy.parse_gemini_target(data)
-        gemini_mode, gemini_project, gemini_location = _profile_policy.parse_gemini_mode(data, gemini_target)
+        gemini_mode, gemini_project, gemini_location = _profile_policy.parse_gemini_mode(data)
     except _profile_policy.PolicyError as exc:
         raise ProfileError(f"{where}: {exc}") from exc
     raw_slots = data.get("slots")
@@ -820,7 +830,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
                 f"{where}: cap needs [[slots]]: without them [concurrency] max_projects is the cap"
             )
         concurrency = _parse_concurrency(_table(data, "concurrency", where, required=False), where)
-        if "gemini" in concurrency.per_engine and not (gemini_account and gemini_target):
+        if "gemini" in concurrency.per_engine and not gemini_account:
             raise ProfileError(f"{where}: {_profile_policy.NO_GEMINI_FOR_CAP}")
         slots: tuple[Slot, ...] = (SHARED_SLOT,)
         cap = concurrency.max_projects
@@ -860,7 +870,7 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
             )
 
     for s in slots:
-        codex, gemini = bool(secrets.codex_token or s.codex_login), bool(gemini_account and gemini_target)
+        codex, gemini = bool(secrets.codex_token or s.codex_login), bool(gemini_account)
         if problem := _profile_policy.find_pin_problem({**policy, **s.policy}, s.env, codex, gemini):
             raise ProfileError(f"{where}: {problem}")
 
@@ -914,11 +924,6 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
 
     try:  # also refuses a bucket or archive inside Flyte's own data bucket, when the profile names it
         state = _profile_state.parse(_table(data, "state", where, required=False))
-        if gemini_account and gemini_target and state.backend != "git":
-            raise _profile_state.StateConfigError(
-                "[gemini] credential requires atomic multi-key transactions; use the git state backend "
-                "([state] backend = git)"
-            )
         browser = _browser(data, where, state)
         _profile_state.check_not_flyte_bucket(state, [i.profile_uri for i in browser.identities])
     except _profile_state.StateConfigError as exc:
@@ -1148,7 +1153,6 @@ def parse(text: str, where: str = "profile", *, tolerate_unknown: bool = False) 
         secrets=secrets,
         policy=policy,
         gemini_account=gemini_account,
-        gemini_target=gemini_target,
         gemini_mode=gemini_mode,
         gemini_project=gemini_project,
         gemini_location=gemini_location,

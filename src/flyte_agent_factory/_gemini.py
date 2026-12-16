@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -17,12 +16,14 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from . import (
+    _account_lease,
     _account_safety,
     _author,
     _gemini_containment,
     _gemini_credentials,
     _gemini_refusal,
     _gemini_runtime,
+    _gemini_secret,
     _gemini_turns,
     _names,
     _session_config,
@@ -35,9 +36,7 @@ from . import (
 from ._author_session import AuthorProcess
 from ._bridge_common import _write_atomic
 from ._coordinator_events import CoordinatorEvent, _read_process_event
-from ._gemini_secret import _get_field
-from ._secret_account_lease import SecretAccountLease
-from ._secret_operation_journal import Journal
+from ._errors import REMOTE_ERRORS
 from ._state_store import Store
 
 _STATUS_IN_TEXT = re.compile(r"\b(403|429|401)\b")
@@ -922,41 +921,34 @@ def descendants_contained(process: _gemini_runtime.Process) -> bool:
     return isinstance(process, GeminiProcess) and process.descendants_contained()
 
 
-def _deployed_secret_authority() -> tuple[Store, str, Journal, SecretAccountLease]:
-    """Build the account authority from what the deploy gave this pod (`[gemini]` and its credential Secret).
+def _deployed_authority() -> tuple[Store, str, Callable[[], bytes], Callable[[bytes], None]]:
+    """Build the account authority from what the deploy gave this pod: `[gemini] account` and its login.
 
-    The pod's service account needs get and patch on that Secret (`_gemini_secret`). Nothing here is
-    cached across pods: the lease and journal in the Secret and the state store are the authority.
+    The login is the slot's `gemini_login` Flyte secret, mounted as an env var, so the pod holds the
+    value it started with; a refresh is written back to the secret for pods started later (the lease in the
+    state store keeps one process on the account, so no two pods refresh one login at once).
     """
-    target = _session_config._gemini_secret_target()
     name = _names.getenv(_session_config.GEMINI_ACCOUNT_ENV).strip()
-    if target is None or not name:
-        raise RuntimeError("Gemini is not deployed: the profile has no [gemini] account and credential")
-    from kubernetes import client, config
-
-    config.load_incluster_config()  # type: ignore[no-untyped-call]  # the client ships no annotations
-    api = client.CoreV1Api()
-    secret = api.read_namespaced_secret(target.name, target.namespace)
-    uid = _get_field(_get_field(secret, "metadata"), "uid")
+    secret = _names.getenv(_session_config.GEMINI_SECRET_ENV).strip()
+    if not name:
+        raise RuntimeError("Gemini is not deployed: the profile has no [gemini] account")
     store = _state_store.current()
-    # The journal wants a stable cluster id; the credential Secret's UID is unique to this cluster.
-    cluster = hashlib.sha256(f"agent-factory-gemini-cluster:{uid}".encode()).hexdigest()
-    account = _account_safety.account_id(name)
-    journal = Journal(store, cluster=cluster)
-    # A recreated Secret has a new UID and a journal namespace of its own: refuse rather than orphan the
-    # operations still pending against the old one.
-    if stale := journal.unresolved_for_other_target(account, (target.namespace, target.name, uid)):
-        raise RuntimeError(
-            f"The Gemini credential Secret {target.namespace}/{target.name} was recreated (UID {uid}) while "
-            f"{len(stale)} journal operation(s) for this account are unresolved under the old one; not "
-            "starting Gemini. See docs/engines.md, 'Recreated credential Secret'."
-        )
-    return (
-        store,
-        account,
-        journal,
-        SecretAccountLease(api, target.namespace, target.name, uid, key=target.key),
-    )
+    slot = _names.getenv("AGENT_FACTORY_ENV_NAME")
+
+    def read_secret() -> bytes:
+        value = _names.getenv(_gemini_secret.LOGIN_ENV)
+        # adc has no login to store; every other mode fails here, for this turn only, when none was stored.
+        if _session_config.gemini_auth()[0] == "adc":
+            return value.encode() or b"adc"
+        if _gemini_secret.is_unset(value):
+            raise GeminiUnavailable(_gemini_secret.missing_message(slot, secret))
+        return value.encode()
+
+    def write_secret(value: bytes) -> None:
+        _gemini_secret.save(secret, value)
+        _gemini_secret.mark_stored(store, secret, "write-back")
+
+    return store, _account_safety.account_id(name), read_secret, write_secret
 
 
 class GeminiUnavailable(RuntimeError):
@@ -973,8 +965,12 @@ class GeminiUnavailable(RuntimeError):
 class GeminiAccountBusy(GeminiUnavailable):
     """Another live run holds the one Gemini account's lease: a wait for it to end, not a failure."""
 
-    def __init__(self) -> None:
-        super().__init__("Gemini account is in use by another live run", _gemini_runtime.Outcome.ACCOUNT_BUSY)
+    def __init__(self, lease: str = "") -> None:
+        """`lease` describes the holder (`_account_lease.describe_gemini`), so an operator can reset it."""
+        message = "Gemini account is in use by another live run"
+        if lease:
+            message += f" ({lease}); `gemini-lease reset --confirm-holder <holder>` frees it"
+        super().__init__(message, _gemini_runtime.Outcome.ACCOUNT_BUSY)
 
 
 def _owner_notifier(timeline: Any) -> Callable[[str, float], str]:
@@ -1002,7 +998,6 @@ class GeminiAdapter:
         authority: tuple[Store, str, Callable[[], bytes], Callable[[bytes], None]] | None = None,
         *,
         containment_proof: Callable[[_gemini_runtime.Process], bool] | None = None,
-        secret_authority: tuple[Store, str, Journal, SecretAccountLease] | None = None,
         from_deploy: bool = False,
         notify_owner: Callable[[str, float], str] | None = None,
         fallbacks: Mapping[str, Callable[[], Awaitable[str]]] | None = None,
@@ -1011,23 +1006,8 @@ class GeminiAdapter:
         self._notify_owner = notify_owner
         self._fallbacks = fallbacks or {}
         self._timelines: dict[AuthorProcess, Any] = {}
-        if authority is not None and secret_authority is not None:
+        if from_deploy and authority is not None:
             raise ValueError("Choose one Gemini account authority")
-        if from_deploy and (authority is not None or secret_authority is not None):
-            raise ValueError("Choose one Gemini account authority")
-        if secret_authority is not None:
-            if not isinstance(secret_authority, tuple) or len(secret_authority) != 4:
-                raise ValueError("Invalid Secret authority")
-            store, account, journal, lease = secret_authority
-            if (
-                not isinstance(account, str)
-                or re.fullmatch(r"[0-9a-f]{64}", account) is None
-                or not isinstance(journal, Journal)
-                or journal._store is not store
-                or not isinstance(lease, SecretAccountLease)
-            ):
-                raise ValueError("Invalid Secret authority")
-        self._secret_authority = secret_authority
         self._authority = authority
         self._containment_proof = containment_proof
         self._sessions: dict[AuthorProcess, _gemini_runtime.Session] = {}
@@ -1037,23 +1017,18 @@ class GeminiAdapter:
 
     def _require_authority(self) -> None:
         # The deployed adapter must not acquire a lease it cannot safely release.
-        configured = bool(
-            _session_config._gemini_secret_target()
-            and _names.getenv(_session_config.GEMINI_ACCOUNT_ENV).strip()
-        )
+        configured = _session_config._gemini_deployed()
         if self._from_deploy and self._containment_proof is None:
             if not configured:
-                raise RuntimeError(
-                    "Gemini is not deployed: the profile has no [gemini] account and credential"
-                )
+                raise RuntimeError("Gemini is not deployed: the profile has no [gemini] account")
             raise RuntimeError("Gemini descendant containment is unavailable")
         if self._from_deploy and configured:
             # Not on import, and not when Gemini is unconfigured: only a deployed adapter starts shims.
             _gemini_containment.make_supervisor_undumpable()
-        if self._authority is None and self._secret_authority is None:
+        if self._authority is None:
             if not self._from_deploy:
                 raise RuntimeError("Gemini account authority is required")
-            self._secret_authority = _deployed_secret_authority()
+            self._authority = _deployed_authority()
 
     async def start(
         self,
@@ -1069,7 +1044,7 @@ class GeminiAdapter:
             raise asyncio.CancelledError
         self._require_authority()
         # Refuse before anything is leased or spawned: a stopped account must never be retried.
-        authority = self._secret_authority or self._authority
+        authority = self._authority
         assert authority is not None
         if not _account_safety.admit(*authority[:2]):
             if timeline is not None:
@@ -1089,11 +1064,7 @@ class GeminiAdapter:
                 retry_at=retry_at,
             )
         if _account_safety.credential_bad(*authority[:2]):
-            if self._secret_authority is not None:
-                credential = self._secret_authority[3].read().value
-            else:
-                assert self._authority is not None
-                credential = self._authority[2]()
+            credential = authority[2]()
             if not _account_safety.credential_changed(*authority[:2], credential):
                 _author._gemini_login_dead("a refused login is still marked bad", timeline)
                 # No fallback without a queued owner alert: a failure raises OwnerAlertError instead.
@@ -1133,7 +1104,17 @@ class GeminiAdapter:
 
         runtime = self._open_worker_session(factory)
         if runtime is None:
-            raise RuntimeError("Gemini account admission denied")
+            # A stopped, limited or bad-login account was refused above, so the lease is held.
+            assert self._authority is not None
+            store, account = self._authority[:2]
+            try:
+                held = _account_lease.describe_gemini(_account_lease.read_gemini(store, account), time.time())
+            except (
+                *REMOTE_ERRORS,
+                _account_lease.LeaseError,
+            ):  # the refusal is still right without the detail
+                held = ""
+            raise GeminiAccountBusy(held)
         assert process is not None
         runtime.start_watchdog()
         self._sessions[process] = runtime
@@ -1151,7 +1132,7 @@ class GeminiAdapter:
             task = self._tasks.get(process)
             if process in self._closing or gemini.returncode is not None:
                 return False
-            authority = self._secret_authority or self._authority
+            authority = self._authority
             if authority is not None and (
                 not _account_safety.admit(*authority[:2]) or _account_safety.credential_bad(*authority[:2])
             ):
@@ -1253,7 +1234,7 @@ class GeminiAdapter:
 
     def limit_until(self, process: AuthorProcess) -> float | None:
         """Return when the account's rate limit ends, or None when it is not limited (the limit expires)."""
-        authority = self._secret_authority or self._authority
+        authority = self._authority
         if authority is not None:
             return _account_safety.limited_until(*authority[:2])
         return cast(GeminiProcess, process).limited_until
@@ -1303,19 +1284,13 @@ class GeminiAdapter:
         self, factory: Callable[[Path, Callable[[int | None, str], None]], GeminiProcess]
     ) -> _gemini_runtime.Session | None:
         self._require_authority()
-        if self._secret_authority is not None:
-            return _gemini_runtime.open_secret_session(
-                *self._secret_authority,
-                factory,
-                lambda process: process.terminated(),
-                containment_proof=self._containment_proof,
-            )
         assert self._authority is not None
         return _gemini_runtime.open_session(
             *self._authority,
             factory,
             lambda process: process.terminated(),
             containment_proof=self._containment_proof,
+            secret_name=_names.getenv(_session_config.GEMINI_SECRET_ENV).strip(),
         )
 
     async def run_worker(self, **kwargs: Any) -> str:
@@ -1326,7 +1301,7 @@ class GeminiAdapter:
         def account(factory: Callable[[Path, Callable[[int | None, str], None]], GeminiProcess]) -> Any:
             session = self._open_worker_session(factory)
             if session is None:
-                authority = self._secret_authority or self._authority
+                authority = self._authority
                 assert authority is not None
                 if not _account_safety.admit(*authority[:2]):
                     raise GeminiUnavailable(_gemini_refusal.DISABLED_ALERT)

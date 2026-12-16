@@ -21,7 +21,6 @@ from flyte_agent_factory import (
     _gate_base,
     _gate_scope,
     _gates,
-    _gemini_target,
     _git,
     _meter,
     _names,
@@ -449,24 +448,15 @@ def _codex_deployed() -> bool:
     return bool(CODEX_TOKEN_SECRET)
 
 
-#: Gemini is deployed when the deploy gave the pod both the `[gemini]` account and its Kubernetes Secret
-#: (`_profile.Profile.deploy_env`): "<namespace>/<name>/<key>". Read per call, not at import, because the
-#: Gemini engine's authority and routing both ask and a pod's environment is complete before either does.
+#: Gemini is deployed when the deploy gave the pod the `[gemini]` account, and its slot's `gemini_login`
+#: secret name (`_profile.Profile.deploy_env`). Read per call, not at import, because the Gemini engine's
+#: authority and routing both ask and a pod's environment is complete before either does.
 GEMINI_ACCOUNT_ENV = "AGENT_FACTORY_GEMINI_ACCOUNT"
 GEMINI_SECRET_ENV = "AGENT_FACTORY_GEMINI_SECRET"
 
 
-def _gemini_secret_target() -> _gemini_target.Target | None:
-    """Return the deployed Gemini credential's Secret, or None when this pod was not given one."""
-    namespace, _, rest = _names.getenv(GEMINI_SECRET_ENV).strip().partition("/")
-    name, _, key = rest.partition("/")
-    if not _gemini_target.valid(namespace, name, key):
-        return None
-    return _gemini_target.Target("kubernetes", namespace, name, key)
-
-
 def _gemini_deployed() -> bool:
-    return bool(_names.getenv(GEMINI_ACCOUNT_ENV).strip()) and _gemini_secret_target() is not None
+    return bool(_names.getenv(GEMINI_ACCOUNT_ENV).strip())
 
 
 #: The opt-in authentication route (`[gemini] mode`); unset means the subscription login.

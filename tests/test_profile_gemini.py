@@ -10,25 +10,11 @@ def parse(suffix):
     return _profile.parse(_factory_base.PROFILE.text + "\n" + suffix)
 
 
-def test_gemini_target_and_legacy_reporting():
-    assert parse("").gemini_target is None
-    assert parse('[gemini]\naccount = "account-a"').gemini_target is None
-    profile = parse("""[gemini]
-account = "account-a"
-[gemini.credential]
-backend = "kubernetes"
-namespace = "agents"
-name = "gemini.login"
-key = "token.json"
-""")
+def test_gemini_account_has_no_credential_target():
+    assert parse("").gemini_account == ""
+    profile = parse('[gemini]\naccount = "account-a"')
     assert profile.gemini_account == "account-a"
-    assert (
-        profile.gemini_target.backend,
-        profile.gemini_target.namespace,
-        profile.gemini_target.name,
-        profile.gemini_target.key,
-    ) == ("kubernetes", "agents", "gemini.login", "token.json")
-    assert _profile.parse(profile.deployment_text()).gemini_target == profile.gemini_target
+    assert _profile.parse(profile.deployment_text()).gemini_account == "account-a"
     assert "gemini" in _profile.ENGINES
 
 
@@ -36,58 +22,64 @@ key = "token.json"
     "credential",
     [
         "",
-        'backend = "kubernetes"',
-        'backend = "other"\nnamespace = "agents"\nname = "login"\nkey = "token"',
-        'backend = "kubernetes"\nnamespace = "Bad"\nname = "login"\nkey = "token"',
-        'backend = "kubernetes"\nnamespace = "agents"\nname = "../login"\nkey = "token"',
-        'backend = "kubernetes"\nnamespace = "agents"\nname = "login"\nkey = ".."',
-        'backend = "kubernetes"\nnamespace = "agents"\nname = "login"\nkey = "state"',
-        'backend = "kubernetes"\nnamespace = "agents"\nname = "login"\nkey = "token"\nextra = 1',
+        'backend = "kubernetes"\nnamespace = "agents"\nname = "login"\nkey = "token"',
     ],
 )
-def test_gemini_rejects_incomplete_or_unsafe_target(credential):
-    with pytest.raises(_profile.ProfileError):
-        parse('[gemini]\naccount = "account-a"\n[gemini.credential]\n' + credential)
+def test_the_kubernetes_credential_table_is_ignored_with_a_warning_naming_the_fix(credential, capsys):
+    _profile._warned.clear()
+    profile = parse('[gemini]\naccount = "account-a"\n[gemini.credential]\n' + credential)
+    assert profile.gemini_account == "account-a"
+    err = capsys.readouterr().err
+    assert "[gemini.credential] is no longer used and is ignored: delete the table" in err
+    assert "gemini_login" in err and "factory-setup.gemini_bootstrap_login" in err
+    # What is deployed still parses, so a deployed profile that carries the table keeps loading.
+    assert _profile.parse(profile.deployment_text()).gemini_account == "account-a"
 
 
-def test_explicit_subscription_requires_target_and_roundtrips():
-    text = """[gemini]
-account = "account-a"
-mode = "subscription"
-[gemini.credential]
-backend = "kubernetes"
-namespace = "agents"
-name = "login"
-key = "token"
-"""
-    profile = parse(text)
+def test_explicit_subscription_needs_no_target_and_roundtrips():
+    profile = parse('[gemini]\naccount = "account-a"\nmode = "subscription"\n')
     assert profile.gemini_mode == "subscription"
     assert _profile.parse(profile.deployment_text()).gemini_mode == "subscription"
 
 
-_CREDENTIAL = (
-    '[gemini.credential]\nbackend = "kubernetes"\nnamespace = "agents"\nname = "login"\nkey = "token"'
+def _with_login(text, login="gemini_login_one"):
+    return text.replace("[[slots]]", f'[[slots]]\ngemini_login = "{login}"', 1)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "",
+        '[state]\nbackend = "git"\n',
+        '[state]\nbackend = "bucket"\nbucket = "s3://example/state"\n',
+        '[state]\nbackend = "volume"\nvolume = "/tmp/state"\nvolume_claim = "state"\n',
+    ],
+    ids=["default", "git", "bucket", "volume"],
 )
+def test_gemini_with_a_slot_login_is_accepted_on_every_state_backend(state):
+    text = _with_login(_factory_base.PROFILE.text) + '\n[gemini]\naccount = "account-a"\n' + state
+    profile = _profile.parse(text)
+    assert profile.gemini_account == "account-a"
+    env = profile.deploy_env(profile.slots[0])
+    assert env["AGENT_FACTORY_GEMINI_ACCOUNT"] == "account-a"
+    assert env["AGENT_FACTORY_GEMINI_SECRET"] == "gemini_login_one"
 
 
 def test_alternate_modes_deploy_only_when_explicit():
-    default = parse(f'[gemini]\naccount = "account-a"\n{_CREDENTIAL}')
+    default = parse('[gemini]\naccount = "account-a"')
     assert default.gemini_mode == "subscription"
     env = default.deploy_env(default.slots[0])
-    assert env["AGENT_FACTORY_GEMINI_SECRET"] == "agents/login/token"
     assert not {"AGENT_FACTORY_GEMINI_MODE", "AGENT_FACTORY_GEMINI_PROJECT"} & set(env)
 
-    api = parse(f'[gemini]\naccount = "account-a"\nmode = "api_key"\n{_CREDENTIAL}')
+    api = parse('[gemini]\naccount = "account-a"\nmode = "api_key"')
     env = api.deploy_env(api.slots[0])
     assert env["AGENT_FACTORY_GEMINI_MODE"] == "api_key"
-    assert env["AGENT_FACTORY_GEMINI_SECRET"] == "agents/login/token"
     assert "AGENT_FACTORY_GEMINI_PROJECT" not in env
     _profile.planner_ready(api)
     assert _profile.parse(api.deployment_text()).gemini_mode == "api_key"
 
     adc = parse(
-        f'[gemini]\naccount = "account-a"\nmode = "adc"\nproject = "example-project"\n'
-        f'location = "us-central1"\n{_CREDENTIAL}'
+        '[gemini]\naccount = "account-a"\nmode = "adc"\nproject = "example-project"\nlocation = "us-central1"'
     )
     env = adc.deploy_env(adc.slots[0])
     assert (env["AGENT_FACTORY_GEMINI_MODE"], env["AGENT_FACTORY_GEMINI_PROJECT"]) == (
@@ -107,15 +99,11 @@ def test_alternate_modes_deploy_only_when_explicit():
 @pytest.mark.parametrize(
     "extra",
     [
-        'mode = "subscription"',
-        'mode = "api_key"',
         'mode = "adc"',
         'mode = "unknown"',
         "mode = 1",
-        # adc still needs the Secret: it is the account's lease authority.
-        'mode = "adc"\nproject = "example-project"\nlocation = "us-central1"',
-        'mode = "adc"\nproject = "Bad_Project"\nlocation = "us-central1"\n' + _CREDENTIAL,
-        'mode = "api_key"\nproject = "example-project"\n' + _CREDENTIAL,
+        'mode = "adc"\nproject = "Bad_Project"\nlocation = "us-central1"',
+        'mode = "api_key"\nproject = "example-project"',
         'mode = "subscription"\nproject = "example-project"',
         'api_key = "secret-value"',
     ],
@@ -157,7 +145,7 @@ def test_slot_mounts_gemini_login():
     assert "('gemini_login_one', 'AGENT_FACTORY_GEMINI_LOGIN')" in result.stdout
 
 
-_ACCOUNT = '[gemini]\naccount = "account-a"\n' + _CREDENTIAL
+_ACCOUNT = '[gemini]\naccount = "account-a"\n'
 
 
 def _slot_policy(key):
@@ -188,12 +176,12 @@ def test_a_gemini_pin_on_any_role_needs_the_gemini_table(key, make):
     folded = "COORDINATOR_ENGINE" if key == "AUTHOR_ENGINE" else key  # the alias is folded into its name
     with pytest.raises(_profile.ProfileError, match=rf"{folded} pins gemini.*\[gemini\]"):
         _profile.parse(text)
-    assert _profile.parse(text + "\n" + _ACCOUNT).gemini_target is not None
+    assert _profile.parse(text + "\n" + _ACCOUNT).gemini_account == "account-a"
 
 
 def test_a_non_pin_engine_key_does_not_need_the_gemini_table():
     text = _factory_base.PROFILE.text.replace("[policy]\n", '[policy]\nQA_DIFFERENT_ENGINE = "false"\n', 1)
-    assert _profile.parse(text).gemini_target is None
+    assert _profile.parse(text).gemini_account == ""
 
 
 @pytest.mark.parametrize("key", ["COORDINATOR_ENGINE", "AUTHOR_ENGINE"])

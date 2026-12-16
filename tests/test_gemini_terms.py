@@ -29,12 +29,7 @@ AUDITED = sorted(
         *(
             SRC / f"{name}.py"
             for name in (
-                "_secret_account_lease",
                 "_account_lease",
-                "_secret_credentials",
-                "_secret_recovery",
-                "_secret_holder_pod",
-                "_secret_operation_journal",
                 "_account_safety",
             )
         ),
@@ -55,12 +50,10 @@ NETWORK_MODULES = (
     "googleapiclient",
     "grpc",
     "ssl",
+    # The login is a Flyte secret and the lease is in the state store: no cluster API.
+    "kubernetes",
 )
-#: Whitelist 1, imports: module -> why it is not a path for the token to reach Google.
-ALLOWED_NETWORK_IMPORTS = {
-    "kubernetes": "the Kubernetes client talks to the cluster API, which is where the lease Secret lives",
-}
-#: Whitelist 2, host literals: module -> (the hosts it may name, why it is not a call). Add an entry only for
+#: Whitelist, host literals: module -> (the hosts it may name, why it is not a call). Add an entry only for
 #: code that parses or recognises the URL `agy` prints, never one that fetches it.
 ALLOWED_HOST_LITERALS: dict[str, tuple[tuple[str, ...], str]] = {
     "_gemini_login.py": (
@@ -92,7 +85,7 @@ def test_audit_covers_the_token_modules():
     assert {
         "_gemini.py",
         "_gemini_credentials.py",
-        "_secret_account_lease.py",
+        "_account_lease.py",
         "check_gemini_token.py",
     } <= names
     assert len(AUDITED) >= 15
@@ -101,9 +94,6 @@ def test_audit_covers_the_token_modules():
 @pytest.mark.parametrize("path", AUDITED, ids=lambda p: p.name)
 def test_no_network_client_is_imported(path):
     for name in _imports(_tree(path)):
-        top = name.split(".")[0]
-        if top in ALLOWED_NETWORK_IMPORTS:
-            continue
         for banned in NETWORK_MODULES:
             assert not (name == banned or name.startswith(banned + ".")), f"{path.name} imports {name}"
 
@@ -121,9 +111,7 @@ def test_no_google_endpoint_literal(path):
 
 def test_whitelists_are_used_and_explained():
     # A stale whitelist entry silently widens the scan.
-    importers = {p.name for p in AUDITED if any(i.split(".")[0] == "kubernetes" for i in _imports(_tree(p)))}
-    assert importers, "the kubernetes whitelist entry is unused"
-    assert all(ALLOWED_NETWORK_IMPORTS.values()) and all(why for _, why in ALLOWED_HOST_LITERALS.values())
+    assert all(why for _, why in ALLOWED_HOST_LITERALS.values())
     assert set(ALLOWED_HOST_LITERALS) <= {p.name for p in AUDITED}
     by_name = {p.name: p for p in AUDITED}
     for name, (hosts, _) in ALLOWED_HOST_LITERALS.items():
@@ -278,13 +266,10 @@ def test_every_listed_pin_accepts_gemini_in_a_profile(key):
 
     text = _factory_base.PROFILE.text.replace("[policy]\n", f'[policy]\n{key} = "gemini"\n', 1)
     assert f'{key} = "gemini"' in text
-    # A Gemini pin needs the account and its credential (C24): without them the parse refuses it.
+    # A Gemini pin needs the account (C24): without them the parse refuses it.
     with pytest.raises(_profile.ProfileError, match="gemini"):
         _profile.parse(text)
-    text += (
-        '\n[gemini]\naccount = "account-a"\n[gemini.credential]\nbackend = "kubernetes"\n'
-        'namespace = "agents"\nname = "gemini.login"\nkey = "token.json"\n'
-    )
+    text += '\n[gemini]\naccount = "account-a"\n'
     _profile.parse(text)
     with pytest.raises(_profile.ProfileError):
         _profile.parse(text.replace('"gemini"', '"gemin"', 1))

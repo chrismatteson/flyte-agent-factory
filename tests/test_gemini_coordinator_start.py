@@ -1,9 +1,8 @@
 """`agent.project` on a Gemini coordinator, through the real `GeminiAdapter` start.
 
-The account lease and credential are the fake Kubernetes Secret of tests/test_gemini_secret_adapter.py and
-the engine is an `agy` executable on disk; only the cloud edges of `project` (tests/test_codex_author.py's
-fixture) are replaced. Nothing here reaches a network: the one boundary not run is the real Kubernetes API,
-which `FakeAPI` stands in for.
+The account lease is in an in-memory state store and the credential is a function returning bytes; the engine
+is an `agy` executable on disk; only the cloud edges of `project` (tests/test_codex_author.py's fixture) are
+replaced. Nothing here reaches a network.
 """
 
 from __future__ import annotations
@@ -19,21 +18,23 @@ import flyte.errors
 import pytest
 
 from flyte_agent_factory import (
+    _account_lease,
+    _account_safety,
     _engine,
     _gemini,
     _gemini_coordinator,
     _gemini_runtime,
     _gemini_turns,
     _session_config,
+    _state_bucket,
     _supervise,
     _unprivileged,
     agent,
 )
-from flyte_agent_factory._secret_account_lease import LeaseError
 from tests.test_codex_author import project as project
-from tests.test_gemini_secret_adapter import QUEUED, start
-from tests.test_gemini_secret_adapter import setup_adapter as setup_adapter
-from tests.test_secret_operation_journal import stores as stores
+from tests.test_gemini_runtime import lease_held
+
+LeaseError = _account_lease.LeaseError
 
 AGY_OK = (
     "#!/usr/bin/env python3\n"
@@ -54,19 +55,49 @@ AGY_FAILS = (
 )
 
 
+def QUEUED(text, timeout):
+    """Queue the owner alert; the unqueued case is test_startup_refusal_without_queued_alert_fails_closed."""
+    return "alert-id"
+
+
+async def start(adapter):
+    return await adapter.start(
+        candidates=[], timeline=None, model="", effort="", grant_env={}, stop=asyncio.Event()
+    )
+
+
+@pytest.fixture
+def setup_adapter(tmp_path, monkeypatch):
+    """The adapter's authority (store, account, read and write login) and a fake `agy` that refreshes it."""
+    monkeypatch.setattr(_session_config, "STATE_ROOT", tmp_path / "state")
+    cli = tmp_path / "agy"
+    cli.write_text(AGY_OK)
+    cli.chmod(0o755)
+    original = _gemini.GeminiProcess
+
+    def factory(**kwargs):
+        kwargs["command"] = str(cli)
+        return original(**kwargs)
+
+    monkeypatch.setattr(_gemini, "GeminiProcess", factory)
+    store = _state_bucket.BucketStore(_state_bucket.open_adapter("memory://"))
+    authority = (store, _account_safety.account_id("account-a"), lambda: b"login", lambda value: None)
+    return store, authority
+
+
 @pytest.fixture
 def gemini(project, setup_adapter, monkeypatch, tmp_path):
     """A Gemini-only slot: `project` pinned to Gemini, the real adapter on a fake lease, and a fake `agy`."""
-    _, machine, authority = setup_adapter
+    store, authority = setup_adapter
     monkeypatch.setitem(
         _engine.ADAPTERS,
         "gemini",
         _gemini.GeminiAdapter(
-            secret_authority=authority, containment_proof=lambda process: True, notify_owner=QUEUED
+            authority=authority, containment_proof=lambda process: True, notify_owner=QUEUED
         ),
     )
     monkeypatch.setenv("AGENT_FACTORY_GEMINI_ACCOUNT", "account-a")
-    monkeypatch.setenv("AGENT_FACTORY_GEMINI_SECRET", "agents/gemini-login/token")
+    monkeypatch.setenv("AGENT_FACTORY_GEMINI_SECRET", "gemini_login_one")
     monkeypatch.setenv("AGENT_FACTORY_COORDINATOR_ENGINE", "gemini")
     monkeypatch.setenv("AGENT_FACTORY_ENGINE_FALLBACK", "never")
     monkeypatch.chdir(project.workspace)
@@ -78,7 +109,7 @@ def gemini(project, setup_adapter, monkeypatch, tmp_path):
             monkeypatch.setattr(_supervise, "_pump", pump)
 
     project.run_with = run_with
-    project.machine = machine
+    project.store = store
     project.authority = authority
     return project
 
@@ -114,7 +145,7 @@ async def test_project_runs_the_first_agy_turn_and_reads_its_stream_json_result(
     assert seen["conversation"] == "c-1"
     assert "stopped on request" in result
     # The lease was taken for the turn and given back when the project stopped.
-    assert gemini.machine.read().state == "free"
+    assert not lease_held(gemini.store, _account_safety.account_id("account-a"))
 
 
 async def test_an_idle_gemini_session_is_not_a_clean_exit(gemini):
@@ -247,10 +278,10 @@ def test_exit_error_names_each_engine():
 
 async def test_a_gemini_exit_goes_through_the_coordinator_process(setup_adapter, tmp_path):
     """`CoordinatorProcess` delegates `tail` and `wait_for_exit`, which are what the supervisor reads."""
-    _, _, authority = setup_adapter
+    _, authority = setup_adapter
     (tmp_path / "agy").write_text(AGY_FAILS)
     adapter = _gemini.GeminiAdapter(
-        secret_authority=authority, containment_proof=lambda process: True, notify_owner=QUEUED
+        authority=authority, containment_proof=lambda process: True, notify_owner=QUEUED
     )
     proc = _engine.CoordinatorProcess(await start(adapter), adapter)
     assert await proc.submit("go")
@@ -262,22 +293,42 @@ async def test_a_gemini_exit_goes_through_the_coordinator_process(setup_adapter,
 # --- the account is held by another project: the start is refused, not a crash ------------------------
 
 
-async def test_a_busy_account_is_a_lease_error_the_start_loop_turns_into_a_refusal(setup_adapter):
-    _, _, authority = setup_adapter
+async def test_a_busy_account_is_a_refusal_the_start_loop_waits_on(setup_adapter):
+    _, authority = setup_adapter
     adapter = _gemini.GeminiAdapter(
-        secret_authority=authority, containment_proof=lambda process: True, notify_owner=QUEUED
+        authority=authority, containment_proof=lambda process: True, notify_owner=QUEUED
     )
     first = await start(adapter)
     rows: list[tuple[str, str]] = []
     timeline: Any = SimpleNamespace(row=lambda icon, text: rows.append((icon, text)))
-    with pytest.raises(LeaseError, match="Account is not free") as busy:
+    with pytest.raises(_gemini.GeminiAccountBusy, match="in use by another live run") as busy:
         await start(adapter)
+    # The refusal names what an operator must confirm to reset the lease.
+    authority = adapter._authority
+    assert authority is not None
+    held = _account_lease.read_gemini(*authority[:2])
+    assert held.holder and f"holder {held.holder}, generation {held.generation}, expires " in str(busy.value)
     refusal = _gemini_coordinator.classify_refusal(busy.value, "gemini", timeline)
     assert refusal is not None and refusal.outcome == _gemini_runtime.Outcome.ACCOUNT_BUSY
     assert rows == []  # a busy account is a wait, not a warning
     # Only a Gemini coordinator's start is read this way; anything else is not this refusal.
     assert _gemini_coordinator.classify_refusal(busy.value, "claude", timeline) is None
     await adapter.stop(first)
+
+
+async def test_a_malformed_lease_is_a_refusal_not_a_crash(setup_adapter):
+    store, authority = setup_adapter
+    store.write({_account_lease._gemini_key(authority[1]): b"not json"}, "corrupt the lease")
+    adapter = _gemini.GeminiAdapter(
+        authority=authority, containment_proof=lambda process: True, notify_owner=QUEUED
+    )
+    with pytest.raises(LeaseError) as bad:
+        await start(adapter)
+    rows: list[tuple[str, str]] = []
+    timeline: Any = SimpleNamespace(row=lambda icon, text: rows.append((icon, text)))
+    refusal = _gemini_coordinator.classify_refusal(bad.value, "gemini", timeline)
+    assert refusal is not None and refusal.outcome == _gemini_runtime.Outcome.LEASE_LOST
+    assert rows
 
 
 @pytest.mark.parametrize("fallback", [None, "allow"])
@@ -294,7 +345,7 @@ async def test_a_busy_account_is_a_wait_not_a_failure_and_the_start_goes_on_once
 
     monkeypatch.setattr(_author, "_GEMINI_BUSY_POLL_S", 0.05)
     holder = _gemini.GeminiAdapter(
-        secret_authority=gemini.authority, containment_proof=lambda process: True, notify_owner=QUEUED
+        authority=gemini.authority, containment_proof=lambda process: True, notify_owner=QUEUED
     )
     first = await start(holder)
 

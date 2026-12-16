@@ -5,10 +5,13 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
 
+import flyte.remote
 import pytest
 from flyte import remote
 
 from flyte_agent_factory import _admission, _factory, _github, _issues
+
+_real_launch_on_slot = _factory.launch_on_slot
 
 
 def no_run(_name: str) -> Any:
@@ -127,6 +130,41 @@ def runtime(monkeypatch):
     facts = _planner.Facts(items=(item,), capacity=(_planner.Capacity("claude", "login", slot="slot"),))
     rows = [{"node_id": "I1", "repo": "team/repo", "number": 1, "item_id": "card", "status": "Ready"}]
     return runtime, git, board, facts, rows, submitted, run
+
+
+@pytest.fixture
+def gemini_slot(monkeypatch):
+    """The factory profile with a Gemini login configured on its slot but no login stored."""
+    from flyte_agent_factory import _factory_base, _profile, _state_bucket, _state_store
+
+    text = _factory_base.PROFILE.text.replace("[[slots]]", '[[slots]]\ngemini_login = "gemini_login_one"', 1)
+    profile = _profile.parse(text + '\n[gemini]\naccount = "account-a"\n')
+    monkeypatch.setattr(_factory_base, "PROFILE", profile)
+    store = _state_bucket.BucketStore(_state_bucket.open_adapter("memory://"))
+    monkeypatch.setattr(_state_store, "current", lambda **kwargs: store)
+    return profile.slots[0].task
+
+
+@pytest.mark.parametrize(("engine", "refused"), [("gemini", True), ("claude", False)])
+def test_a_planner_launch_is_checked_for_the_login_of_the_engine_it_was_admitted_for(
+    runtime, monkeypatch, gemini_slot, engine, refused
+):
+    from flyte_agent_factory import _planner
+
+    module, git, board, facts, rows, submitted, run = runtime
+    # The real launch, so its login check runs; what would start the run is stood in for.
+    monkeypatch.setattr(_factory, "launch_on_slot", _real_launch_on_slot)
+    monkeypatch.setattr(flyte.remote.Task, "get", lambda *args, **kwargs: object())
+    monkeypatch.setattr(_factory, "run_project", lambda *args, **kwargs: run)
+    monkeypatch.setattr(_factory, "operated_live", lambda: [])
+    facts = replace(
+        facts, author_engine=engine, capacity=(_planner.Capacity(engine, "login", slot=gemini_slot),)
+    )
+    if refused:
+        with pytest.raises(ValueError, match="Gemini login missing"):
+            module.execute(None, git, "team/direction", "base", board, rows, facts)
+    else:
+        assert module.execute(None, git, "team/direction", "base", board, rows, facts)
 
 
 def test_board_failure_retains_intent_and_never_relaunches(runtime, monkeypatch):

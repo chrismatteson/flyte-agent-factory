@@ -203,7 +203,7 @@ def _engine_meters(
         meters["codex"] = cached.get(codex) or next(
             (m for m in reports.get(binding.task, []) if m.account == codex), None
         )
-    if _factory_base.PROFILE.gemini_account and _factory_base.PROFILE.gemini_target:
+    if _factory_base.PROFILE.gemini_account:
         # No official quota window exists: None until a 429 is noted (`_router.GEMINI_NO_QUOTA_NOTE`).
         meters["gemini"] = cached.get("gemini")
     return meters

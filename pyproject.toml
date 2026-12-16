@@ -121,7 +121,7 @@ python_version = "3.12"
 strict = true
 explicit_package_bases = true
 warn_unreachable = true
-mypy_path = "src:src/flyte_agent_factory/_assets/browser:scripts"  # the second and third: personal.py and provision_gemini_secret.py import siblings
+mypy_path = "src:src/flyte_agent_factory/_assets/browser:scripts"  # the second and third: personal.py imports siblings
 exclude = ['^(?!(.*/)?tests/)(.*/)?(test_[^/]*|[^/]*_test)\.py$', '^tests/fixtures/']
 
 [[tool.mypy.overrides]]
