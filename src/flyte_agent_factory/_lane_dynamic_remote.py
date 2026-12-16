@@ -17,6 +17,9 @@ from urllib.parse import urlsplit
 
 from flyte_agent_factory._lane_remote import Claims, FlyteBackend
 
+#: Hex characters of a lane task's version: 128 bits, within the 63 Flyte allows a task version.
+VERSION_CHARS = 32
+
 
 class BindingMismatch(RuntimeError):
     """A remote run or its configuration differs from its durable binding."""
@@ -109,7 +112,8 @@ class LaneBinding:
         ).capture_definition()
 
     def compute_version(self, name: str) -> str:
-        return hashlib.sha256(self.serialize(name).encode()).hexdigest()
+        # Flyte refuses a task version over 63 characters (`action.task.id.version`); a full SHA-256 is 64.
+        return hashlib.sha256(self.serialize(name).encode()).hexdigest()[:VERSION_CHARS]
 
 
 def _check_namespace(binding: LaneBinding) -> None:
@@ -255,12 +259,17 @@ class DynamicLaneBackend(FlyteBackend):
             if await self.claims.read(name) != self.binding.serialize(name):
                 raise BindingMismatch("run does not have the expected submission claim")
             return
+        # The lane is a raw container: its inputs carry the tree, so no code bundle. The SDK's default
+        # (`loaded_modules`) bundles this process's modules found under the init's `root_dir`, the cwd: a
+        # workspace project's folder, which holds none of the engine's, so it failed with "No files found to
+        # bundle" (#190). `none` needs the explicit version, which identifies the binding.
         await flyte.with_runcontext(
             mode="remote",
             project=self.binding.project,
             domain=self.binding.domain,
             name=name,
             version=self.binding.compute_version(name),
+            copy_style="none",
         ).run.aio(
             task,
             tree=File.from_existing_remote(self.binding.tree_uri),

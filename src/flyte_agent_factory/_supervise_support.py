@@ -937,8 +937,10 @@ async def _escalate_harness_fault(proc: ClaudeProcess, timeline: _timeline._Time
     timeline.row("🚨", f"harness fault in the pre-review checks; holding review: {faults[:300]}")
     timeline.activity("harness fault (the factory's) -- needs the operator; resume with /review-again")
     await proc.submit(
-        "The pre-review checks hit a fault in the factory, not in your work: they could not compute what "
-        "your project changed. This is not your failure; do not change your history or your code for it. "
+        # Only the fault says what failed: it is not always the project's changes (#190: the remote test
+        # lanes could not submit a child), so the message names no cause of its own.
+        "The pre-review checks hit a fault in the factory, not in your work: the fault below says what "
+        "failed. This is not your failure; do not change your history or your code for it. "
         + _tell_human_first("the factory has a fault that blocks the pre-review checks")
         + ' `ask-human "<the fault below>"` and wait. The operator has to fix the factory and resume with '
         f"`/review-again`.\n\nThe fault:\n\n{faults}",

@@ -66,6 +66,12 @@ class RemoteAPI:
         action.task.CopyFrom(entry["request"].task_spec)
         return run_service_pb2.GetRunDetailsResponse(details=run_definition_pb2.RunDetails(action=action))
 
+    async def get_action_details(self, request):
+        # The root action's own details, which the lookup reads for the error a run's details may omit.
+        request = run_service_pb2.GetRunDetailsRequest(run_id=request.action_id.run)
+        response = await self.get_run_details(request)
+        return run_service_pb2.GetActionDetailsResponse(details=response.details.action)
+
     async def get_action_data(self, request):
         entry = self.runs[request.action_id.run.name]
         return dataproxy_service_pb2.GetActionDataResponse(
