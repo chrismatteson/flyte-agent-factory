@@ -1436,7 +1436,9 @@ _LOGIN_EXPIRED_HELP = (
 )
 
 
-def _assert_logged_in(proc: ClaudeProcess | StreamClaudeProcess) -> None:
+def _assert_logged_in(
+    proc: ClaudeProcess | StreamClaudeProcess | CodexAuthor | _gemini.GeminiProcess,
+) -> None:
     """Fail the run if Claude Code says the credential has expired.
 
     An expired credential does not crash Claude Code. The TUI answers the first

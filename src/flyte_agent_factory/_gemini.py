@@ -281,6 +281,10 @@ class _OutputLimitExceeded(ValueError):
 class GeminiProcess:
     """Run one agy headless process per turn, retaining its explicit conversation ID."""
 
+    # The supervisor reads this on every pump tick (`_author._assert_logged_in`). A rejected or expired Gemini
+    # login is not a flag here: it ends the turn as `auth_failure` and the refusal path stops the run.
+    login_expired = False
+
     def __init__(
         self,
         *,
@@ -315,6 +319,11 @@ class GeminiProcess:
         self.turn_records: list[dict[str, Any]] = []
         self._on_turn = on_turn
         self._submitted_since_limit = False
+        #: What the supervisor's idle and limit checks read; see `last_output`. `output_count` only grows, by
+        #: the characters of each answer, and `last_submission` is (text, `time.monotonic()`, `output_count`).
+        self.output_count = 0
+        self.last_submission: tuple[str, float, int] | None = None
+        self._last_output: float | None = None
         self._reported: set[tuple[int | None, str]] = set()
         self._returncode: int | None = None
         self._wait_result = 0
@@ -362,6 +371,16 @@ class GeminiProcess:
     def returncode(self) -> int | None:
         """Return a failed turn's exit code, or None while running or idle."""
         return self._returncode
+
+    @property
+    def last_output(self) -> float | None:
+        """`time.monotonic()` of the session's last sign of work: now while a turn runs.
+
+        agy writes nothing until it answers, so a running turn is the only liveness there is. A hung one
+        is bounded by `--print-timeout`, and the pump's `BUSY_CEILING_S` stops quiet-but-running holding
+        off nudges forever.
+        """
+        return time.monotonic() if self.running else self._last_output
 
     @property
     def running(self) -> bool:
@@ -580,6 +599,7 @@ class GeminiProcess:
                         proc.kill()
                 await proc.wait()
         self._submitted_since_limit = True
+        self.last_submission = (self._queued[0], time.monotonic(), self.output_count)
         self._turn = asyncio.create_task(self._read_turn(self._proc))
 
     async def _drain(self, finished: asyncio.Task[None] | None = None) -> None:
@@ -671,8 +691,10 @@ class GeminiProcess:
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(proc.wait(), 1)
             self.failure_reason = "output limit exceeded"
+            self._last_output = time.monotonic()
             self._returncode = self._wait_result = 1
             return
+        self._last_output = time.monotonic()
         agy_status = self._agy_status(proc)
         docs, stray = _parse_stdout(stdout)
         result = next((r for doc in reversed(docs) if (r := _result_of(doc)) is not None), None)
@@ -738,6 +760,10 @@ class GeminiProcess:
             response = result.get("response")
             if isinstance(response, str):
                 self.last_message = response
+                # Only an answer is growth. A refusal's diagnostics are not: the limit episode ends when
+                # output grows after a resume, and a refused resume would read as running again.
+                if not failed:
+                    self.output_count += max(len(response), 1)
         # A failed turn with no result event still gets its row: the requested model and agy's exit status.
         result_or_exit = (
             result if isinstance(result, dict) else {"status": f"no result, agy exit {agy_status}"}

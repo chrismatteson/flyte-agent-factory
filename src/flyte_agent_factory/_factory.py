@@ -473,6 +473,19 @@ def _dispatch_pending(queue: str, waiting: list[_queue.Entry], exclude_run: str)
                 _factory_policy.word_gemini_busy(_factory_base.PROFILE.gemini_account),
             )
             continue
+        # `launch_on_slot` refuses a Gemini launch on a slot with no stored login, so only those qualify.
+        # Asked after `account_busy`, whose reason clears itself; a launch with no Gemini pin keeps all.
+        launch_engine = _factory_policy.pick_launch_engine(request)
+        free = [
+            s
+            for s in free
+            if not _gemini_secret.launch_refusal(
+                _factory_base.PROFILE, request.policy or {}, task=s, engine=launch_engine
+            )
+        ]
+        if not free:
+            waits.hold(entry, i, admission, "no_gemini_slot", "no free slot with a stored Gemini login")
+            continue
         loop_issue = _loop_issue(request)
         if loop_issue:
             free = [s for s in free if _factory_meters._loop_slot_budget(s, demand=demand).action == "run"]

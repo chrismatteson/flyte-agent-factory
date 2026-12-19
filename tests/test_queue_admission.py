@@ -10,7 +10,7 @@ import pytest
 from obstore.exceptions import GenericError
 
 from flyte_agent_factory import _factory as factory
-from flyte_agent_factory import _factory_base, _planner, _queue, _state_store
+from flyte_agent_factory import _factory_base, _gemini_secret, _planner, _queue, _state_store
 from tests.test_factory import projects
 
 ENGINE = "git@example.org:team/engine.git"
@@ -498,6 +498,94 @@ def test_a_launch_with_no_codex_slot_says_so_and_does_not_hold_low_work(flyte_wo
     enqueue(flyte_world, "garden", 2.0, "low")
     assert projects(flyte_world, factory.dispatch()) == ["garden"]
     assert rows()["stuck"]["wait"] == {"code": "no_codex_slot"}
+
+
+GEMINI_PIN = {"AGENT_FACTORY_COORDINATOR_ENGINE": "gemini"}
+
+
+def gemini_slots(monkeypatch, logins, mode="subscription"):
+    """Configure Gemini; `logins` are the slots' `gemini_login` names, "" for a slot that names none."""
+    profile = _factory_base.PROFILE
+    slots = tuple(
+        dataclasses.replace(s, gemini_login=login) for s, login in zip(profile.slots, logins, strict=True)
+    )
+    monkeypatch.setattr(
+        _factory_base,
+        "PROFILE",
+        dataclasses.replace(profile, slots=slots, gemini_account="account-a", gemini_mode=mode),
+    )
+
+
+def store_login(name):
+    _gemini_secret.mark_stored(_state_store.current(), name, "test")
+
+
+def test_a_gemini_launch_waits_when_the_only_slot_with_a_login_is_busy(flyte_world, monkeypatch):
+    """The free slot names no login: the launch waits instead of starting there and failing."""
+    gemini_slots(monkeypatch, ["gemini_login_a", ""])
+    store_login("gemini_login_a")
+    occupy_slot(flyte_world, 0)
+    enqueue(flyte_world, "pinned", 1.0, policy=GEMINI_PIN)
+    assert projects(flyte_world, factory.dispatch()) == []
+    assert [e.name for e in _queue.pending(flyte_world.queue)] == ["pinned"]
+    assert rows()["pinned"]["wait"] == {"code": "no_gemini_slot"}
+    assert "stored Gemini login" in rows()["pinned"]["wait_reason"]
+
+
+def test_a_gemini_launch_skips_a_free_slot_whose_login_was_never_stored(flyte_world, monkeypatch):
+    gemini_slots(monkeypatch, ["gemini_login_a", "gemini_login_b"])
+    store_login("gemini_login_a")
+    occupy_slot(flyte_world, 0)
+    enqueue(flyte_world, "pinned", 1.0, policy=GEMINI_PIN)
+    assert projects(flyte_world, factory.dispatch()) == []
+    assert rows()["pinned"]["wait"] == {"code": "no_gemini_slot"}
+
+
+def test_a_waiting_gemini_launch_starts_on_the_slot_with_the_login_once_it_frees(flyte_world, monkeypatch):
+    gemini_slots(monkeypatch, ["gemini_login_a", ""])
+    store_login("gemini_login_a")
+    occupy_slot(flyte_world, 0)
+    enqueue(flyte_world, "pinned", 1.0, policy=GEMINI_PIN)
+    assert projects(flyte_world, factory.dispatch()) == []
+    flyte_world.runs["repo-run"].phase = "SUCCEEDED"
+    [run] = factory.dispatch()
+    assert flyte_world.runs[run].task == _factory_base.SLOTS[0]
+
+
+def test_a_role_only_gemini_pin_waits_for_a_slot_with_a_login_too(flyte_world, monkeypatch):
+    gemini_slots(monkeypatch, ["gemini_login_a", ""])
+    store_login("gemini_login_a")
+    occupy_slot(flyte_world, 0)
+    enqueue(flyte_world, "pinned", 1.0, policy={"AGENT_FACTORY_DELEGATE_ENGINE": "gemini"})
+    assert projects(flyte_world, factory.dispatch()) == []
+    assert rows()["pinned"]["wait"] == {"code": "no_gemini_slot"}
+
+
+def test_an_unpinned_launch_still_starts_on_a_slot_without_a_gemini_login(flyte_world, monkeypatch):
+    gemini_slots(monkeypatch, ["gemini_login_a", ""])
+    store_login("gemini_login_a")
+    occupy_slot(flyte_world, 0)
+    enqueue(flyte_world, "plain", 1.0)
+    [run] = factory.dispatch()
+    assert flyte_world.runs[run].task == _factory_base.SLOTS[1]
+
+
+def test_an_api_key_gemini_launch_waits_for_the_slot_holding_the_key(flyte_world, monkeypatch):
+    """api_key mode keeps its key in the slot's `gemini_login`; `launch_refusal` refuses a slot lacking it."""
+    gemini_slots(monkeypatch, ["gemini_login_a", ""], mode="api_key")
+    store_login("gemini_login_a")
+    occupy_slot(flyte_world, 0)
+    enqueue(flyte_world, "pinned", 1.0, policy=GEMINI_PIN)
+    assert projects(flyte_world, factory.dispatch()) == []
+    assert rows()["pinned"]["wait"] == {"code": "no_gemini_slot"}
+
+
+def test_a_gemini_launch_in_adc_mode_takes_any_free_slot(flyte_world, monkeypatch):
+    gemini_slots(monkeypatch, ["", ""], mode="adc")
+    occupy_slot(flyte_world, 0)
+    enqueue(flyte_world, "pinned", 1.0, policy=GEMINI_PIN)
+    [run] = factory.dispatch()
+    assert flyte_world.runs[run].task == _factory_base.SLOTS[1]
 
 
 def test_a_loop_launch_out_of_budget_says_so_and_does_not_hold_low_work(flyte_world, monkeypatch):

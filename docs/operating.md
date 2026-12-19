@@ -51,6 +51,7 @@ either.
 | `no_token` | it pins an engine whose login is not deployed | | dispatcher |
 | `account_busy` | it pins Gemini and a live run holds the one Gemini account | | both |
 | `no_codex_slot` | it pins Codex and no free slot holds a Codex login | | dispatcher |
+| `no_gemini_slot` | it pins Gemini and no free slot holds a stored Gemini login | | dispatcher |
 | `loop_budget` | a loop launch whose slot budget says wait | | dispatcher |
 | `no_capacity` | no slot it may use has headroom (a usage reserve or meter) | | both |
 | `slot_contention` | another launch took its slot first; it retries | | dispatcher |
