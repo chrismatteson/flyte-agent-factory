@@ -141,7 +141,11 @@ async def test_a_refused_gemini_turn_is_not_growth(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_the_pump_runs_a_gemini_session_to_checks_and_review(repo, tmp_path, monkeypatch):  # noqa: F811
+async def test_the_pump_runs_a_gemini_session_to_checks_and_review(
+    repo,  # noqa: F811 -- `repo` is the imported pytest fixture
+    tmp_path,
+    monkeypatch,
+):
     """The real pump on a real `GeminiProcess` (only `agy` is faked): a tick, DONE, the checks, QA review."""
     _commit_criteria(repo)
     monkeypatch.setattr(_usage, "_author_engine", "gemini")
