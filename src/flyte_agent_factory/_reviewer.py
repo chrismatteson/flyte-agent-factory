@@ -15,6 +15,7 @@ from flyte.io import Dir
 from flyte_agent_factory import (
     _policy,
     _roles,
+    _seal_pod_spec,
     _seal_role,
     _session_config,
     _timeline,
@@ -221,12 +222,21 @@ async def _call_reviewer_raw(action: str = _roles.SUBAGENT_ACTION, **kwargs: Any
     `_one_judge` retries and, if every reviewer misses, turns into ReviewUnavailable.
     """
     bound = flyte.Timeout(max_queued_time=_REVIEWER_QUEUE_BOUND)
+    # A sealed call's harness hosts the relay its role pod dials; the pod label is what the policy admits.
+    relay: dict[str, Any] = {
+        "pod_template": _seal_pod_spec.build_relay_template(
+            _seal_pod_spec.build_shape_from_profile(_session_config._PROFILE)
+        )
+    }
+    sealed = relay if kwargs.get("seal") else {}
     with _union_identity.denied("submitting a reviewer"):
         try:
-            spot = subagent_task.override(short_name=action, interruptible=True, timeout=bound)
+            spot = subagent_task.override(short_name=action, interruptible=True, timeout=bound, **sealed)
             return await spot.aio(**kwargs)  # type: ignore[no-any-return]  # Flyte's `.aio` is untyped
         except flyte.errors.MaxQueuedTimeExceededError:
-            on_demand = subagent_task.override(short_name=action, interruptible=False, timeout=bound)
+            on_demand = subagent_task.override(
+                short_name=action, interruptible=False, timeout=bound, **sealed
+            )
             return await on_demand.aio(**kwargs)  # type: ignore[no-any-return]  # as above
 
 

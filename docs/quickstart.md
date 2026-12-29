@@ -569,6 +569,13 @@ PYTHONPATH=src uv run python ops/deploy_factory.py
 The Flyte API on OSS has no authorization, so keep it on a private network, and **the factory MCP app (`[mcp] auth =
 "proxy"`) must sit behind an authenticating (OAuth) proxy, never exposed on its own.**
 
+### Sealed runs (optional)
+
+Skip this unless you run sealed benchmark projects. Apply the NetworkPolicy (`uv run python ops/seal_netpol.py --profile
+<name> | kubectl apply -f -`), set the `[seal]` keys of your cluster in the profile, and run
+`env -u PYTHONPATH .venv/bin/python ops/probes/seal_pod.py` from a slot. A sealed project is refused until the probe
+says `enforced`; see `docs/sealed-runs.md` and `docs/k8s-native-seal-cluster.md`.
+
 ## 6. Launch and confirm
 
 Tell the operator the name, outcome and acceptance criteria, for example:

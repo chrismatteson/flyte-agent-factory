@@ -28,8 +28,21 @@ run on the session pod until it times out.
    longest-first. A file is kept whole, so the Terraform benchmark file keeps its owner's cap of two
    concurrent Terraform checks, unless it weighs more than 85% of the longest runtime any child could have
    (the whole budget less on-demand's queue bound). Such a file would run out in every child, so it is split
-   by test into the fewest equal parts that fit, named `<file>#i/k`: part `i` is the file's collected tests
-   whose position modulo `k` is `i`, so every test of it runs in exactly one shard.
+   by test into the fewest equal parts that fit, named `<file>#i/k`: part `i` is the lane's selected tests of the
+   file whose position modulo `k` is `i`, so every test of it runs in exactly one shard.
+
+   Before planning, the launcher counts the lane's tests per file in the tree as it is now (`pytest
+   --collect-only` with the lane's `-m` and paths; `_lane_shards.count_lane_tests`). A file is never split into
+   more parts than it has tests, and each shard is opened by a unit with at least one of the lane's tests, so no
+   shard selects nothing (pytest's 5). A recorded duration alone does not count: the cache is shared by every
+   checkout with the same remote and never forgets a file, and a split part of a file with fewer tests than parts
+   is empty. If the count fails (a collection error, no interpreter, a timeout), the launcher prints `could not
+   count the lane's tests` and plans from the recorded durations alone; the shards then report the collection
+   error themselves.
+
+   The gate runs the lanes with the supervisor's deployed engine, not the copy under review, so this planning
+   reaches the gate's own runs only once this change has been merged upstream and deployed; until then a gate
+   log can still show a shard that ended with exit 5.
 4. It freezes the tree, history, plan and deadline for a stable request and submits shards subject to the
    configured concurrency cap, on spot first. A shard expected to run longer than on-demand would have left after a full spot wait goes on-demand first instead,
    with the runtime of the whole budget, and to spot only if on-demand has no room; the launcher prints
@@ -425,6 +438,21 @@ PYTHONPATH=src uv run python -m pytest -q -p no:randomly -n 0 \
   tests/test_test_lane_any_project.py::test_every_ending_of_a_command_is_the_one_a_shard_has \
   tests/test_slow_lane.py::test_the_lane_task_is_a_raw_container_registered_in_its_own_environment
 ```
+
+## The live seal test
+
+`ops/probes/seal_pod.py` is the only test that can say whether the cluster **enforces** the sealed-role NetworkPolicy
+(`docs/k8s-native-seal-cluster.md`); the unit tests (`tests/test_seal_*.py`) run the real relay and pod entry locally and
+cannot. `projects/k8s-native-seal/checks.sh` runs it last, as `env -u PYTHONPATH .venv/bin/python ops/probes/seal_pod.py`,
+from inside a slot: it attaches to the slot's run and submits child actions (spot with a bounded queue, then on demand).
+Failing to attach exits 2, never a skip.
+
+It measures ground truth with code the probe does not share (a raw TCP connect to 1.1.1.1:443, 3 s, from a pod with the egress
+label and from an unlabelled control; a control that cannot connect fails the test), asks the probe for its verdict and
+asserts they agree. Not enforced (no policy applied): `require()` must raise with the reason, the timeline row and the report's `seal`
+field must carry it, and the pod must hold no canary secret, no service-account token, and read its identity from the
+metadata server. Enforced: every self-check passes. Whatever the verdict, the pod spec is admissible under PSS baseline. Evidence:
+`docs/test-lanes-evidence/seal-pod.json`. Exit 0 only when verdict and ground truth agree and every assertion held.
 
 ## Measured on this cluster
 

@@ -14,9 +14,10 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -196,6 +197,52 @@ def weigh_files(root: Path, files: Iterable[str], durations: Mapping[str, float]
     return weights
 
 
+#: Seconds `count_lane_tests` waits for pytest's collection before the plan goes without a count.
+COUNT_TIMEOUT_S = 90
+_COUNT_LINE = re.compile(r"^(?P<path>[^\s:]+\.py)(?:::|: (?P<n>\d+)$)")
+
+
+def parse_test_counts(output: str) -> dict[str, int]:
+    """Return `{test file: tests}` from `pytest --collect-only -q` output.
+
+    A `path.py::test` line is one test; a `path.py: N` line is N (what `-qq` prints, as when the project's
+    addopts already hold a `-q`).
+    """
+    counts: dict[str, int] = {}
+    for line in output.splitlines():
+        found = _COUNT_LINE.match(line)
+        if found:
+            counts[found["path"]] = counts.get(found["path"], 0) + int(found["n"] or 1)
+    return counts
+
+
+def count_lane_tests(root: Path, python: Sequence[str], pytest_args: Sequence[str]) -> dict[str, int] | None:
+    """Return `{test file: tests the lane selects}` by collecting `pytest_args` in `root`, None if it cannot.
+
+    The shards select by file, so a file that holds no test of the lane's marker must not count as work
+    that ran. None for a missing interpreter, a timeout or any pytest failure (a collection error, or no
+    test at all): the plan then goes by the recorded durations.
+    """
+    # No `-n 0`, which fails where xdist is not installed: an `-n auto` in the addopts gets no workers from
+    # PYTEST_XDIST_AUTO_NUM_WORKERS=0, so the collection stays in one process.
+    cmd = [*python, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *pytest_args]
+    env = {**os.environ, "PYTHONPATH": "src", "PYTEST_XDIST_AUTO_NUM_WORKERS": "0"}
+    try:
+        done = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, timeout=COUNT_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"slow lane: counting the lane's tests failed: {error!r}", file=sys.stderr)
+        return None
+    if done.returncode:
+        lines = done.stderr.strip().splitlines() or done.stdout.strip().splitlines()
+        print(
+            f"slow lane: counting the lane's tests failed: pytest exit {done.returncode}: "
+            f"{lines[-1] if lines else 'no output'}",
+            file=sys.stderr,
+        )
+        return None
+    return parse_test_counts(done.stdout)
+
+
 def count_shards(total_estimated_seconds: float, cpus: int, target_s: float, max_shards: int) -> int:
     """Return how many shards of `cpus` CPUs finish `total_estimated_seconds` of work within `target_s`."""
     needed = math.ceil(total_estimated_seconds / (cpus * target_s * FILL))
@@ -213,25 +260,31 @@ def estimate_shard_seconds(shard: Iterable[str], weights: Mapping[str, float], c
 
 
 #: Separates a test file from the part of it a shard runs: "tests/test_x.py#1/4" is every fourth of the file's
-#: collected tests, from its second on.
+#: tests the lane selects, from its second on.
 PART_MARK = "#"
 
 
 def split_heavy_files(
-    files: Sequence[str], weights: Mapping[str, float], limit_s: float
+    files: Sequence[str],
+    weights: Mapping[str, float],
+    limit_s: float,
+    tests: Mapping[str, int] | None = None,
 ) -> tuple[list[str], dict[str, float]]:
     """Return the units to plan and their weights: each file, or for one heavier than `limit_s` its parts.
 
     A file is the floor of a shard's runtime (`estimate_shard_seconds`), so one that alone would outrun a
     shard's child is split by test into `ceil(weight / limit_s)` parts of equal weight, which the selection
-    plugin runs as every k-th of the file's collected tests. A file with fewer tests than parts leaves some
-    parts empty: a shard that selects nothing ends with pytest's 5, which the lane does not count as failure.
+    plugin runs as every k-th of the file's tests the lane selects. Without `tests` (the lane's test count per
+    file, `count_lane_tests`) a file with fewer tests than parts leaves some parts empty, and a shard that
+    selects nothing ends with pytest's "no tests" code. With it, a file has at most as many parts as tests.
     """
     units: list[str] = []
     unit_weights: dict[str, float] = {}
     for name in files:
         weight = weights.get(name, 0.0)
         parts = math.ceil(weight / limit_s) if limit_s > 0 else 1
+        if tests is not None:
+            parts = min(parts, max(1, tests.get(name, 0)))
         if parts <= 1:
             units.append(name)
             unit_weights[name] = weight
@@ -243,22 +296,62 @@ def split_heavy_files(
     return units, unit_weights
 
 
-def plan_shards(files: Sequence[str], weights: Mapping[str, float], count: int) -> list[list[str]]:
+def find_file_of_unit(unit: str) -> str:
+    """Return the test file of a unit: the path of "path#i/k" (as the plugin splits it), else the unit."""
+    path, mark, _ = unit.rpartition(PART_MARK)
+    return path if mark else unit
+
+
+def find_live_units(
+    units: Iterable[str], durations: Mapping[str, float], tests: Mapping[str, int] | None
+) -> set[str]:
+    """Return the units whose file holds tests of the lane: by the count when there is one, else by durations.
+
+    Without a count, a file the recorded durations name is taken to hold some, which a stale cache entry
+    can get wrong.
+    """
+    if tests is None:
+        return {unit for unit in units if find_file_of_unit(unit) in durations}
+    return {unit for unit in units if tests.get(find_file_of_unit(unit), 0) > 0}
+
+
+def plan_shards(
+    files: Sequence[str], weights: Mapping[str, float], count: int, known: Collection[str] = ()
+) -> list[list[str]]:
     """Split `files` (or parts of them) into at most `count` shards by longest-processing-time-first.
 
-    Deterministic: the heaviest file goes first and to the lightest shard, ties broken by path and by shard
+    Deterministic: files go heaviest first and to the lightest shard, ties broken by path and by shard
     number, so the same inputs give the same plan whatever their order. No shard is empty.
+
+    `known` are the units that are certain to select a test of the lane (`find_live_units`). When any is
+    planned, there are no more shards than known units and each shard gets one before the rest are placed
+    (known ones heaviest first, then the others): a shard of only other files (a fixture project pytest does
+    not collect, a file with no test of this lane's marker) would select nothing and end with pytest's
+    "no tests" code ("shard 7/8 exit 5").
     """
     if not files:
         return []
-    count = max(1, min(count, len(files)))
+    planned = [name for name in files if name in known]
+    count = max(1, min(count, len(planned) or len(files)))
     shards: list[list[str]] = [[] for _ in range(count)]
     loads = [0.0] * count
-    for name in sorted(files, key=lambda f: (-weights.get(f, 0.0), f)):
-        # Fewest files second: with zero weights every load ties, and files must still spread out.
-        i = min(range(count), key=lambda n: (loads[n], len(shards[n]), n))
-        shards[i].append(name)
-        loads[i] += weights.get(name, 0.0)
+
+    def place(names: Iterable[str]) -> None:
+        for name in sorted(names, key=lambda f: (-weights.get(f, 0.0), f)):
+            # Fewest files second: with zero weights every load ties, and files must still spread out. An
+            # empty shard has least load and files, so the first `count` known units open one each.
+            i = min(range(count), key=lambda n: (loads[n], len(shards[n]), n))
+            shards[i].append(name)
+            # Not below zero: a negative recorded weight would make a used shard lighter than an empty one, so
+            # a known unit would stack on it instead of opening a shard.
+            loads[i] += max(0.0, weights.get(name, 0.0))
+
+    if planned:
+        chosen = set(planned)
+        place(planned)
+        place(name for name in files if name not in chosen)
+    else:
+        place(files)
     return [sorted(shard) for shard in shards]
 
 
@@ -295,18 +388,24 @@ def merge_junit(xml_texts: Iterable[str]) -> str:
 #: deselects. The container writes this source to a file on its `PYTHONPATH`; the package is not installed
 #: there.
 PLUGIN_MODULE = "factory_lane_shard"
-PLUGIN_SOURCE = '''"""Keep the collected tests of this shard's files.
+PLUGIN_SOURCE = '''"""Keep the lane's selected tests of this shard's files.
 
 `--lane-shard` is JSON: {"only": [units]} or {"exclude": [units]}. A unit is a file, or a part of one,
-"path#i/k": the file's collected tests whose index (in collection order) is i modulo k.
+"path#i/k": the file's tests the lane selects, whose index (in collection order) is i modulo k.
 """
 import json
+
+import pytest
 
 
 def pytest_addoption(parser):
     parser.addoption("--lane-shard", default=None, help="this shard's test files, as JSON")
 
 
+# Last, so that `-m`, `-k` and `--deselect` have already dropped the lane's other tests: the index then
+# counts only the tests the lane selects, as `count_lane_tests` does. Numbered before them, a part could hold
+# none of the lane's tests and its shard would exit 5.
+@pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
     spec = config.getoption("lane_shard")
     if not spec:

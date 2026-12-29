@@ -165,6 +165,10 @@ NO_UNION = {
     ("ops/probes/run_live_author_session.py", "env"): "runs `claude` on the slot's setup-token, nothing else",
     ("ops/devbox_mcp/task.py", "env"): "runs an OSS devbox in a privileged pod; talks only to that devbox",
     ("ops/devbox_mcp/probe_run.py", "env"): "registered on the OSS devbox, never on Union",
+    ("flyte_agent_factory._seal_task", "sealed_env"): "a sealed role pod: holds no key, reaches its relay",
+    ("ops/probes/seal_pod.py", "labelled_env"): "a sealed role pod's self-check, under the egress label",
+    ("ops/probes/seal_pod.py", "control_env"): "the unlabelled control: opens TCP connections, nothing else",
+    ("ops/probes/seal_pod_shape.py", "env"): "reports the pod it runs in (user, labels, DNS, token file)",
 }
 
 #: Functions that build an environment per call, and the test that checks what they build.

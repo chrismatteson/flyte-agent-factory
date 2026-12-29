@@ -5,7 +5,15 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Protocol, cast
 
-from . import _author, _claude_worker, _context_guard, _gemini, _session_setup, _subagent_run
+from . import (
+    _author,
+    _claude_worker,
+    _context_guard,
+    _gemini,
+    _seal_session,
+    _session_setup,
+    _subagent_run,
+)
 from ._author_session import AuthorProcess
 from ._coordinator_events import CoordinatorEvent, _read_process_event
 
@@ -159,6 +167,7 @@ class CodexAdapter(ProcessAdapter):
         grant_env: dict[str, str],
         stop: asyncio.Event,
     ) -> AuthorProcess:
+        await _seal_session.ensure_open()  # the sealed author's pod; its env is read next
         return _author._start_codex_author(timeline, model=model, effort=effort, extra_env=grant_env)
 
 

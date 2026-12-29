@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import flyte.errors
 import pytest
@@ -19,9 +20,9 @@ from flyte_agent_factory import (
     _git,
     _git_https,
     _github,
+    _seal_channel,
     _seal_guard,
-    _seal_net,
-    _seal_proxy,
+    _seal_probe,
     _seal_record,
     _seal_role,
     _seal_session,
@@ -29,14 +30,15 @@ from flyte_agent_factory import (
     _session_setup,
     _supervise,
     _timeline,
+    _unprivileged,
 )
+from flyte_agent_factory._seal_selfcheck import Plan, SealUnavailable
 from tests._seal_bench import git
-from tests._seal_fakes import SPEC
+from tests._seal_fakes import SPEC, local_launcher
+from tests._seal_relay_thread import RelayThread, make_role
 from tests.test_seal_proxy import _GitCGI, _serve
 
 pytest_plugins = ["tests._seal_bench"]
-
-needs_netns = pytest.mark.usefixtures("seal_namespaces")
 
 
 def _clone(bench_repo, tmp_path, store, project="x"):
@@ -208,7 +210,6 @@ def _current_seal():
     return _session_config._seal
 
 
-@needs_netns
 def test_begin_registers_the_author_and_end_finishes_it(state, store):
     role = _seal_session.begin(SPEC.to_json(), "claude", store)
     assert _seal_session.role() is role
@@ -224,11 +225,55 @@ def test_begin_registers_the_author_and_end_finishes_it(state, store):
     _seal_session.end()  # idempotent
 
 
-def test_begin_refuses_when_the_pod_cannot_seal(state, store, monkeypatch):
-    monkeypatch.setattr(_seal_net, "unavailable_reason", lambda: "unshare: [Errno 1] Operation not permitted")
-    with pytest.raises(flyte.errors.NonRecoverableError, match="namespaces"):
-        _seal_session.begin(SPEC.to_json(), "claude", store)
-    assert _session_config._seal is None
+def test_begin_refuses_a_gemini_coordinator_and_a_bad_spec(state, store):
+    with pytest.raises(flyte.errors.NonRecoverableError, match="Gemini"):
+        _seal_session.begin(SPEC.to_json(), "gemini", store)
+    with pytest.raises(ValueError):
+        _seal_session.begin("{}", "claude", store)
+    assert _session_config._seal is None and _seal_session.role() is None
+
+
+async def test_begin_refuses_when_the_pod_cannot_seal(state, store, monkeypatch, seal_relay):
+    """Carries over refusing an unsealable author: a pod that fails its self-check never runs it."""
+    leaky = local_launcher(extra_env={"LEAKED": "a-secret-the-pod-must-not-hold"})
+    plan = Plan(secret_names=["LEAKED"], sa_token_path="/nonexistent/token")
+    monkeypatch.setattr(_seal_role, "launcher", leaky)
+    monkeypatch.setattr(_seal_role, "build_selfcheck_plan", lambda shape, secret_values: plan)
+    role = _seal_session.begin(SPEC.to_json(), "claude", store)
+    with pytest.raises(SealUnavailable, match="LEAKED") as refused:
+        await _seal_session.ensure_open()
+    assert "a-secret-the-pod-must-not-hold" not in str(refused.value)
+    with pytest.raises(_seal_channel.ChannelError, match="not open"):
+        await role.spawn("a test", ["true"])
+    # The project is refused the same way before its author starts, never degraded to an unsealed run.
+    flushed = []
+
+    class Timeline:
+        def row(self, icon, text):
+            pass
+
+        async def flush(self, *, force=False):
+            flushed.append(force)
+
+    async def not_enforced(timeline):
+        raise SealUnavailable("NetworkPolicy is not enforced here")
+
+    monkeypatch.setattr(_seal_probe, "require", not_enforced)
+    with pytest.raises(flyte.errors.NonRecoverableError, match="not enforced"):
+        await _seal_probe.gate_project(Timeline())
+    assert flushed == [True]
+
+
+async def test_the_authors_pod_is_not_launched_without_a_launcher(state, store, monkeypatch):
+    # The refusal is the launch's: the author is never run in this pod, unsealed, instead.
+    monkeypatch.setattr(_seal_role, "launcher", None)
+    _seal_session.begin(SPEC.to_json(), "claude", store)
+    with pytest.raises(SealUnavailable, match="no launcher"):
+        await _seal_session.ensure_open()
+    role = _seal_session.role()
+    assert role is not None
+    with pytest.raises(_seal_channel.ChannelError, match="not open"):
+        await role.spawn("a test", ["true"])
 
 
 def test_unsealed_settings_pass_through_unchanged():
@@ -237,15 +282,13 @@ def test_unsealed_settings_pass_through_unchanged():
     assert _seal_session.settings_extra(base) is base
 
 
-@needs_netns
 @pytest.mark.usefixtures("git_http_backend")
 def test_a_push_from_the_sealed_clone_reaches_the_push_route_with_no_credential_in_the_clone(
     bench, tmp_path, store
 ):
     bare, _ = bench
     workspace = _clone(bare, tmp_path, store)
-    _seal_session.route_pushes(workspace, bare.as_uri())
-    # A clone that holds no credential: the proxy adds the token.
+    # A clone that holds no credential: the relay adds the token.
     git(workspace, "config", "--unset-all", "credential.helper", check=False)
     git(workspace, "checkout", "-qb", "factory/x")
     (workspace / "work.txt").write_text("done")
@@ -258,45 +301,47 @@ def test_a_push_from_the_sealed_clone_reaches_the_push_route_with_no_credential_
     git(upstream, "config", "http.receivepack", "true")
     server = _serve(_GitCGI)
     server.root = str(host)
-    sock = Path("/tmp") / f"seal-test-{os.getpid()}.sock"
-    log = tmp_path / "proxy.jsonl"
     try:
-        with _seal_proxy.run_in_thread(
-            SPEC, sock, log, push_remote=f"{server.url}/ws.git", port=_seal_role.PROXY_PORT,
-            push_auth=_git_https.push_auth(store), allow_http_upstreams_for_tests=True,
-        ):  # fmt: skip
-            argv = _seal_net.launcher_argv(str(sock), _seal_role.PROXY_PORT, None, None, ())
+        with RelayThread(push_remote=f"{server.url}/ws.git", allow_http_upstreams_for_tests=True) as relays:
+            handle = relays.add(make_role(tmp_path / "logs", SPEC, push_auth=_git_https.push_auth(store)))
+            route = f"http://127.0.0.1:{handle.port}/k/{handle.key}/push/"
+            # What a role pod's clone holds: the keyed relay URL and nothing else.
+            _seal_session.route_pushes(workspace, bare.as_uri(), route)
             done = subprocess.run(
-                [*argv, "git", "-C", str(workspace), "push", "-u", "origin", "HEAD:refs/heads/factory/x"],
-                env={**os.environ, "PYTHONPATH": str(Path(_seal_net.__file__).parent.parent),
-                     "GIT_TERMINAL_PROMPT": "0"},
+                ["git", "-C", str(workspace), "push", "-u", "origin", "HEAD:refs/heads/factory/x"],
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
                 capture_output=True, text=True, timeout=120,
             )  # fmt: skip
+            log = handle.log.read_text()
     finally:
         server.shutdown()
         server.server_close()
-        sock.unlink(missing_ok=True)
     assert done.returncode == 0, done.stderr
     assert git(upstream, "rev-parse", "factory/x") == git(workspace, "rev-parse", "HEAD")
-    assert "ghs_firsttoken" not in log.read_text()
+    assert "ghs_firsttoken" not in log
     assert "ghs_firsttoken" not in (workspace / ".git" / "config").read_text()
+    assert handle.key not in log  # the key is in the URL it dialled, never in what the relay writes down
 
 
 # --- the author's launch ------------------------------------------------------------------------ #
 
 
-def _role(prefix=("launcher", "--sock")):
+def _role():
     return _seal_role.SealedRole(
-        role_id="author", argv_prefix=list(prefix), env={"PYTHONPATH": "/pkg"}, settings_extra={}
+        role_id="author",
+        env={"ANTHROPIC_BASE_URL": "http://relay:1", "CLAUDE_CODE_OAUTH_TOKEN": "role-key"},
+        settings_extra={},
+        host=cast(Any, None),
+        codex_args=("-c", "web_search=x"),
     )
 
 
-def test_every_claude_candidate_starts_through_the_launcher(monkeypatch, tmp_path):
+def test_every_claude_candidate_starts_in_the_role_pod_with_its_key_and_no_token(monkeypatch):
     started = []
 
     class Recorder:
         def __init__(self, argv, **kwargs):
-            started.append((argv, kwargs["env"]))
+            started.append((argv, kwargs))
 
         async def start(self):
             pass
@@ -304,16 +349,71 @@ def test_every_claude_candidate_starts_through_the_launcher(monkeypatch, tmp_pat
     async def no_check(proc):
         pass
 
-    monkeypatch.setattr(_author, "ClaudeProcess", Recorder)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "the-real-token")
+    monkeypatch.setattr(_author, "StreamClaudeProcess", Recorder)
     monkeypatch.setattr(_author, "_check_headless_start", no_check)
-    monkeypatch.setattr(_seal_session, "_role", _role())
-    candidates = [["claude", "--continue"], ["claude"]]
-    asyncio.run(_author._start_session(candidates, env={"A": "1"}, timeline=_timeline._Timeline()))
-    deny = _seal_guard.cli_deny_args()  # every sealed claude also loses the web tools on its command line
-    assert [argv for argv, _ in started] == [["launcher", "--sock", *c, *deny] for c in candidates][
-        : len(started)
+    role = _role()
+    monkeypatch.setattr(_seal_session, "_role", role)
+    candidates = [
+        ["claude", "--input-format", "stream-json", "--continue"],
+        ["claude", "--input-format", "s"],
     ]
-    assert all(env == {"A": "1", "PYTHONPATH": "/pkg"} for _, env in started)
+    asyncio.run(_author._start_session(candidates, env={"A": "1"}, timeline=_timeline._Timeline()))
+    assert [argv for argv, _ in started] == candidates[: len(started)]
+    for _, kwargs in started:
+        assert kwargs["spawner"] == role.spawn  # the process starts through the pod, not locally
+        assert kwargs["env"] == {"A": "1", **role.env}
+        assert kwargs["token"] == ""  # the real token never reaches the pod (or a descriptor for it)
+
+
+class _RecordingHost:
+    """The part of a `PodHost` a role's `spawn` uses: it keeps the argv words it was asked to start."""
+
+    def __init__(self) -> None:
+        self.spawned: list[list[str]] = []
+
+    async def spawn(self, words, **_: Any) -> Any:
+        self.spawned.append(words)
+        return object()
+
+
+def test_every_claude_candidate_starts_through_the_launcher(monkeypatch, tmp_path):
+    """Carries over the launcher for every candidate: the pod's `spawn`, with the web tools off."""
+    host = _RecordingHost()
+    started = []
+
+    class Recorder:
+        def __init__(self, argv, **kwargs):
+            started.append((argv, kwargs))
+
+        async def start(self):
+            # What the stream process does with its `spawner`: the command goes through it.
+            await started[-1][1]["spawner"]("a Claude author", started[-1][0], env=started[-1][1]["env"])
+
+    async def no_check(proc):
+        pass
+
+    monkeypatch.setattr(_author, "StreamClaudeProcess", Recorder)
+    monkeypatch.setattr(_author, "_check_headless_start", no_check)
+    role = _role()
+    role.host = cast(Any, host)
+    role.roots = [tmp_path]
+    role._shipped = True
+    monkeypatch.setattr(_seal_session, "_role", role)
+    candidates = [
+        ["claude", "--input-format", "stream-json", "--continue"],
+        ["claude", "--input-format", "s"],
+    ]
+    asyncio.run(_author._start_session(candidates, env={}, timeline=_timeline._Timeline()))
+    deny = _seal_guard.cli_deny_args()  # every sealed claude also loses the web tools on its command line
+    assert host.spawned == [[*c, *deny] for c in candidates][: len(host.spawned)] and host.spawned
+    assert all(kwargs["spawner"] == role.spawn for _, kwargs in started)
+
+
+def test_a_sealed_pty_candidate_is_refused(monkeypatch):
+    monkeypatch.setattr(_seal_session, "_role", _role())
+    with pytest.raises(flyte.errors.NonRecoverableError, match="stream-json"):
+        asyncio.run(_author._start_session([["claude"]], env={}, timeline=_timeline._Timeline()))
 
 
 def test_an_unsealed_claude_start_is_unchanged(monkeypatch):
@@ -333,7 +433,7 @@ def test_an_unsealed_claude_start_is_unchanged(monkeypatch):
 
 
 @pytest.mark.parametrize("sealed", [True, False])
-def test_the_codex_author_is_launched_sealed_with_web_search_off(monkeypatch, tmp_path, sealed):
+def test_the_codex_author_is_launched_in_the_pod_with_web_search_off(monkeypatch, tmp_path, sealed):
     seen = {}
 
     class Recorder:
@@ -350,11 +450,52 @@ def test_the_codex_author_is_launched_sealed_with_web_search_off(monkeypatch, tm
     monkeypatch.setattr(_author, "_prepare_codex_home", lambda: tmp_path)
     monkeypatch.setattr(_session_setup, "_session_env", lambda env: {})
     monkeypatch.setattr(_session_setup, "_export_runtime_env", lambda: {})
-    monkeypatch.setattr(_seal_session, "_role", _role() if sealed else None)
+    role = _role()
+    monkeypatch.setattr(_seal_session, "_role", role if sealed else None)
     _author._start_codex_author(_timeline._Timeline(), model="", effort="")
-    assert (list(seen["command"])[:2] == ["launcher", "--sock"]) is sealed
-    assert (list(_seal_role.CODEX_TOOLS_OFF_ARGS) == seen["args"][-2:]) is sealed
-    assert ("PYTHONPATH" in seen["env"]) is sealed
+    # An unsealed author runs its engine through the unprivileged spawner; a sealed one, in the pod.
+    assert seen["spawner"] == (role.spawn if sealed else _unprivileged.spawn)
+    assert (list(role.codex_args) == seen["args"][-2:]) is sealed
+    assert ("ANTHROPIC_BASE_URL" in seen["env"]) is sealed
+
+
+@pytest.mark.parametrize("sealed", [True, False])
+def test_the_codex_author_is_launched_sealed_with_web_search_off(monkeypatch, tmp_path, sealed):
+    """Carries over the sealed Codex author with web search off: the pod's spawn and the relay provider."""
+    seen = {}
+
+    class Recorder:
+        thread_id = ""
+
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        @staticmethod
+        def saved_thread(path):
+            return None
+
+    monkeypatch.setattr(_author, "CodexAuthor", Recorder)
+    monkeypatch.setattr(_author, "_prepare_codex_home", lambda: tmp_path)
+    monkeypatch.setattr(_session_setup, "_session_env", lambda env: {})
+    monkeypatch.setattr(_session_setup, "_export_runtime_env", lambda: {})
+    role = _seal_role.SealedRole(
+        role_id="author",
+        env=_seal_role._build_role_env(SPEC, "codex", "http://relay:1", "role-key"),
+        settings_extra={},
+        host=cast(Any, None),
+        engine="codex",
+        codex_args=_seal_role._build_codex_args("http://relay:1"),
+    )
+    monkeypatch.setattr(_seal_session, "_role", role if sealed else None)
+    _author._start_codex_author(_timeline._Timeline(), model="", effort="")
+    assert seen["spawner"] == (role.spawn if sealed else _unprivileged.spawn)
+    if sealed:
+        assert seen["args"][-len(role.codex_args) :] == list(role.codex_args)
+        assert list(_seal_role.CODEX_TOOLS_OFF_ARGS) == seen["args"][-len(role.codex_args) :][:2]
+        assert 'base_url="http://relay:1/codex"' in seen["args"][-1]
+        assert seen["env"]["SEAL_KEY"] == "role-key"
+    else:
+        assert list(_seal_role.CODEX_TOOLS_OFF_ARGS) != seen["args"][-2:] and "SEAL_KEY" not in seen["env"]
 
 
 # --- `_prepare_workspace` for a sealed project -------------------------------------------------- #

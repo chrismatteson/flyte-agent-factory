@@ -1,8 +1,9 @@
 """Harness git on a repository a sealed role can write: no hooks, and a `.git/config` the role did not shape.
 
-The sealed role runs inside network and mount namespaces, but its workspace clone (`.git/` included) is
-writable by it, and the harness runs git there outside the seal, with network: `git fetch`, `status`, the
-delegation snapshot. A `reference-transaction` hook, `core.fsmonitor`, a `filter.*` driver, `include.path`,
+The sealed role runs in its own pod with no route out but the relay, but its workspace clone (`.git/`
+included) comes back from the pod as the role left it, and the harness runs git there outside the seal, with
+network: `git fetch`, `status`, the delegation snapshot. A `reference-transaction` hook, `core.fsmonitor`, a
+`filter.*` driver, `include.path`,
 `url.*.insteadOf`, `credential.helper`, `remote.origin.url` or `uploadpack` is a program or a redirect git
 would run for the harness. Two parts, both required:
 
@@ -143,6 +144,15 @@ def set_fetch(repo: Path, refspecs: Sequence[str]) -> None:
     with _lock:
         if (state := _armed.get(_key(repo))) is not None:
             state.fetch = list(refspecs)
+            state.signature = None
+            state.digest = None
+
+
+def set_push_route(repo: Path, push_route: str) -> None:
+    """Change the one `pushInsteadOf` route `sanitize` keeps for `repo` (the author's, per pod)."""
+    with _lock:
+        if (state := _armed.get(_key(repo))) is not None:
+            state.push_route = push_route
             state.signature = None
             state.digest = None
 

@@ -106,6 +106,32 @@ def report_checkpoint_fields(data: dict[str, Any], now: float) -> dict[str, Any]
     return {"checkpoints": health.report(now)}
 
 
+def report_seal_fields(data: dict[str, Any]) -> dict[str, Any]:
+    """Return the report's `seal` verdict (`_seal_probe`), or None for a project that is not sealed.
+
+    A report that predates the field, or a garbled one, is None: status must not fail on it.
+    """
+    raw = data.get("seal")
+    if not isinstance(raw, dict) or not raw.get("verdict"):
+        return {"seal": None}
+    return {
+        "seal": {
+            "mechanism": str(raw.get("mechanism") or "pod"),
+            "verdict": str(raw["verdict"]),
+            "reason": str(raw.get("reason") or ""),
+            "checked_at": raw.get("checked_at"),
+        }
+    }
+
+
+def format_seal_line(seal: dict[str, Any] | None) -> str:
+    """Return the status line for a `seal` field (`seal: <verdict> (<reason>)`), or "" when not sealed."""
+    if not seal:
+        return ""
+    reason = f" ({seal['reason']})" if seal.get("reason") else ""
+    return f"seal: {seal['verdict']}{reason}"
+
+
 #: What `factory.status` carries of each decision the factory made in the owner's place.
 _DECISION_KEYS = ("id", "at", "question", "decision", "reasoning", "overruled_at", "overruled_by")
 

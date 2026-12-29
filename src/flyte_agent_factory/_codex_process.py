@@ -24,9 +24,9 @@ import struct
 import termios
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
-from typing import Required, TypedDict, Unpack, cast
+from typing import Any, Required, TypedDict, Unpack, cast
 
 from . import _codex_auth, _meter, _unprivileged
 from ._coordinator_events import CoordinatorEventSink, StreamEvent, UsageLimitSnapshot, publish
@@ -63,6 +63,7 @@ class _ProcessOptions(TypedDict, total=False):
     thread_id: str | None
     on_line: Callable[[str], None] | None
     tail_lines: int
+    spawner: Callable[..., Awaitable[Any]]
 
 
 class CodexProcess:
@@ -78,7 +79,10 @@ class CodexProcess:
         thread_id: str | None = None,
         on_line: Callable[[str], None] | None = None,
         tail_lines: int = 400,
+        spawner: Callable[..., Awaitable[Any]] = _unprivileged.spawn,
     ) -> None:
+        """`spawner` starts each turn's process: `_unprivileged.spawn`, or a sealed role's `spawn` (a pod)."""
+        self._spawner = spawner
         self._command = list(command)
         # Options for `exec` and `exec resume` alike (-m, -c, --dangerously-bypass-...): the caller owns
         # model, effort and sandbox policy, as it does for the Claude argv.
@@ -156,7 +160,7 @@ class CodexProcess:
             self.last_message = ""
             self.turn_completed = False
             self.last_submission = (text, time.monotonic(), self.output_count)
-            self._proc = await _unprivileged.spawn(
+            self._proc = await self._spawner(
                 "a Codex turn",
                 *self._argv(text),
                 cwd=str(self._cwd),
@@ -362,7 +366,11 @@ class CodexProcess:
     def _signal(self, sig: signal.Signals) -> None:
         assert self._proc is not None
         try:
-            os.killpg(os.getpgid(self._proc.pid), sig)
+            # A process in a role pod has no pid here; it signals its own group.
+            if (signal_group := getattr(self._proc, "signal_group", None)) is not None:
+                signal_group(sig)
+            else:
+                os.killpg(os.getpgid(self._proc.pid), sig)
         except (ProcessLookupError, PermissionError):
             pass
 

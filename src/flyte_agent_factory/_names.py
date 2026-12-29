@@ -18,7 +18,7 @@ PREFIX = "AGENT_FACTORY_"
 
 #: What the deploying shell selects and the deploy and test tooling read, and `AGENT_FACTORY_CLAUDE_TUI` (the
 #: author's TUI fallback, which a session reads). Unlike the variables in `POD_FIXED`, these are forwarded
-#: to a pod with the policy keys (except the profile selection, see `agent._shell_policy_env`).
+#: to a pod with the policy keys (except the profile selection, see `_pod_env._shell_policy_env`).
 TOOLING_FIXED = frozenset(
     {
         "AGENT_FACTORY_PROFILE",

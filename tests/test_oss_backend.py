@@ -600,6 +600,7 @@ _POD_MODULES = (
     "_loop_flow",
     "_reconcile",
     "_factory",
+    "_seal_task",  # the sealed role pod (`agent` re-exports its environment)
 )
 
 # Run in a fresh interpreter: these modules read the profile once, at import, and the suite's own profile is

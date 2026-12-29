@@ -208,6 +208,17 @@ the workspace repository. Choose before the first run, because the backends do n
 
 [state-escalation.md](state-escalation.md) has the measurements behind the choice.
 
+### 7. Sealed runs (optional)
+
+Only needed to run sealed (benchmark) projects. The cluster must enforce a NetworkPolicy; `docs/k8s-native-seal-cluster.md`
+lists what it needs. Then:
+
+1. Apply the policy for your profile: `uv run python ops/seal_netpol.py --profile <name> | kubectl apply -f -`.
+2. Set the `[seal]` keys your cluster needs in the profile (`docs/seal-pod-design.md` §7; usually `service_account`,
+   `expected_identity`, and on AWS `storage_cidrs` and `metadata_egress`) and redeploy.
+3. Run the probe: `env -u PYTHONPATH .venv/bin/python ops/probes/seal_pod.py` from a slot. `not-enforced` means sealed launches are
+   refused with the reason (shown on the timeline and in `ops/operate.py status`); fix the cluster piece it names and rerun.
+
 ## Deploying
 
 Flyte's CLI loads a task file two different ways: `flyte deploy --all` imports it package-aware as a dotted path

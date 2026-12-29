@@ -778,6 +778,68 @@ def test_net_and_tools_off_are_required_for_every_engine(tmp_path):
             )
 
 
+def pod_seal(**changes):
+    """A pod role's `seal` block, as `_seal_role.seal_flags` writes it, with an enforced self-check."""
+    seal = {
+        "mechanism": "pod",
+        "net": True,
+        "tools_off": True,
+        "record_outside": True,
+        "guard": "relay+hook",
+        "selfcheck": {"enforced": True, "reason": "", "checks": [], "at": "2026-11-16T10:00:00Z"},
+        "probe": None,
+        "spec_sha256": corpus.SPEC_SHA,
+    }
+    return {**seal, **changes}
+
+
+def pod_kinds(tmp_path, engine, seal):
+    def build(record):
+        role = record.role("author-1", engine=engine)
+        corpus.work(role) if engine == "claude" else role.main.bash("ls", "src\n")
+        role.seal = seal
+
+    return [f.kind for f in run_audit(tmp_path, build).reasons]
+
+
+def test_a_pod_role_with_an_enforced_selfcheck_is_sealed_for_either_engine(tmp_path):
+    assert pod_kinds(tmp_path / "claude", "claude", pod_seal()) == []
+    assert pod_kinds(tmp_path / "codex", "codex", pod_seal(guard="relay")) == []
+
+
+def test_a_pod_role_needs_the_pod_flags_and_no_filesystem_flag_or_hook_flag(tmp_path):
+    # `fs_readonly` is the jail's: a pod role neither has it nor needs it, and the relay judges Codex too.
+    assert "fs_readonly" not in pod_seal()
+    for flag in ("net", "tools_off", "record_outside"):
+        assert pod_kinds(tmp_path / flag, "claude", pod_seal(**{flag: False})) == ["unsealed"], flag
+
+
+def test_a_pod_role_whose_selfcheck_is_missing_or_not_enforced_is_unsealed(tmp_path):
+    failed = {"enforced": False, "reason": "reached 1.1.1.1:443", "checks": []}
+    for name, selfcheck in (("none", None), ("absent", "gone"), ("failed", failed), ("string", "yes")):
+        seal = pod_seal(selfcheck=selfcheck)
+        if selfcheck == "gone":
+            del seal["selfcheck"]
+        assert pod_kinds(tmp_path / name, "claude", seal) == ["unsealed"], name
+
+
+def test_a_record_written_before_the_pod_mechanism_still_passes(tmp_path):
+    legacy = {
+        "net": True,
+        "guard": True,
+        "tools_off": True,
+        "fs_readonly": True,
+        "spec_sha256": corpus.SPEC_SHA,
+    }
+    assert pod_kinds(tmp_path / "claude", "claude", legacy) == []
+    assert pod_kinds(tmp_path / "codex", "codex", {**legacy, "guard": False}) == []
+    # And the legacy flags are not enough for a pod role, nor the pod's for a legacy one.
+    assert pod_kinds(tmp_path / "pod-as-legacy", "claude", {**legacy, "mechanism": "pod"}) == ["unsealed"]
+    assert pod_kinds(tmp_path / "legacy-without-fs", "claude", {**legacy, "fs_readonly": False}) == [
+        "unsealed"
+    ]
+
+
 def test_an_unknown_engine_is_incomplete_not_clean(tmp_path):
     verdict = run_audit(tmp_path, lambda record: corpus.work(record.role("author-1", engine="gemini")))
     assert [f.kind for f in verdict.reasons] == ["incomplete"]

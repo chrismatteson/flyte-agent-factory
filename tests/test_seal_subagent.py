@@ -27,16 +27,26 @@ from flyte_agent_factory import (
     _seal_record,
     _seal_role,
     _seal_subagent,
+    _secret_env,
     _session_config,
     _session_setup,
     _subagent_run,
     _unprivileged,
     agent,
 )
+from flyte_agent_factory._seal_selfcheck import Plan, SealUnavailable
 from tests._results import pin_slot
-from tests._seal_fakes import JAIL_CACHE_VARS, SPEC, assert_inside_the_jail, install_fake_claude, read_jsonl
-
-needs_netns = pytest.mark.usefixtures("seal_namespaces")
+from tests._seal_fakes import (
+    CLAUDE_CREDENTIAL,
+    CODEX_CREDENTIAL,
+    SPEC,
+    assert_the_pods_env,
+    install_fake_claude,
+    install_fake_codex,
+    local_launcher,
+    pod_run,
+    read_jsonl,
+)
 
 
 @pytest.fixture
@@ -197,10 +207,13 @@ async def test_the_reattach_path_merges_the_workers_record(sealed_process, tmp_p
 
 
 @pytest.fixture
-def engine_env(tmp_path, monkeypatch):
+def engine_env(tmp_path, monkeypatch, seal_relay):
+    """The fake engines on PATH (a local pod finds them there) and the pod mechanism of `seal_relay`."""
     install_fake_claude(tmp_path / "bin")
+    install_fake_codex(tmp_path / "bin")
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:{os.environ['PATH']}")
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "token")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", CLAUDE_CREDENTIAL)
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", CODEX_CREDENTIAL)
 
     uploaded: list[Path] = []
 
@@ -226,25 +239,26 @@ def engine_env(tmp_path, monkeypatch):
     monkeypatch.setattr(Dir, "from_local", from_local)
     monkeypatch.setattr(flyte.report.log, "aio", report)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    return seal_relay
 
 
-def _check_sealed_result(output, role_id):
+def _check_sealed_result(output, role_id, engine_env, *, model=True):
+    """The returned record is complete; the relay saw a session and (but for a Codex answer) the model."""
     record = Path(output.path) / _seal_record.BUNDLE_DIR
     paths = _seal_record.role_paths(record, role_id)
     end = json.loads(paths.end.read_text())
     assert end["exit_code"] == 0
-    assert {"role.json", "proxy.jsonl", "guard.jsonl", "transcript/projects/-work/session-1.jsonl"} <= set(
-        end["files"]
-    )
-    proxy = read_jsonl(paths.proxy_log)
-    connect = {line["target"]: line["decision"] for line in proxy if line["method"] == "CONNECT"}
-    assert connect == {"api.github.com:443": "deny", "github.com:443": "deny"}
+    assert {"role.json", "proxy.jsonl", "guard.jsonl"} <= set(end["files"])
+    routes = [(line["route"], line["status"]) for line in read_jsonl(paths.proxy_log)]
+    assert routes == [("session", 200), ("model", 200)] if model else routes == [("session", 200)]
+    assert not any(line["method"] == "CONNECT" for line in read_jsonl(paths.proxy_log))
+    seal = json.loads((paths.dir / "role.json").read_text())["seal"]
+    assert seal["mechanism"] == "pod" and seal["selfcheck"]["enforced"] is True
     return record
 
 
-@needs_netns
 async def test_a_sealed_subagent_runs_inside_the_seal_and_returns_its_record(
-    sealed_process, engine_env, monkeypatch
+    sealed_process, engine_env, monkeypatch, tmp_path
 ):
     role_id = _seal_role.register_subagent(SPEC, sealed_process, "reviewer", "claude")
     summary, output = await agent.subagent.func(
@@ -255,8 +269,16 @@ async def test_a_sealed_subagent_runs_inside_the_seal_and_returns_its_record(
         seal=SPEC.to_json(),
         seal_role=role_id,
     )
-    assert "finished: no route out" in summary and "curl_rc=0" not in summary
-    record = _check_sealed_result(output, role_id)
+    assert "finished: asked the model" in summary
+    (seen,) = engine_env.upstream.seen
+    assert seen["headers"]["authorization"] == f"Bearer {CLAUDE_CREDENTIAL}", (
+        "the relay swapped the credential in"
+    )
+    record = _check_sealed_result(output, role_id, engine_env)
+    assert (
+        "transcript/projects/-work/session-1.jsonl"
+        in json.loads(_seal_record.role_paths(record, role_id).end.read_text())["files"]
+    )
     # The caller merges it into its own root, replacing the registered placeholder.
     assert _seal_record.merge(Path(output.path), sealed_process) == [role_id]
     assert (_seal_record.role_paths(sealed_process, role_id).end).is_file()
@@ -264,20 +286,18 @@ async def test_a_sealed_subagent_runs_inside_the_seal_and_returns_its_record(
     assert _seal_audit.audit(sealed_process).verdict == "clean"
 
 
-@needs_netns
 async def test_the_guard_settings_keep_the_harness_deny_rules(sealed_process, engine_env, tmp_path):
     role_id = _seal_role.register_subagent(SPEC, sealed_process, "reviewer", "claude")
     _, output = await agent.subagent.func(
         brief="b", engine="claude", routed=True, seal=SPEC.to_json(), seal_role=role_id
     )
-    assert output.path  # the result was uploaded; the jail's config dir is not part of it
+    assert output.path  # the result was uploaded; the role's config dir is not part of it
     settings = next((tmp_path / "slot").glob("claude/settings.json"))
     deny = json.loads(settings.read_text())["permissions"]["deny"]
     assert "Bash(flyte run:*)" in deny and "WebSearch" in deny
     assert json.loads(settings.read_text())["hooks"]["PreToolUse"]
 
 
-@needs_netns
 async def test_a_sealed_subagent_that_fails_raises_and_merges_nothing(sealed_process, engine_env, tmp_path):
     (tmp_path / "bin" / "claude").write_text("#!/bin/sh\necho boom >&2\nexit 3\n")
     role_id = _seal_role.register_subagent(SPEC, sealed_process, "reviewer", "claude")
@@ -288,13 +308,30 @@ async def test_a_sealed_subagent_that_fails_raises_and_merges_nothing(sealed_pro
     assert not _seal_record.role_paths(sealed_process, role_id).dir.exists()
 
 
-@needs_netns
-def test_an_attempt_that_ends_without_a_result_is_finished_as_failed(tmp_path):
-    sealed = _seal_subagent.SubagentSeal(SPEC, "reviewer-1", tmp_path, tmp_path / "w")
-    (tmp_path / "w").mkdir()
-    sealed.open("claude", sealed.config_dir("claude"))
-    sealed.open("codex", sealed.config_dir("codex"))  # the engine moved: the first attempt failed
-    sealed.close(failed=True)
+async def test_a_sealed_subagent_whose_pod_is_not_sealed_refuses_to_run(
+    sealed_process, engine_env, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(
+        _seal_role, "launcher", local_launcher(extra_env={"LEAKED": "a-secret-the-pod-holds"})
+    )
+    plan = Plan(secret_names=["LEAKED"], sa_token_path="/nonexistent/token")
+    monkeypatch.setattr(_seal_role, "build_selfcheck_plan", lambda shape, secret_values: plan)
+    role_id = _seal_role.register_subagent(SPEC, sealed_process, "reviewer", "claude")
+    with pytest.raises(SealUnavailable, match="LEAKED"):
+        await agent.subagent.func(
+            brief="b", engine="claude", routed=True, seal=SPEC.to_json(), seal_role=role_id
+        )
+    assert engine_env.upstream.seen == [], "no engine ran"
+
+
+async def test_an_attempt_that_ends_without_a_result_is_finished_as_failed(tmp_path, seal_relay, monkeypatch):
+    monkeypatch.setenv(_secret_env.CODEX_TOKEN_ENV_VAR, CODEX_CREDENTIAL)
+    work = tmp_path / "w"
+    work.mkdir()
+    sealed = _seal_subagent.SubagentSeal(SPEC, "reviewer-1", tmp_path, work)
+    await sealed.open("claude", sealed.config_dir("claude"))
+    await sealed.open("codex", sealed.config_dir("codex"))  # the engine moved: the first attempt failed
+    await sealed.close(failed=True)
     record = tmp_path / "seal-record"
     exits = {
         role: json.loads(_seal_record.role_paths(record, role).end.read_text())["exit_code"]
@@ -303,66 +340,63 @@ def test_an_attempt_that_ends_without_a_result_is_finished_as_failed(tmp_path):
     assert exits == {"reviewer-1": 1, "reviewer-1-a1": 1}
 
 
-@needs_netns
-async def test_a_sealed_codex_subagent_has_the_launcher_and_web_search_off(
+async def test_a_sealed_codex_subagent_has_the_relay_as_its_provider_and_web_search_off(
     sealed_process, engine_env, tmp_path, monkeypatch
 ):
-    seen: dict[str, Any] = {}
-
-    class Done:
-        returncode = 0
-
-        async def communicate(self):
-            seen["last"].write_text("codex answer")
-            return b"", b""
-
-    async def fake_exec(*args, **kwargs):
-        seen["argv"], seen["env"] = list(args), kwargs["env"]
-        seen["last"] = Path(args[args.index("-o") + 1])
-        return Done()
-
-    async def home(base):
+    async def home(base, sealed=False):
         path = tmp_path / "codex-home"
         path.mkdir(exist_ok=True)
+        assert sealed, "a sealed sub-agent's home holds no login"
         return path
 
     monkeypatch.setattr(_subagent_run, "_codex_home", home)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     role_id = _seal_role.register_subagent(SPEC, sealed_process, "delegate", "codex")
     summary, output = await agent.subagent.func(
         brief="b", engine="codex", routed=True, answer_only=True, seal=SPEC.to_json(), seal_role=role_id
     )
-    argv = seen["argv"]
-    assert argv.index("codex") > 0 and argv[argv.index("codex") - 1] == "--", "the launcher comes first"
+    assert "codex answer" in summary
+    ran = pod_run(tmp_path, "fake-codex.json")
     for flag in _seal_role.CODEX_TOOLS_OFF_ARGS:
-        assert flag in argv
-    assert "PYTHONPATH" in seen["env"]
-    role = json.loads(
-        _seal_record.role_paths(Path(output.path) / _seal_record.BUNDLE_DIR, role_id)
-        .dir.joinpath("role.json")
-        .read_text()
-    )
-    assert role["engine"] == "codex" and role["seal"]["guard"] is False
+        assert flag in ran["argv"]
+    assert 'model_provider="sealed"' in ran["argv"]
+    assert "CODEX_HOME" in ran["env"]
+    assert_the_pods_env(ran["env"], engine_env.relay_url)
+    (seen,) = engine_env.upstream.seen
+    assert seen["headers"]["authorization"] == f"Bearer {CODEX_CREDENTIAL}"
+    record = Path(output.path) / _seal_record.BUNDLE_DIR
+    role = json.loads(_seal_record.role_paths(record, role_id).dir.joinpath("role.json").read_text())
+    assert role["engine"] == "codex" and role["seal"]["guard"] == "relay"
+    assert (_seal_record.role_paths(record, role_id).transcript_dir / "sessions" / "2026").is_dir()
 
 
-async def test_the_plan_follow_up_runs_through_the_launcher(tmp_path, monkeypatch):
-    seen: dict[str, Any] = {}
-
-    class Done:
-        returncode = 0
-
-        async def communicate(self):
-            return json.dumps({"result": "1. the rest"}).encode(), b""
-
-    async def fake_exec(*args, **kwargs):
-        seen["argv"] = list(args)
-        return Done()
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    await _subagent_run._ask_remaining_work(
-        "claude", tmp_path, {}, {"session_id": "s"}, "m", "e", launcher=["launch", "--"]
-    )
-    assert seen["argv"][:3] == ["launch", "--", "claude"]
+async def test_the_plan_follow_up_runs_in_the_pod_through_the_role(sealed_process, engine_env, tmp_path):
+    work = tmp_path / "w"
+    work.mkdir()
+    sealed = _seal_subagent.SubagentSeal(SPEC, "delegate-1", tmp_path, work)
+    role = await sealed.open("claude", sealed.config_dir("claude"))
+    try:
+        text = await _subagent_run._ask_remaining_work(
+            "claude",
+            work,
+            {
+                "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+                "CLAUDE_CONFIG_DIR": str(sealed.config_dir("claude")),
+                **role.env,
+            },
+            {"session_id": "s"},
+            "m",
+            "e",
+            spawn=role.spawn,
+        )
+        sealed.exit_code = 0
+    finally:
+        await sealed.close()
+    assert "finished" in text
+    ran = pod_run(tmp_path, "fake-claude.json")
+    assert ran["argv"][:2] == ["-p", _subagent_run._PLAN_PROMPT] and "--resume" in ran["argv"]
+    deny = _seal_guard.cli_deny_args()
+    assert ran["argv"][-len(deny) :] == deny, "the web tools are off on the follow-up too"
+    assert_the_pods_env(ran["env"], engine_env.relay_url)
 
 
 def test_the_work_snapshot_is_not_needed_to_name_the_attempt_dirs(tmp_path):
@@ -372,106 +406,89 @@ def test_the_work_snapshot_is_not_needed_to_name_the_attempt_dirs(tmp_path):
     assert sealed.config_dir("claude") == tmp_path / "claude-a1"
 
 
-# --- sealed and never root: every sealed start goes through `_unprivileged.spawn` -------------------------
+# --- sealed and never root: every sealed start goes through the role's pod -------------------------------
 
 
 @pytest.fixture
 def spawns(monkeypatch):
-    """Record each start made through `_unprivileged.spawn` and each sealed role the code opened."""
-    seen = SimpleNamespace(starts=[], roles=[])
-    real_spawn, real_open = _unprivileged.spawn, _seal_subagent.SubagentSeal.open
+    """Record each start made through `SealedRole.spawn`, and any made through `_unprivileged.spawn`."""
+    seen = SimpleNamespace(starts=[], unsealed=[])
+    real_spawn, real_unsealed = _seal_role.SealedRole.spawn, _unprivileged.spawn
 
-    async def record(what, *argv, **kwargs):
-        seen.starts.append(SimpleNamespace(what=what, argv=list(argv), env=kwargs.get("env") or {}))
-        return await real_spawn(what, *argv, **kwargs)
+    async def record(self, what, *argv, **kwargs):
+        seen.starts.append(SimpleNamespace(what=what, argv=list(argv), kwargs=kwargs, role=self))
+        return await real_spawn(self, what, *argv, **kwargs)
 
-    def opened(self, engine, config_dir):
-        role = real_open(self, engine, config_dir)
-        seen.roles.append(role)
-        return role
+    async def unsealed(what, *argv, **kwargs):
+        seen.unsealed.append(what)
+        return await real_unsealed(what, *argv, **kwargs)
 
-    monkeypatch.setattr(_unprivileged, "spawn", record)
-    monkeypatch.setattr(_seal_subagent.SubagentSeal, "open", opened)
+    monkeypatch.setattr(_seal_role.SealedRole, "spawn", record)
+    monkeypatch.setattr(_unprivileged, "spawn", unsealed)
     return seen
 
 
-def _through_the_launcher(argv: list[str], engine: str) -> None:
-    assert argv[0] != engine and argv[argv.index(engine) - 1] == "--", (
-        "the jail's wrapped argv, not the bare CLI"
-    )
-
-
-@needs_netns
-async def test_a_sealed_claude_subagent_is_spawned_unprivileged_with_the_jails_argv_and_env(
-    sealed_process, engine_env, spawns
+async def test_a_sealed_claude_subagent_is_spawned_through_the_pod_with_its_env_and_no_fd(
+    sealed_process, engine_env, spawns, tmp_path
 ):
     role_id = _seal_role.register_subagent(SPEC, sealed_process, "reviewer", "claude")
     _, output = await agent.subagent.func(
         brief="b", engine="claude", routed=True, answer_only=True, seal=SPEC.to_json(), seal_role=role_id
     )
-    [start], [role] = spawns.starts, spawns.roles
-    assert start.what == "a Claude Code sub-agent"
-    _through_the_launcher(start.argv, "claude")
-    assert_inside_the_jail(start.env, role.env)
-    _check_sealed_result(output, role_id)
+    [start] = spawns.starts
+    assert start.what == "a Claude Code sub-agent" and spawns.unsealed == []
+    assert not start.kwargs.get("pass_fds"), "no token reaches a sealed spawn: the key is its token"
+    assert start.role.env.items() <= start.kwargs["env"].items()
+    ran = pod_run(tmp_path, "fake-claude.json")
+    assert_the_pods_env(ran["env"], engine_env.relay_url)
+    deny = _seal_guard.cli_deny_args()
+    assert ran["argv"][-len(deny) :] == deny
+    _check_sealed_result(output, role_id, engine_env)
 
 
-@needs_netns
-async def test_a_sealed_codex_subagent_is_spawned_unprivileged_with_the_jails_argv_and_env(
+async def test_a_sealed_codex_subagent_is_spawned_through_the_pod_with_its_env_and_no_fd(
     sealed_process, engine_env, tmp_path, monkeypatch, spawns
 ):
-    last = Path()
-
-    class Done:
-        returncode = 0
-
-        async def communicate(self):
-            last.write_text("codex answer")
-            return b"", b""
-
-    async def fake_exec(*args, **kwargs):
-        nonlocal last
-        last = Path(args[args.index("-o") + 1])
-        return Done()
-
-    async def home(base):
+    async def home(base, sealed=False):
         path = tmp_path / "codex-home"
         path.mkdir(exist_ok=True)
         return path
 
     monkeypatch.setattr(_subagent_run, "_codex_home", home)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     role_id = _seal_role.register_subagent(SPEC, sealed_process, "delegate", "codex")
     summary, _ = await agent.subagent.func(
         brief="b", engine="codex", routed=True, answer_only=True, seal=SPEC.to_json(), seal_role=role_id
     )
-    [start], [role] = spawns.starts, spawns.roles
-    assert start.what == "a Codex sub-agent"
-    _through_the_launcher(start.argv, "codex")
-    assert_inside_the_jail(start.env, role.env)
-    assert "CODEX_HOME" in start.env
+    # The engine, then a `cat` of the answer file it wrote in the pod.
+    [start] = [s for s in spawns.starts if s.what == "a Codex sub-agent"]
+    assert spawns.unsealed == []
+    assert not start.kwargs.get("pass_fds")
+    assert "CODEX_HOME" in start.kwargs["env"] and start.role.env.items() <= start.kwargs["env"].items()
     assert "codex answer" in summary
 
 
-async def test_the_sealed_plan_follow_up_is_spawned_unprivileged_through_the_launcher(
+async def test_the_sealed_plan_follow_up_is_spawned_through_the_role_and_not_unprivileged(
     tmp_path, monkeypatch, spawns
 ):
+    calls = []
+
     class Done:
         returncode = 0
 
         async def communicate(self):
             return json.dumps({"result": "1. the rest"}).encode(), b""
 
-    async def fake_exec(*args, **kwargs):
+    async def spawn(what, argv, **kwargs):
+        calls.append((what, argv, kwargs))
         return Done()
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    await _subagent_run._ask_remaining_work(
-        "claude", tmp_path, {}, {"session_id": "s"}, "m", "e", launcher=["launch", "--"]
+    text = await _subagent_run._ask_remaining_work(
+        "claude", tmp_path, {"A": "1"}, {"session_id": "s"}, "m", "e", spawn=spawn
     )
-    [start] = spawns.starts
-    assert start.what == "a Claude Code sub-agent"
-    assert start.argv[:3] == ["launch", "--", "claude"]
+    [(what, argv, kwargs)] = calls
+    assert text == "1. the rest" and what == "a Claude Code sub-agent" and argv[:2] == ["claude", "-p"]
+    assert kwargs["env"] == {"A": "1"} and "pass_fds" not in kwargs
+    assert spawns.unsealed == []
 
 
 @pytest.fixture
@@ -524,8 +541,8 @@ async def test_a_sealed_sub_agent_whose_cli_never_started_is_not_retried(tmp_pat
         assert not isinstance(crash.value, flyte.errors.NonRecoverableError)
 
 
-async def test_a_sealed_workers_turn_limit_follow_up_runs_inside_its_jail(tmp_path, monkeypatch, spawns):
-    """`_claude_summary` hands the follow-up the worker's jail: its launcher, its env, the web tools off."""
+async def test_a_sealed_workers_turn_limit_follow_up_runs_in_its_pod(tmp_path, monkeypatch, spawns):
+    """`_claude_summary` hands the follow-up the worker's role: the plan turn runs through `role.spawn`."""
     repo = tmp_path / "work" / "repo"
     repo.mkdir(parents=True)
     git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
@@ -537,11 +554,7 @@ async def test_a_sealed_workers_turn_limit_follow_up_runs_inside_its_jail(tmp_pa
         [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
     ).stdout.strip()
     (repo / "tracked").write_text("after\n")
-    jail = SimpleNamespace(
-        argv_prefix=["seal-launch", "--"],
-        env={var: str(tmp_path / "jail-cache" / var) for var in JAIL_CACHE_VARS}
-        | {"PYTHONPATH": "jail-path"},
-    )
+    started = []
 
     class Done:
         returncode = 0
@@ -549,11 +562,11 @@ async def test_a_sealed_workers_turn_limit_follow_up_runs_inside_its_jail(tmp_pa
         async def communicate(self):
             return json.dumps({"result": "1. the rest"}).encode(), b""
 
-    async def fake_exec(*args, **kwargs):
+    async def spawn(what, argv, **kwargs):
+        started.append((what, argv, kwargs))
         return Done()
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    worker_env = {**os.environ, **jail.env}  # the env the worker itself was started with
+    jail = SimpleNamespace(spawn=spawn)
     raw = json.dumps({"subtype": "error_max_turns", "session_id": "s"}).encode()
     kwargs: dict[str, Any] = dict(
         brief="b",
@@ -566,12 +579,196 @@ async def test_a_sealed_workers_turn_limit_follow_up_runs_inside_its_jail(tmp_pa
         jail=jail,
     )
     summary = await _subagent_run._claude_summary(
-        raw, b"", 1, tmp_path / "work", ["claude"], worker_env, **kwargs
+        raw, b"", 1, tmp_path / "work", ["claude"], {"A": "1"}, **kwargs
     )
     assert "PARTIAL" in summary
+    [(what, argv, options)] = started
+    assert what == "a Claude Code sub-agent" and argv[0] == "claude" and "--resume" in argv
+    assert options["env"] == {"A": "1"} and "pass_fds" not in options
+    assert spawns.unsealed == [], "nothing of a sealed worker is spawned outside its pod"
+
+
+# --- the guarantees of the retired jail's launcher, carried by the role pod ---------------------------------
+
+
+class _Finished:
+    """What a pod's process returns once it has answered the follow-up."""
+
+    returncode = 0
+    stdin = SimpleNamespace(close=lambda: None)
+
+    async def communicate(self):
+        return json.dumps({"result": "1. the rest"}).encode(), b""
+
+
+class _RecordingHost:
+    """The part of a `PodHost` that `SealedRole.spawn` uses: it keeps the words and options of each start."""
+
+    def __init__(self) -> None:
+        self.starts: list[tuple[list[str], dict[str, Any]]] = []
+
+    async def spawn(self, words, **kwargs):
+        self.starts.append((words, kwargs))
+        return _Finished()
+
+
+def _recording_role(tmp_path: Path) -> tuple[_seal_role.SealedRole, _RecordingHost]:
+    host = _RecordingHost()
+    role = _seal_role.SealedRole(
+        "r",
+        {"ANTHROPIC_BASE_URL": "http://relay:1"},
+        {},
+        host=cast(Any, host),
+        roots=[tmp_path],
+        _shipped=True,
+    )
+    return role, host
+
+
+async def test_a_sealed_claude_subagent_is_spawned_unprivileged_with_the_jails_argv_and_env(
+    sealed_process, engine_env, spawns, tmp_path
+):
+    """Carries over "unprivileged, jail argv and env": a non-root pod process with the role's argv and env."""
+    role_id = _seal_role.register_subagent(SPEC, sealed_process, "reviewer", "claude")
+    _, output = await agent.subagent.func(
+        brief="b", engine="claude", routed=True, answer_only=True, seal=SPEC.to_json(), seal_role=role_id
+    )
+    ran = pod_run(tmp_path, "fake-claude.json")
+    assert ran["uid"] == os.getuid() != 0
+    assert ran["argv"][-len(_seal_guard.cli_deny_args()) :] == _seal_guard.cli_deny_args()
+    assert_the_pods_env(ran["env"], engine_env.relay_url)
+    assert ran["env"]["ANTHROPIC_BASE_URL"] == engine_env.relay_url
     [start] = spawns.starts
-    assert start.what == "a Claude Code sub-agent"
-    assert start.argv[:3] == ["seal-launch", "--", "claude"]
+    assert spawns.unsealed == [] and not start.kwargs.get("pass_fds")
+    assert start.role.env.items() <= start.kwargs["env"].items()
+    _check_sealed_result(output, role_id, engine_env)
+
+
+async def test_a_sealed_codex_subagent_has_the_launcher_and_web_search_off(
+    sealed_process, engine_env, tmp_path, monkeypatch, spawns
+):
+    """Carries over the sealed Codex launch with search off: the pod's Codex gets the relay and the flag."""
+
+    async def home(base, sealed=False):
+        path = tmp_path / "codex-home"
+        path.mkdir(exist_ok=True)
+        return path
+
+    monkeypatch.setattr(_subagent_run, "_codex_home", home)
+    role_id = _seal_role.register_subagent(SPEC, sealed_process, "delegate", "codex")
+    await agent.subagent.func(
+        brief="b", engine="codex", routed=True, answer_only=True, seal=SPEC.to_json(), seal_role=role_id
+    )
+    ran = pod_run(tmp_path, "fake-codex.json")
+    assert ran["argv"].count('web_search="disabled"') == 1
+    assert ran["argv"][ran["argv"].index('web_search="disabled"') - 1] == "-c"
+    assert 'model_provider="sealed"' in ran["argv"]
+    assert any(f'base_url="{engine_env.relay_url}/codex"' in word for word in ran["argv"])
+    assert [s.what for s in spawns.starts if s.what == "a Codex sub-agent"] and spawns.unsealed == []
+
+
+async def test_a_sealed_codex_subagent_is_spawned_unprivileged_with_the_jails_argv_and_env(
+    sealed_process, engine_env, tmp_path, monkeypatch, spawns
+):
+    """Carries over "unprivileged, jail argv and env" for Codex: non-root pod process, relay key, no login."""
+
+    async def home(base, sealed=False):
+        path = tmp_path / "codex-home"
+        path.mkdir(exist_ok=True)
+        return path
+
+    monkeypatch.setattr(_subagent_run, "_codex_home", home)
+    role_id = _seal_role.register_subagent(SPEC, sealed_process, "delegate", "codex")
+    await agent.subagent.func(
+        brief="b", engine="codex", routed=True, answer_only=True, seal=SPEC.to_json(), seal_role=role_id
+    )
+    ran = pod_run(tmp_path, "fake-codex.json")
+    assert ran["uid"] == os.getuid() != 0
+    assert_the_pods_env(ran["env"], engine_env.relay_url)
+    assert ran["env"]["SEAL_KEY"] and "ANTHROPIC_BASE_URL" not in ran["env"]
+    assert not (tmp_path / "codex-home" / "auth.json").exists(), "a sealed Codex has no login in its home"
+    [start] = [s for s in spawns.starts if s.what == "a Codex sub-agent"]
+    assert not start.kwargs.get("pass_fds") and start.role.env.items() <= start.kwargs["env"].items()
+    assert spawns.unsealed == []
+
+
+async def test_a_sealed_workers_turn_limit_follow_up_runs_inside_its_jail(tmp_path, monkeypatch, spawns):
+    """Carries over the follow-up inside the seal: the worker's own role starts it, web tools off."""
+    repo = tmp_path / "work" / "repo"
+    repo.mkdir(parents=True)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (repo / "tracked").write_text("before\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "Delegation base"], check=True)
+    base = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (repo / "tracked").write_text("after\n")
+    role, host = _recording_role(tmp_path)
+    raw = json.dumps({"subtype": "error_max_turns", "session_id": "s"}).encode()
+    kwargs: dict[str, Any] = dict(
+        brief="b",
+        role="",
+        model="m",
+        effort="e",
+        max_turns=3,
+        answer_only=False,
+        partial_base=base,
+        jail=role,
+    )
+    summary = await _subagent_run._claude_summary(
+        raw, b"", 1, tmp_path / "work", ["claude"], {"A": "1"}, **kwargs
+    )
+    assert "PARTIAL" in summary
+    [(words, options)] = host.starts
     deny = _seal_guard.cli_deny_args()
-    assert start.argv[-len(deny) :] == deny, "the web tools are off on the follow-up too"
-    assert jail.env.items() <= start.env.items()
+    assert words[0] == "claude" and "--resume" in words and words[-len(deny) :] == deny
+    assert options["env"] == {"A": "1"} and str(options["cwd"]) == str(tmp_path / "work")
+    assert spawns.unsealed == [], "nothing of a sealed worker is spawned outside its pod"
+
+
+async def test_the_plan_follow_up_runs_through_the_launcher(tmp_path, spawns):
+    """Carries over the plan follow-up through the launcher: it is `role.spawn`, which adds the deny args."""
+    role, host = _recording_role(tmp_path)
+    text = await _subagent_run._ask_remaining_work(
+        "claude", tmp_path, {"A": "1"}, {"session_id": "s"}, "m", "e", spawn=role.spawn
+    )
+    assert text == "1. the rest"
+    [(words, options)] = host.starts
+    deny = _seal_guard.cli_deny_args()
+    assert words[:2] == ["claude", "-p"] and "--resume" in words and words[-len(deny) :] == deny
+    assert options["env"] == {"A": "1"} and str(options["cwd"]) == str(tmp_path)
+    assert spawns.unsealed == []
+
+
+async def test_the_sealed_plan_follow_up_is_spawned_unprivileged_through_the_launcher(
+    sealed_process, engine_env, spawns, tmp_path
+):
+    """Carries over the unprivileged follow-up: in a real pod it runs non-root, through the role only."""
+    work = tmp_path / "w"
+    work.mkdir()
+    sealed = _seal_subagent.SubagentSeal(SPEC, "delegate-1", tmp_path, work)
+    role = await sealed.open("claude", sealed.config_dir("claude"))
+    try:
+        await _subagent_run._ask_remaining_work(
+            "claude",
+            work,
+            {
+                "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}",
+                "CLAUDE_CONFIG_DIR": str(sealed.config_dir("claude")),
+                **role.env,
+            },
+            {"session_id": "s"},
+            "m",
+            "e",
+            spawn=role.spawn,
+        )
+        sealed.exit_code = 0
+    finally:
+        await sealed.close()
+    ran = pod_run(tmp_path, "fake-claude.json")
+    assert ran["uid"] == os.getuid() != 0
+    [start] = spawns.starts
+    assert start.what == "a Claude Code sub-agent" and start.role is role
+    assert not start.kwargs.get("pass_fds") and spawns.unsealed == []

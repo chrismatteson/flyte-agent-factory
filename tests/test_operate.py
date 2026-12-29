@@ -683,6 +683,8 @@ def test_every_package_module_loads_with_the_agent():
     # `_image_inputs`, `_image_record`, `_image_reuse` and `_registry` are the deployer's image preflight;
     # `_deploy` imports them, so they ship in the slot env's `include` with it.
     # `_seal_launch` is `_factory`'s (the slot env's `include`); `_seal_report` is the operator's report tool.
+    # `_seal_netpol` is the operator's NetworkPolicy renderer (ops/seal_netpol.py); `_seal_pod_entry` runs
+    # only in a sealed role pod and ships in `sealed_env`'s own `include`.
     # `_grant_page` is `_factory_mcp`'s (the factory side); `_grants_cli` is the `credential-grant` command,
     # run by name in the session, so it is in the slot env's `include` too, as is `gemini_lease`, the
     # `gemini-lease` command of a slot where Gemini is deployed.
@@ -700,7 +702,7 @@ def test_every_package_module_loads_with_the_agent():
         "_factory_grants,_factory_live,_factory_mcp,_factory_meters,_factory_policy,_factory_recreate,"
         "_factory_status,_factory_usage,_grant_page,_grants_cli,_image_inputs,_image_record,_image_reuse,_image_user,_isolation_canary,_lane_admission,_lane_claims,_lane_controller,_lane_dynamic_remote,"
         "_lane_launcher,_lane_permit,_lane_recovery,_lane_remote,_lane_report,_lane_script,_lane_snapshot,_loop,_loop_flow,"
-        "_mcp_budget,_mcp_redact,_oss_follow,_planner,_planner_facts,_planner_runtime,_promote,_reconcile,_registry,_seal_launch,_seal_report,_slow_lane,_state_bucket,_state_volume,_tick_guard,"
+        "_mcp_budget,_mcp_redact,_oss_follow,_planner,_planner_facts,_planner_runtime,_promote,_reconcile,_registry,_seal_launch,_seal_netpol,_seal_pod_entry,_seal_report,_slow_lane,_state_bucket,_state_volume,_tick_guard,"
         "_timefmt,_webhook,gemini_lease,voice"
     )
 

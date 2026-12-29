@@ -13,6 +13,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from flyte.io import Dir
 
@@ -21,12 +22,10 @@ from . import (
     _delegation,
     _policy,
     _seal_record,
-    _seal_role,
     _seal_snapshot,
     _seal_subagent,
     _session_setup,
     _subagent_run,
-    _unprivileged,
 )
 from ._seal_spec import SealSpec
 
@@ -46,7 +45,7 @@ def _spec_for(seal: str) -> SealSpec:
 
 
 async def _communicate_bounded(
-    proc: asyncio.subprocess.Process, sealed: _seal_subagent.SubagentSeal, engine: str, timeout_s: float
+    proc: Any, sealed: _seal_subagent.SubagentSeal, engine: str, timeout_s: float
 ) -> tuple[bytes, bytes]:
     """Return the engine's stdout and stderr; kill it and raise `RuntimeError` once it exceeds `timeout_s`."""
     try:
@@ -78,11 +77,10 @@ async def _run_claude(
     max_turns: int,
     timeout_s: float,
 ) -> str:
-    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-    if not token:
+    if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():  # the relay needs it; the pod never does
         raise RuntimeError("no Claude setup-token available for the plain arm ([secrets] claude_token)")
     config_dir = sealed.config_dir("claude")
-    role = sealed.open("claude", config_dir)
+    role = await sealed.open("claude", config_dir)
     _auth.write_settings(config_dir, hold_dialogs=False, extra=_seal_subagent.claude_settings(role))
     _auth.mark_trusted(config_dir, work)
     argv = [
@@ -104,17 +102,16 @@ async def _run_claude(
         "CLAUDE_CONFIG_DIR": str(config_dir),
         **role.env,
     }
-    with _auth.token_fd(env, token) as (child_env, pass_fds):
-        proc = await _unprivileged.spawn(
-            "the plain arm's Claude Code",
-            *role.wrap(argv),
-            cwd=str(work),
-            env=child_env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            pass_fds=pass_fds,
-        )
+    # In the role's pod, with the role's key and no token: the relay holds the credential.
+    proc = await role.spawn(
+        "the plain arm's Claude Code",
+        argv,
+        cwd=str(work),
+        env=env,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
     raw, err = await _communicate_bounded(proc, sealed, "claude", timeout_s)
     stdout = raw.decode(errors="replace")
     if proc.returncode != 0:
@@ -129,8 +126,8 @@ async def _run_claude(
 async def _run_codex(
     sealed: _seal_subagent.SubagentSeal, work: Path, base: Path, brief: str, model: str, timeout_s: float
 ) -> str:
-    home = await _subagent_run._codex_home(base)
-    role = sealed.open("codex", home)
+    home = await _subagent_run._codex_home(base, sealed=True)
+    role = await sealed.open("codex", home)
     last = base / "codex-last.txt"
     argv = [
         "codex",
@@ -142,7 +139,7 @@ async def _run_codex(
         'cli_auth_credentials_store="file"',
         "-o",
         str(last),
-        *_seal_role.CODEX_TOOLS_OFF_ARGS,
+        *role.codex_args,
         # `_run_codex` drops a Claude alias here too: Codex has no "sonnet".
         *(["-m", model] if model and not _policy.is_claude_model(model) else []),
         "--",
@@ -154,9 +151,9 @@ async def _run_codex(
         "CODEX_HOME": str(home),
         **role.env,
     }
-    proc = await _unprivileged.spawn(
+    proc = await role.spawn(
         "the plain arm's Codex",
-        *role.wrap(argv),
+        argv,
         cwd=str(work),
         env=env,
         stdin=asyncio.subprocess.DEVNULL,
@@ -164,7 +161,9 @@ async def _run_codex(
         stderr=asyncio.subprocess.PIPE,
     )
     out, err = await _communicate_bounded(proc, sealed, "codex", timeout_s)
-    answer = last.read_text(errors="replace").strip() if last.is_file() else ""
+    answer = (
+        await role.read_file(last)
+    ).strip()  # written in the pod, which returns only when the role closes
     if proc.returncode != 0 or not answer:
         detail = (err.decode(errors="replace") or out.decode(errors="replace"))[-600:]
         raise RuntimeError(f"plain codex exited {proc.returncode}: {detail}")
@@ -201,7 +200,7 @@ async def run(
         _write_patch(work, spec)
         return text, await sealed.result_dir(whole=True)
     finally:
-        sealed.close(failed=True)  # a no-op after a result; closes the record of a run that failed
+        await sealed.close(failed=True)  # a no-op after a result; closes the record of a run that failed
 
 
 __all__ = ["PATCH_FILE", "run"]

@@ -119,3 +119,26 @@ def open_replacement(
             return live
         entry = next((e for e in reversed(history) if successor in (e.get("id"), e.get("condition"))), None)
     return None
+
+
+def _ci_text(data: dict[str, Any]) -> str:
+    """Return a human-readable form of a `ci-status` answer."""
+    if "log" in data:
+        note = " (truncated: the end of the log)" if data["truncated"] else ""
+        return f"job {data['job']} of {data['repo']}{note}\n{data['log']}"
+    lines = [f"{data['repo']} {data['branch']} @ {data['sha'][:12]}"]
+    for title, key, state, name in (
+        ("workflow runs", "runs", "conclusion", "name"),
+        ("check-runs (id is the job id for --logs)", "checks", "conclusion", "name"),
+        ("statuses", "statuses", "state", "context"),
+    ):
+        lines.append(f"{title}:")
+        for item in data[key]:
+            result = item[state] or item.get("status") or "?"
+            ident = f"{item['id']} " if "id" in item else ""
+            lines.append(f"  {ident}{item[name]}: {result} {item['url']}".rstrip())
+        if not data[key]:
+            lines.append("  (none)")
+    if data["missing"]:
+        lines.append(f"not readable, so missing above: the GitHub App lacks {', '.join(data['missing'])}")
+    return "\n".join(lines)

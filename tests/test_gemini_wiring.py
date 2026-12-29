@@ -318,7 +318,7 @@ def test_both_backends_deploy_gemini_only_when_the_profile_configures_it(name):
 
 
 def test_the_images_get_the_cli_only_when_deployed(monkeypatch):
-    from flyte_agent_factory import agent
+    from flyte_agent_factory import _pod_env, agent
 
     calls: list[Any] = []
 
@@ -326,7 +326,7 @@ def test_the_images_get_the_cli_only_when_deployed(monkeypatch):
         calls.append("agy")
         return image
 
-    monkeypatch.setattr(agent, "with_antigravity", antigravity)
+    monkeypatch.setattr(_pod_env, "with_antigravity", antigravity)
     img: Any = object()
     assert agent._with_gemini(img) is img and not calls
     monkeypatch.setenv("AGENT_FACTORY_GEMINI_ACCOUNT", "account-a")

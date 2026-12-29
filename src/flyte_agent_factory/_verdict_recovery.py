@@ -33,12 +33,13 @@ from flyte_agent_factory import (
     _findings,
     _no_verdict,
     _policy,
-    _seal_guard,
+    _seal_role,
     _session_config,
     _timeline,
     _unprivileged,
     _usage,
 )
+from flyte_agent_factory._seal_channel import PodProcess
 
 #: The structured answer: a verdict and nothing else, so a stray word cannot pass for one.
 SCHEMA = {
@@ -170,41 +171,48 @@ async def run_claude(
     session: str,
     prompt: str,
     *,
-    launcher: Sequence[str] = (),
+    spawn: Callable[..., Awaitable[Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one `claude -p --resume` turn with the verdict schema and return its result JSON.
 
     The same credential path and seal as the judge's own call (see `_subagent_run._ask_remaining_work`,
-    the other short `--resume` turn). Raises when there is no result: `recover` turns that into "failed".
+    the other short `--resume` turn): `spawn` is a sealed judge's `role.spawn`, the same pod. Raises when
+    there is no result: `recover` turns that into "failed".
     """
-    with _auth.token_fd(env, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()) as (child_env, pass_fds):
-        proc = await _unprivileged.spawn(
-            "a Claude Code sub-agent",
-            *launcher,  # a sealed judge's follow-up turn is inside the same seal
-            claude,
-            "-p",
-            prompt,
-            "--resume",
-            session,
-            "--output-format",
-            "json",
-            "--json-schema",
-            json.dumps(SCHEMA),
-            *_policy.argv(_policy.Setting(model, effort)),
-            "--max-turns",
-            _MAX_TURNS,
-            "--tools",
-            "",
-            "--permission-mode",
-            "bypassPermissions",
-            *(_seal_guard.cli_deny_args() if launcher else ()),
-            cwd=str(work),
-            env=child_env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            pass_fds=pass_fds,
-        )
+    argv = [
+        claude,
+        "-p",
+        prompt,
+        "--resume",
+        session,
+        "--output-format",
+        "json",
+        "--json-schema",
+        json.dumps(SCHEMA),
+        *_policy.argv(_policy.Setting(model, effort)),
+        "--max-turns",
+        _MAX_TURNS,
+        "--tools",
+        "",
+        "--permission-mode",
+        "bypassPermissions",
+    ]
+    options: dict[str, Any] = {
+        "cwd": str(work),
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.DEVNULL,
+    }
+    if spawn is not None:
+        proc = await spawn("a Claude Code sub-agent", argv, env=env, **options)
+    else:
+        with _auth.token_fd(env, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()) as (
+            child_env,
+            pass_fds,
+        ):
+            proc = await _unprivileged.spawn(
+                "a Claude Code sub-agent", *argv, env=child_env, pass_fds=pass_fds, **options
+            )
     try:
         raw, _ = await asyncio.wait_for(proc.communicate(), timeout=FOLLOWUP_TIMEOUT_S)
     except asyncio.TimeoutError:
@@ -227,13 +235,13 @@ async def run_codex(
     model: str,
     effort: str,
     tokens: Callable[[list[dict[str, Any]]], dict[str, int]],
-    wrap: Callable[[list[str]], list[str]] = list,
+    role: _seal_role.SealedRole | None = None,
     tools_off: Sequence[str] = (),
     scratch: Path | None = None,
 ) -> dict[str, Any]:
     """Run one `codex exec resume` turn with the verdict schema and return a payload `read_verdict` reads.
 
-    The same options, `env` (so `CODEX_HOME`) and jail (`wrap`, `tools_off`) as the judge's own call. The
+    The same options, `env` (so `CODEX_HOME`) and seal (`role`, `tools_off`) as the judge's own call. The
     schema goes in a file because `--output-schema` takes a path; the answer comes back in the `-o` file as
     JSON, or as text when the model ignored the schema. `tokens` maps the `turn.completed` events to the
     usage fields `with_followup` adds. Raises when there is no answer: `recover` turns that into "failed".
@@ -262,15 +270,21 @@ async def run_codex(
             argv += ["-m", model]
         # After `--`, the id then the prompt: `resume` takes them in that order.
         argv += [*tools_off, "--", session, prompt]
-        proc = await _unprivileged.spawn(
-            "a Codex sub-agent",
-            *wrap(argv),
-            cwd=str(work),
-            env=env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
+        options: dict[str, Any] = {
+            "cwd": str(work),
+            "env": env,
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.DEVNULL,
+        }
+        proc: asyncio.subprocess.Process | PodProcess
+        if role is not None:
+            # The pod has neither the schema nor this directory: write the schema there first.
+            proc = await role.spawn(
+                "a Codex sub-agent", argv, files={str(schema): schema.read_bytes()}, **options
+            )
+        else:
+            proc = await _unprivileged.spawn("a Codex sub-agent", *argv, **options)
         try:
             raw, _ = await asyncio.wait_for(proc.communicate(), timeout=FOLLOWUP_TIMEOUT_S)
         except asyncio.TimeoutError:
@@ -278,7 +292,10 @@ async def run_codex(
             raise
         if proc.returncode != 0:
             raise RuntimeError(f"follow-up exited {proc.returncode}")
-        text = last.read_text(errors="replace").strip() if last.is_file() else ""
+        if role is not None:
+            text = (await role.read_file(last)).strip()
+        else:
+            text = last.read_text(errors="replace").strip() if last.is_file() else ""
     if not text:
         raise RuntimeError("follow-up gave no answer")
     events: list[dict[str, Any]] = []

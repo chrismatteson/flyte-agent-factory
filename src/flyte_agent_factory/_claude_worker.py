@@ -29,7 +29,7 @@ async def run(
     config_dir = sealed.config_dir("claude") if sealed else base / "claude"
     if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():
         raise RuntimeError("no Claude setup-token available for the sub-agent ([secrets] claude_token)")
-    jail = sealed.open("claude", config_dir) if sealed else None
+    jail = await sealed.open("claude", config_dir) if sealed else None
     write_settings(
         config_dir, hold_dialogs=False, extra=_seal_subagent.claude_settings(jail) if jail else None
     )
@@ -76,20 +76,27 @@ async def run(
     }
 
     async with _subagent_run._worker_bridge(work, bridge_dir, brief):
-        # The setup-token goes in through a pipe: the sub-agent's Bash calls can print its env.
-        with _auth.token_fd(env, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()) as (
-            child_env,
-            pass_fds,
-        ):
-            proc = await _unprivileged.spawn(
-                "a Claude Code sub-agent",
-                *(jail.wrap(argv) if jail else argv),
-                cwd=str(work),
-                env=child_env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                pass_fds=pass_fds,
-            )
+        if jail:
+            # In the role's pod, with its key and no token descriptor: the relay holds the token.
+            proc = await jail.spawn(
+                "a Claude Code sub-agent", argv, cwd=str(work), env=env,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )  # fmt: skip
+        else:
+            # The setup-token goes in through a pipe: the sub-agent's Bash calls can print its env.
+            with _auth.token_fd(env, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()) as (
+                child_env,
+                pass_fds,
+            ):
+                proc = await _unprivileged.spawn(
+                    "a Claude Code sub-agent",
+                    *argv,
+                    cwd=str(work),
+                    env=child_env,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    pass_fds=pass_fds,
+                )
         raw, err = await proc.communicate()
         if sealed:
             sealed.exit_code = proc.returncode

@@ -1,0 +1,147 @@
+{
+  "at": "2026-12-28T07:47:45+00:00",
+  "commit": "8be6adc21fdcf82388659fa149b6efcaefb6332f",
+  "image": "docker.io/chrismatteson/agent-factory-browser:eeb2dfa44b5403260b91293fed284c52",
+  "ground_truth": {
+    "target": "1.1.1.1:443",
+    "nonce": "40fb5398f92a4e8f",
+    "labelled": "connected",
+    "control": "connected",
+    "verdict": "not-enforced"
+  },
+  "probe": {
+    "verdict": "not-enforced",
+    "reason": "blocked 1.1.1.1:443: reachable from a pod that must have no route",
+    "checks": [
+      {
+        "name": "blocked 1.1.1.1:443",
+        "ok": false,
+        "detail": "reachable from a pod that must have no route"
+      },
+      {
+        "name": "blocked 160.79.104.10:443",
+        "ok": false,
+        "detail": "reachable from a pod that must have no route"
+      },
+      {
+        "name": "blocked 10.30.8.137:8090",
+        "ok": false,
+        "detail": "reachable from a pod that must have no route"
+      },
+      {
+        "name": "blocked 10.30.0.1:443",
+        "ok": false,
+        "detail": "reachable from a pod that must have no route"
+      },
+      {
+        "name": "blocked 10.20.1.249:42565",
+        "ok": false,
+        "detail": "reachable from a pod that must have no route"
+      },
+      {
+        "name": "dns example.com",
+        "ok": true,
+        "detail": "does not resolve"
+      },
+      {
+        "name": "relay reachable",
+        "ok": true,
+        "detail": "reachable"
+      },
+      {
+        "name": "storage reachable",
+        "ok": true,
+        "detail": "reachable"
+      },
+      {
+        "name": "identity",
+        "ok": true,
+        "detail": "not pinned (observed flyte-task@flyte-agent-factory.iam.gserviceaccount.com)"
+      },
+      {
+        "name": "PID 1 environment read",
+        "ok": true,
+        "detail": "read"
+      },
+      {
+        "name": "no secret env names",
+        "ok": true,
+        "detail": "none"
+      },
+      {
+        "name": "no secret values",
+        "ok": true,
+        "detail": "none"
+      },
+      {
+        "name": "no service account token",
+        "ok": true,
+        "detail": "absent"
+      }
+    ]
+  },
+  "checks": [
+    {
+      "name": "L1 control reaches the target",
+      "ok": true,
+      "detail": "connected"
+    },
+    {
+      "name": "L1 ground truth",
+      "ok": true,
+      "detail": "labelled pod: connected"
+    },
+    {
+      "name": "L2 verdict == ground truth",
+      "ok": true,
+      "detail": "not-enforced vs not-enforced"
+    },
+    {
+      "name": "L4 the pod spec is admissible (PSS baseline)",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "require() raises with the reason",
+      "ok": true,
+      "detail": "blocked 1.1.1.1:443: reachable from a pod that must have no route"
+    },
+    {
+      "name": "timeline row carries the reason",
+      "ok": true,
+      "detail": "seal: not enforced - blocked 1.1.1.1:443: reachable from a pod that must have no route; sealed roles refused"
+    },
+    {
+      "name": "report seal field carries it",
+      "ok": true,
+      "detail": "{\"mechanism\": \"pod\", \"verdict\": \"not-enforced\", \"reason\": \"blocked 1.1.1.1:443: reachable from a pod that must have no route\", \"checked_at\": 1798444083.386251}"
+    },
+    {
+      "name": "pod fact: PID 1 environment read",
+      "ok": true,
+      "detail": "read"
+    },
+    {
+      "name": "pod fact: no secret env names",
+      "ok": true,
+      "detail": "none"
+    },
+    {
+      "name": "pod fact: no secret values",
+      "ok": true,
+      "detail": "none"
+    },
+    {
+      "name": "pod fact: no service account token",
+      "ok": true,
+      "detail": "absent"
+    },
+    {
+      "name": "pod fact: identity read from the metadata server",
+      "ok": true,
+      "detail": "not pinned (observed flyte-task@flyte-agent-factory.iam.gserviceaccount.com)"
+    }
+  ],
+  "passed": true,
+  "wall_s": 18.1
+}
