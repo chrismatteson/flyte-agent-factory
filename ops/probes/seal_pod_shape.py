@@ -50,6 +50,23 @@ if not IN_POD:
     SHAPE = _seal_pod_spec.PodShape(dns=DNS)
 
 
+def shareable_image(image: str | None) -> str | None:
+    """Return the image reference with its registry owner replaced by `<owner>`, as evidence records it.
+
+    Evidence is published with the engine, and the owner path (`docker.io/<user>/...`) names the person
+    who built the slot image. The registry, repository and tag stay, so the record still says which
+    build ran.
+    """
+    if not image:
+        return image
+    parts = image.split("/")
+    if len(parts) >= 3:
+        return "/".join([parts[0], "<owner>", parts[-1]])
+    if len(parts) == 2 and not any(c in parts[0] for c in ".:") and parts[0] != "localhost":
+        return "/".join(["<owner>", parts[1]])
+    return image
+
+
 class _SubmitOnlyTemplate(flyte.PodTemplate):
     """The role pod template, pickled as a spec-less `PodTemplate`: only the submitting side reads it."""
 
@@ -152,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     evidence: dict[str, Any] = {
         "dns": DNS,
         "requested": requested,
-        "image": os.environ.get("FLYTE_INTERNAL_IMAGE"),
+        "image": shareable_image(os.environ.get("FLYTE_INTERNAL_IMAGE")),
     }
     try:
         evidence["observed"] = asyncio.run(run())

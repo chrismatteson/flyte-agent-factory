@@ -1,7 +1,7 @@
 {
   "at": "2026-12-28T07:47:45+00:00",
   "commit": "8be6adc21fdcf82388659fa149b6efcaefb6332f",
-  "image": "docker.io/chrismatteson/agent-factory-browser:eeb2dfa44b5403260b91293fed284c52",
+  "image": "docker.io/<owner>/agent-factory-browser:eeb2dfa44b5403260b91293fed284c52",
   "ground_truth": {
     "target": "1.1.1.1:443",
     "nonce": "40fb5398f92a4e8f",

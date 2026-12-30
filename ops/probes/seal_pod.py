@@ -48,7 +48,7 @@ import flyte.errors
 # fails with ModuleNotFoundError (as in ops/bootstrap.py). The script's own directory is on the path already.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-from seal_pod_shape import _SubmitOnlyTemplate  # type: ignore[import-not-found]  # a sibling script
+from seal_pod_shape import _SubmitOnlyTemplate, shareable_image  # type: ignore[import-not-found]  # a sibling script
 
 from flyte_agent_factory import (
     _profile,
@@ -348,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
         "at": datetime.now(UTC).isoformat(timespec="seconds"),
         "commit": _read_commit(),
     }
-    evidence["image"] = _IMAGE
+    evidence["image"] = shareable_image(_IMAGE)
     try:
         evidence |= asyncio.run(run(checks))
     except Exception as exc:

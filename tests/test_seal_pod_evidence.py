@@ -169,3 +169,29 @@ def test_a_probe_without_the_slot_image_refuses_before_it_touches_the_cluster(
     assert probe.main([]) == 2
     err = capsys.readouterr().err
     assert "FLYTE_INTERNAL_IMAGE" in err
+
+
+@pytest.mark.parametrize(
+    ("image", "recorded"),
+    [
+        ("docker.io/someone/agent-factory-browser:abc123", "docker.io/<owner>/agent-factory-browser:abc123"),
+        ("ghcr.io/org/team/agent-factory:abc", "ghcr.io/<owner>/agent-factory:abc"),
+        ("someone/agent-factory:abc", "<owner>/agent-factory:abc"),
+        ("localhost:5000/agent-factory:abc", "localhost:5000/agent-factory:abc"),
+        ("agent-factory:abc", "agent-factory:abc"),
+        (None, None),
+    ],
+)
+def test_evidence_records_the_image_without_its_registry_owner(seal_pod, image, recorded):
+    import seal_pod_shape  # type: ignore[import-not-found]  # a sibling script, on the path via `seal_pod`
+
+    assert seal_pod_shape.shareable_image(image) == recorded
+
+
+@pytest.mark.parametrize("name", ["seal-pod.json", "seal-pod-shape.json"])
+def test_committed_evidence_names_no_registry_owner(name):
+    import json
+
+    evidence = json.loads((PROBES.parents[1] / "docs/test-lanes-evidence" / name).read_text())
+    image = evidence["image"]
+    assert image.split("/")[1] == "<owner>", image

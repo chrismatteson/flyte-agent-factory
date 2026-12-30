@@ -58,7 +58,7 @@
       ]
     }
   },
-  "image": "docker.io/chrismatteson/agent-factory-browser:14501fd2d536707a19b30a49ea6a7299",
+  "image": "docker.io/<owner>/agent-factory-browser:14501fd2d536707a19b30a49ea6a7299",
   "observed": {
     "service_account_dir_exists": false,
     "service_account_dir": null,
