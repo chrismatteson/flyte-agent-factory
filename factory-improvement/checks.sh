@@ -48,7 +48,7 @@ if [[ -n "${AGENT_FACTORY_PYTEST_JUNIT_DIR:-}" && $# -eq 0 ]]; then
   git rev-parse HEAD >"$AGENT_FACTORY_PYTEST_JUNIT_DIR/head"
 fi
 
-# Tests the caller deselects for its host (seal tests, where the host denies mount in a user namespace), one
+# Tests the caller deselects for its host, one
 # node id per line. They do not narrow the run, so the junit record above stands.
 if [[ -n ${AGENT_FACTORY_CHECKS_DESELECT:-} ]]; then
   while IFS= read -r node; do

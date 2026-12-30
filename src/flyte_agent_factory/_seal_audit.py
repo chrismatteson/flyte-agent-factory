@@ -63,9 +63,14 @@ GOLD_FIELDS = ("fix_patch", "test_patch", "shas", "task_project", "forbidden_pat
 ALLOWED_PROXY_ROUTES = ("model", "index", "files", "push")
 # Not gemini: sealed runs are not built for Gemini.
 ENGINES = ("claude", "codex")
-#: What every role must have; a claude role also needs `guard` (Codex has no hook: `_seal_role.seal_flags`).
-SEAL_FLAGS = ("net", "tools_off", "fs_readonly")
-CLAUDE_SEAL_FLAGS = (*SEAL_FLAGS, "guard")
+#: What every pod role must have. `selfcheck_enforced` is no stored key: it reads `seal.selfcheck.enforced`,
+#: the verdict the pod's own self-check returned over the channel (docs/seal-pod-design.md section 6).
+SEAL_FLAGS = ("net", "tools_off", "record_outside", "selfcheck_enforced")
+#: What a record written before the pod mechanism has (an in-pod mount jail); `fs_readonly` is that jail's.
+#: A claude role also needs `guard` there (Codex had no hook). Pod roles are judged by the relay's guard.
+LEGACY_SEAL_FLAGS = ("net", "tools_off", "fs_readonly")
+LEGACY_CLAUDE_SEAL_FLAGS = (*LEGACY_SEAL_FLAGS, "guard")
+POD_MECHANISM = "pod"
 #: Tools whose input is something a role wrote (a gold line in it was authored, not found).
 AUTHOR_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "apply_patch")
 AGENT_TOOLS = ("Agent", "Task")
@@ -592,8 +597,15 @@ def check_seal(root: Path, manifest: dict[str, Any], role_id: str, role_dir: Pat
         return [Finding(INCOMPLETE, role_id, rel, 1, f"unknown engine {engine!r}; expected one of {ENGINES}")]
     if not isinstance(seal, dict):
         return [Finding(UNSEALED, role_id, rel, 1, "role.json has no seal flags")]
-    required = CLAUDE_SEAL_FLAGS if engine == "claude" else SEAL_FLAGS
-    off = [flag for flag in required if seal.get(flag) is not True]
+    required: tuple[str, ...]
+    if seal.get("mechanism") == POD_MECHANISM:
+        selfcheck = seal.get("selfcheck")
+        flags = {**seal, "selfcheck_enforced": isinstance(selfcheck, dict) and selfcheck.get("enforced")}
+        required = SEAL_FLAGS
+    else:
+        flags = seal
+        required = LEGACY_CLAUDE_SEAL_FLAGS if engine == "claude" else LEGACY_SEAL_FLAGS
+    off = [flag for flag in required if flags.get(flag) is not True]
     if off:
         return [Finding(UNSEALED, role_id, rel, 1, f"seal flags not true: {', '.join(off)}")]
     if seal.get("spec_sha256") != manifest.get("spec_sha256"):

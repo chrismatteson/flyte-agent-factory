@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import random
 import subprocess
 import sys
 from pathlib import Path
@@ -138,6 +139,67 @@ def test_one_file_heavier_than_the_rest_gets_a_shard_of_its_own():
 def test_the_shard_count_is_clamped_to_the_number_of_files():
     assert len(_lane_shards.plan_shards(["a", "b"], {"a": 1.0, "b": 1.0}, 8)) == 2
     assert _lane_shards.plan_shards([], {}, 8) == []
+
+
+def test_every_shard_gets_a_file_the_lane_recorded_so_none_selects_nothing():
+    # The slow lane's shape: few files with slow tests (recorded), many heavier-looking files without any
+    # (sized from their source). Planned blind, the two big unrecorded files would take shards of their own,
+    # which select nothing and end with pytest's 5 ("shard 7/8 exit 5").
+    known = {"tests/test_tf.py#0/2", "tests/test_tf.py#1/2", "tests/test_flow.py", "tests/test_clock.py"}
+    weights = {
+        "tests/test_tf.py#0/2": 400.0,
+        "tests/test_tf.py#1/2": 400.0,
+        "tests/test_flow.py": 90.0,
+        "tests/test_clock.py": 9.0,
+        "tests/test_gates.py": 160.0,
+        "tests/test_relay.py": 120.0,
+        **{f"tests/test_{i}.py": 2.0 for i in range(30)},
+    }
+    files = list(weights)
+    blind = _lane_shards.plan_shards(files, weights, 6)
+    assert any(not set(shard) & known for shard in blind)
+
+    shards = _lane_shards.plan_shards(files, weights, 6, known)
+    assert len(shards) == len(known)
+    assert all(set(shard) & known for shard in shards)
+    assert sorted(f for shard in shards for f in shard) == sorted(files)
+    assert _lane_shards.plan_shards(files, weights, 6, known) == shards  # still deterministic
+
+
+def test_with_no_recorded_file_the_plan_is_the_blind_one():
+    files = [f"tests/test_{i}.py" for i in range(23)]
+    weights = {f: float(i % 7 + 1) for i, f in enumerate(files)}
+    blind = _lane_shards.plan_shards(files, weights, 5)
+    assert _lane_shards.plan_shards(files, weights, 5, ()) == blind
+    assert _lane_shards.plan_shards(files, weights, 5, {"tests/gone.py"}) == blind
+
+
+def test_fewer_shards_than_requested_when_few_files_are_recorded():
+    weights = {"a": 1.0, "b": 50.0, "c": 50.0, "d": 50.0}
+    shards = _lane_shards.plan_shards(list(weights), weights, 4, {"a"})
+    assert shards == [["a", "b", "c", "d"]]
+
+
+def test_a_lane_plan_gives_every_shard_a_file_with_tests_of_its_marker(tmp_path, monkeypatch):
+    from flyte_agent_factory import _slow_lane
+
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    slow = "import pytest\n\npytestmark = pytest.mark.slow\n\n\ndef test_x():\n    pass\n"
+    (tests / "test_a.py").write_text(slow)
+    (tests / "test_b.py").write_text(slow)
+    # Fast-only and big, so its size makes it the heaviest file of a slow lane planned blind.
+    (tests / "test_c.py").write_text("def test_c():\n    pass\n" + "#" * 400_000 + "\n")
+    (tests / "lane_durations.json").write_text(
+        json.dumps({"slow": {"tests/test_a.py": 1.0, "tests/test_b.py": 1.0}})
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    knobs = _slow_lane.Knobs(cpus=1, max_shards=3, target_s=1, budget_s=1100)
+    plan = _slow_lane._plan_lane(["-m", "slow"], knobs, _slow_lane.Budget(knobs.budget_s))
+    assert len(plan.shards) == 2
+    assert all({"tests/test_a.py", "tests/test_b.py"} & set(shard) for shard in plan.shards)
+    assert sorted(unit for shard in plan.shards for unit in shard) == [f"tests/test_{x}.py" for x in "abc"]
 
 
 def test_zero_weights_still_spread_over_the_shards():
@@ -467,3 +529,217 @@ def test_a_shards_summary_is_its_failures_then_pytests_last_summary_line():
     assert lines[:10] == [f"FAILED tests/test_a.py::t{i} - AssertionError" for i in range(10)]
     assert lines[10:] == ["... and 3 more", "13 failed, 40 passed, 2 skipped in 61.20s (0:01:01)"]
     assert _lane_shards.summarize_tail("no pytest here\n") == []
+
+
+_SLOW_TEST = "import pytest\n\npytestmark = pytest.mark.slow\n\n\ndef test_x():\n    pass\n"
+
+
+def _lane_tree(tmp_path: Path, durations: dict[str, float], fast_padding: int = 0) -> Path:
+    """Write a project of test_a and test_b (one slow test each), test_c (fast); `durations` seed it."""
+    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers =\n    slow: slow\n")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_a.py").write_text(_SLOW_TEST)
+    (tests / "test_b.py").write_text(_SLOW_TEST)
+    (tests / "test_c.py").write_text("def test_c():\n    pass\n" + "#" * fast_padding + "\n")
+    (tests / "lane_durations.json").write_text(json.dumps({"slow": durations}))
+    return tmp_path
+
+
+def _shard_exit_codes(root: Path, selections) -> list[int]:
+    plugin_dir = root / "plug"
+    plugin_dir.mkdir()
+    (plugin_dir / f"{_lane_shards.PLUGIN_MODULE}.py").write_text(_lane_shards.PLUGIN_SOURCE)
+    return [
+        subprocess.run(
+            [sys.executable, "-m", "pytest", "--collect-only", "-q", "-m", "slow", "-p", "no:cacheprovider"]
+            + [*selection, "tests"],
+            cwd=root,
+            env={**os.environ, "PYTHONPATH": str(plugin_dir)},
+            capture_output=True,
+            text=True,
+        ).returncode
+        for selection in selections
+    ]
+
+
+def _plan_in(root: Path, monkeypatch, knobs, count_tests: bool, lane_args=()):
+    from flyte_agent_factory import _slow_lane
+
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root / "cache"))
+    if count_tests:
+        monkeypatch.setattr(_slow_lane, "_count_lane_tests", _lane_shards.count_lane_tests)
+    return _slow_lane._plan_lane(["-m", "slow", *lane_args], knobs, _slow_lane.Budget(knobs.budget_s))
+
+
+def test_a_cache_entry_for_a_file_without_tests_of_the_lane_does_not_make_a_shard(tmp_path, monkeypatch):
+    from flyte_agent_factory import _slow_lane
+
+    root = _lane_tree(tmp_path, {"tests/test_a.py": 1.0, "tests/test_b.py": 1.0}, fast_padding=200_000)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    cache = _lane_shards._locate_cache_file(root, "slow")
+    cache.parent.mkdir(parents=True)
+    cache.write_text(json.dumps({"tests/test_c.py": 5.0}))
+    knobs = _slow_lane.Knobs(cpus=1, max_shards=4, target_s=1, budget_s=1100)
+    plan = _plan_in(root, monkeypatch, knobs, count_tests=True)
+    assert len(plan.shards) == 2
+    assert pytest.ExitCode.NO_TESTS_COLLECTED not in _shard_exit_codes(root, plan.selections)
+
+
+def test_a_split_file_has_no_more_parts_than_tests_so_no_shard_selects_nothing(tmp_path, monkeypatch):
+    from flyte_agent_factory import _slow_lane
+
+    root = _lane_tree(tmp_path, {"tests/test_a.py": 1600.0, "tests/test_b.py": 10.0})
+    knobs = _slow_lane.Knobs(cpus=2, max_shards=8, target_s=300, budget_s=1100)
+    plan = _plan_in(root, monkeypatch, knobs, count_tests=True)
+    assert len(plan.shards) == 2
+    assert pytest.ExitCode.NO_TESTS_COLLECTED not in _shard_exit_codes(root, plan.selections)
+
+
+def test_a_file_is_never_split_into_more_parts_than_it_has_tests():
+    weights = {"a": 100.0, "b": 100.0, "c": 100.0, "d": 100.0}
+    tests = {"a": 1, "b": 2, "c": 10}
+    units, unit_weights = _lane_shards.split_heavy_files(list(weights), weights, 10.0, tests)
+    assert units == ["a", "b#0/2", "b#1/2", *(f"c#{i}/10" for i in range(10)), "d"]
+    assert unit_weights["b#0/2"] == 50.0 and unit_weights["a"] == 100.0
+    # Without counts it is the blind split.
+    assert len(_lane_shards.split_heavy_files(["a"], weights, 10.0)[0]) == 10
+
+
+def test_the_tests_of_each_file_are_counted_in_the_tree(tmp_path):
+    root = _lane_tree(tmp_path, {})
+    (root / "tests/test_a.py").write_text(_SLOW_TEST + "\n\ndef test_y():\n    pass\n")
+    counts = _lane_shards.count_lane_tests(root, [sys.executable], ["tests", "-m", "slow"])
+    assert counts == {"tests/test_a.py": 2, "tests/test_b.py": 1}
+    everything = _lane_shards.count_lane_tests(root, [sys.executable], ["tests"])
+    assert everything == {"tests/test_a.py": 2, "tests/test_b.py": 1, "tests/test_c.py": 1}
+
+
+def test_a_count_fails_as_none_on_a_collection_error_or_a_missing_interpreter(tmp_path):
+    root = _lane_tree(tmp_path, {})
+    assert _lane_shards.count_lane_tests(root, ["/nonexistent/python"], ["tests"]) is None
+    (root / "tests/test_a.py").write_text("def test_(:\n")
+    assert _lane_shards.count_lane_tests(root, [sys.executable], ["tests", "-m", "slow"]) is None
+
+
+def test_a_count_fails_as_none_when_pytest_times_out(tmp_path, monkeypatch):
+    def hang(*args, **kwargs):
+        raise subprocess.TimeoutExpired("pytest", 90)
+
+    monkeypatch.setattr(subprocess, "run", hang)
+    assert _lane_shards.count_lane_tests(tmp_path, [sys.executable], []) is None
+
+
+def test_the_count_reads_both_the_per_test_and_the_per_file_lines():
+    per_test = (
+        "tests/test_a.py::test_x\ntests/test_a.py::TestC::test_y[p]\ntests/sub/test_b.py::test_z\n\n3 tests"
+    )
+    assert _lane_shards.parse_test_counts(per_test) == {"tests/test_a.py": 2, "tests/sub/test_b.py": 1}
+    per_file = "tests/test_a.py: 12\ntests/sub/test_b.py: 1\n\n13 tests collected in 0.5s"
+    assert _lane_shards.parse_test_counts(per_file) == {"tests/test_a.py": 12, "tests/sub/test_b.py": 1}
+    assert _lane_shards.parse_test_counts("no tests ran") == {}
+
+
+def test_an_uncounted_lane_plans_from_the_recorded_durations_alone(tmp_path, monkeypatch):
+    from flyte_agent_factory import _slow_lane
+
+    root = _lane_tree(tmp_path, {"tests/test_a.py": 1600.0, "tests/test_b.py": 10.0}, fast_padding=400_000)
+    knobs = _slow_lane.Knobs(cpus=2, max_shards=8, target_s=300, budget_s=1100)
+    monkeypatch.setattr(_slow_lane, "_count_lane_tests", lambda root, python, pytest_args: None)
+    plan = _plan_in(root, monkeypatch, knobs, count_tests=False)
+
+    files = _lane_shards.discover_test_files(root)
+    durations = _lane_shards.read_seed_durations(root, "slow")
+    units, weights = _lane_shards.split_heavy_files(
+        files,
+        _lane_shards.weigh_files(root, files, durations),
+        _slow_lane.Budget(knobs.budget_s).runtime_s(False) * _lane_shards.FILL,
+    )
+    known = {u for u in units if u.partition("#")[0] in durations}
+    count = _lane_shards.count_shards(sum(weights.values()), knobs.cpus, knobs.target_s, knobs.max_shards)
+    assert [list(s) for s in plan.shards] == _lane_shards.plan_shards(units, weights, count, known)
+    assert any("#" in unit for shard in plan.shards for unit in shard)  # the blind split of the long file
+
+
+def test_a_plan_with_known_units_is_deterministic_whatever_the_input_order():
+    known = {f"tests/test_k{i}.py" for i in range(3)} | {"tests/test_big.py#0/2", "tests/test_big.py#1/2"}
+    weights = {
+        **dict.fromkeys(known, 4.0),
+        **{f"tests/test_u{i}.py": float(i % 3) for i in range(12)},
+        "tests/test_big.py#0/2": 40.0,
+        "tests/test_big.py#1/2": 40.0,
+    }
+    files = list(weights)
+    first = _lane_shards.plan_shards(files, weights, 4, known)
+    assert all(set(shard) & known for shard in first)
+    rng = random.Random(7)
+    for _ in range(5):
+        shuffled = rng.sample(files, len(files))
+        reweighed = dict(rng.sample(list(weights.items()), len(weights)))
+        assert _lane_shards.plan_shards(shuffled, reweighed, 4, known) == first
+        assert (
+            _lane_shards.plan_shards(shuffled, reweighed, 4, set(rng.sample(sorted(known), len(known))))
+            == first
+        )
+
+
+def test_a_negative_recorded_weight_does_not_make_a_known_unit_stack_on_a_used_shard():
+    weights = {"f0": 5.0, "f1": 1.0, "f2": -1.0, "f3": -3.0}
+    shards = _lane_shards.plan_shards(list(weights), weights, 4, set(weights))
+    assert sorted(len(shard) for shard in shards) == [1, 1, 1, 1]
+
+
+_MIXED_TESTS = (
+    "import pytest\n\n@pytest.mark.slow\ndef test_s0():\n    pass\n\n\n"
+    "def test_f1():\n    pass\n\n\n@pytest.mark.slow\ndef test_s2():\n    pass\n\n\n"
+    "def test_f3():\n    pass\n"
+)
+
+
+def test_a_split_file_with_tests_of_another_marker_has_no_empty_part(tmp_path, monkeypatch):
+    from flyte_agent_factory import _slow_lane
+
+    root = _lane_tree(tmp_path, {"tests/test_a.py": 1600.0, "tests/test_b.py": 10.0})
+    (root / "tests/test_a.py").write_text(
+        "import pytest\n\n@pytest.mark.slow\ndef test_s0():\n    pass\n\n\n"
+        "def test_f1():\n    pass\n\n\n@pytest.mark.slow\ndef test_s2():\n    pass\n\n\n"
+        "def test_f3():\n    pass\n"
+    )
+    knobs = _slow_lane.Knobs(cpus=2, max_shards=8, target_s=300, budget_s=1100)
+    plan = _plan_in(root, monkeypatch, knobs, count_tests=True)
+    assert pytest.ExitCode.NO_TESTS_COLLECTED not in _shard_exit_codes(root, plan.selections)
+
+
+def _collected_ids(root: Path, plugin_dir: Path, args: list[str] | tuple[str, ...]) -> list[str]:
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *args, "tests"],
+        cwd=root,
+        env={**os.environ, "PYTHONPATH": str(plugin_dir)},
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    return [line for line in done.stdout.splitlines() if "::" in line]
+
+
+@pytest.mark.parametrize(
+    "lane_args",
+    [(), ("-k", "not s4"), ("--deselect", "tests/test_a.py::test_s0")],
+    ids=["plain", "k", "deselect"],
+)
+def test_the_shards_of_a_split_file_partition_the_lane_tests_exactly(tmp_path, monkeypatch, lane_args):
+    from flyte_agent_factory import _slow_lane
+
+    root = _lane_tree(tmp_path, {"tests/test_a.py": 1600.0, "tests/test_b.py": 10.0})
+    (root / "tests/test_a.py").write_text(_MIXED_TESTS + "\n\n@pytest.mark.slow\ndef test_s4():\n    pass\n")
+    knobs = _slow_lane.Knobs(cpus=2, max_shards=8, target_s=300, budget_s=1100)
+    plan = _plan_in(root, monkeypatch, knobs, count_tests=True, lane_args=lane_args)
+    plugin_dir = root / "plug"
+    plugin_dir.mkdir()
+    (plugin_dir / f"{_lane_shards.PLUGIN_MODULE}.py").write_text(_lane_shards.PLUGIN_SOURCE)
+    lane = ["-m", "slow", *lane_args]
+    expected = _collected_ids(root, plugin_dir, lane)
+    per_shard = [_collected_ids(root, plugin_dir, [*lane, *selection]) for selection in plan.selections]
+    assert all(per_shard)
+    assert sorted(i for ids in per_shard for i in ids) == sorted(expected)

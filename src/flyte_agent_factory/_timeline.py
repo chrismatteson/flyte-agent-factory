@@ -24,6 +24,7 @@ from flyte_agent_factory import (
     _names,
     _policy,
     _roles,
+    _seal_probe,
     _session_config,
     _state,
     _usage_hours,
@@ -773,6 +774,8 @@ class _Timeline:
             # The last good checkpoint and the last failure (#45): its age is what tells a reader how much a
             # lost pod would cost. Aged as of `generated_at`, so the page is the same all minute.
             "checkpoints": _state.health.report(generated),
+            # Whether sealed roles can run here at all (`_seal_probe`); None until a sealed project probed.
+            "seal": _seal_probe.read_last_report() or None,
             "app": _auth.own_client_id(),
             "generated_at": generated,
             "project": self._labels.get("project", ""),

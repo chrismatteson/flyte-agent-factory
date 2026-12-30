@@ -1,0 +1,5 @@
+# The engine imported from upstream; gates judge only files changed in it.
+[[tree]]
+path = "."
+repo = "https://github.com/unionai-oss/flyte-agent-factory"
+commit = "14c76109cec4df52ae1ba30cc4d623cf06294de6"

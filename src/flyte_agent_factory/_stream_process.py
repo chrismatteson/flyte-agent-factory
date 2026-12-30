@@ -28,7 +28,7 @@ import signal
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -103,7 +103,10 @@ class StreamClaudeProcess:
         on_rate_limit: Callable[[dict[str, Any]], None] | None = None,
         tail_lines: int = 400,
         token: str = "",
+        spawner: Callable[..., Awaitable[Any]] = _unprivileged.spawn,
     ) -> None:
+        """`spawner` starts the process: `_unprivileged.spawn`, or a sealed role's `spawn` (a pod)."""
+        self._spawner = spawner
         self._argv = list(argv)
         self._cwd = cwd
         self._env = env
@@ -168,7 +171,7 @@ class StreamClaudeProcess:
     async def start(self) -> None:
         """Spawn the process; the setup-token goes through a pipe (`_auth.token_fd`), never `env`."""
         with token_fd(self._env, self._token) as (env, pass_fds):
-            self._proc = await _unprivileged.spawn(
+            self._proc = await self._spawner(
                 "Claude Code",
                 *self._argv,
                 cwd=str(self._cwd),
@@ -254,7 +257,11 @@ class StreamClaudeProcess:
             pass
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
-                os.killpg(os.getpgid(proc.pid), sig)
+                # A process in a role pod has no pid here; it signals its own group.
+                if (signal_group := getattr(proc, "signal_group", None)) is not None:
+                    signal_group(sig)
+                else:
+                    os.killpg(os.getpgid(proc.pid), sig)
             except (ProcessLookupError, PermissionError):
                 return
             try:

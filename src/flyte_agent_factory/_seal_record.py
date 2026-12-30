@@ -37,7 +37,9 @@ KINDS = ("author", "subagent", "reviewer", "judge", "delegate", "plain")
 ENGINES = ("claude", "codex")
 BUNDLE_DIR = ".seal-record"
 _ROLE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-_SEAL_KEYS = ("net", "guard", "tools_off", "fs_readonly", "spec_sha256")
+#: What every seal block has, whichever mechanism wrote it: `_seal_role.seal_flags` adds the pod's own keys
+#: (`mechanism`, `record_outside`, `selfcheck`, ...) and an older record has `fs_readonly` instead.
+_SEAL_KEYS = ("net", "guard", "tools_off", "spec_sha256")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -140,10 +142,18 @@ def register(
                     "parent": parent,
                     "action": action,
                     "started_at": started_at,
-                    "seal": {key: seal[key] for key in _SEAL_KEYS},
+                    "seal": dict(seal),
                 },
             )
     return paths.dir
+
+
+def set_seal(root: Path, role_id: str, seal: Mapping[str, Any]) -> None:
+    """Replace a registered role's seal block: the pod's self-check verdict is known only after it started."""
+    role_json = role_paths(root, role_id).dir / "role.json"
+    data = json.loads(role_json.read_text())
+    data["seal"] = dict(seal)
+    _write_json(role_json, data)
 
 
 def copy_regular(source: Path, target: Path, within: Path) -> bool:

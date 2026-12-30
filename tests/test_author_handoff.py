@@ -937,8 +937,10 @@ async def test_checkpoint_git_listings_are_bounded(tmp_path, monkeypatch, caplog
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     # Only the timeout case needs a listing to time out; with fsmonitor disabled both listings must finish,
-    # and a loaded machine can take longer than a tenth of a second to run `git ls-files`.
-    monkeypatch.setattr(_state, "_CHECKPOINT_GIT_TIMEOUT_S", 0.1 if failure == "timeout" else 30)
+    # and a loaded machine can take longer than a tenth of a second to run `git ls-files`. In the timeout case
+    # with `listing == 2` the first, real listing must still finish inside the bound, so the bound is 2 s (a
+    # loaded test lane missed 0.1 s): the stuck listing never ends, so it times out whatever the bound.
+    monkeypatch.setattr(_state, "_CHECKPOINT_GIT_TIMEOUT_S", 2 if failure == "timeout" else 30)
     monkeypatch.setattr(_state, "_checkpoint", lambda: SimpleNamespace(save=save))
     async with asyncio.timeout(60):
         assert await _state.save_checkpoint(_state.ProjectState(work.parent, ""), exclude_private=True)

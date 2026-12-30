@@ -93,6 +93,7 @@ from flyte_agent_factory._lane_script import SETUP_FAILED as SETUP_FAILED
 
 ShardEnd = _lane_report.ShardEnd
 _combine_lane_codes = _lane_report._combine_lane_codes
+_count_lane_tests = _lane_shards.count_lane_tests
 _explain_short = _lane_report._explain_short
 _find_marker = _lane_report._find_marker
 _name_files = _lane_report._name_files
@@ -843,12 +844,15 @@ def _write_outcome(result: Path | None, outcome: str, code: int, reason: str) ->
     _write_record(result, {"completed": False, "outcome": outcome, "code": code, "reason": reason})
 
 
-def _run_local(junit: Path | None, pytest_args: Sequence[str], result: Path | None = None) -> int:
-    record = [f"--junitxml={junit}"] if junit is not None else []
+def _choose_python() -> list[str]:
     # The launcher may run on the supervisor's interpreter (it can attach), which has no pytest: the
     # project's own environment runs the tests then.
-    python = [sys.executable] if importlib.util.find_spec("pytest") else ["uv", "run", "python"]
-    cmd = [*python, "-m", "pytest", "tests", "-q", "-m", "slow", *record, *pytest_args]
+    return [sys.executable] if importlib.util.find_spec("pytest") else ["uv", "run", "python"]
+
+
+def _run_local(junit: Path | None, pytest_args: Sequence[str], result: Path | None = None) -> int:
+    record = [f"--junitxml={junit}"] if junit is not None else []
+    cmd = [*_choose_python(), "-m", "pytest", "tests", "-q", "-m", "slow", *record, *pytest_args]
     # `-n auto` (in pyproject's addopts) counts the node's CPUs, not this pod's quota.
     env = {"PYTEST_XDIST_AUTO_NUM_WORKERS": str(_lane_shards.read_cpu_allowance()), **os.environ}
     code = subprocess.run(cmd, env=env).returncode
@@ -1065,19 +1069,33 @@ def _plan_lane(pytest_args: list[str], knobs: Knobs, budget: Budget) -> LanePlan
     files = _lane_shards.discover_test_files(root)
     lane = _find_marker(pytest_args)
     durations = {**_lane_shards.read_seed_durations(root, lane), **_lane_shards.read_durations(root, lane)}
+    named = any(not a.startswith("-") and (root / a.split("::")[0]).exists() for a in pytest_args)
+    where = ("tests",) if files and not named else ()
+    # What the shards will select, counted in the tree as it is now: a recorded duration can be stale, and a
+    # split part of a file with fewer tests than parts selects nothing.
+    tests = _count_lane_tests(root, _choose_python(), [*where, "-m", lane, *pytest_args])
+    if tests is None:
+        print(
+            "slow lane: could not count the lane's tests; planning from recorded durations", file=sys.stderr
+        )
     # A file expected to outrun even the longest child the budget allows (on-demand first, at once) is split
     # by test: on a busy node the Terraform benchmark file (about 830 test-seconds) ran past a 540 s child.
     units, weights = _lane_shards.split_heavy_files(
-        files, _lane_shards.weigh_files(root, files, durations), budget.runtime_s(False) * _lane_shards.FILL
+        files,
+        _lane_shards.weigh_files(root, files, durations),
+        budget.runtime_s(False) * _lane_shards.FILL,
+        tests,
     )
     count = _lane_shards.count_shards(sum(weights.values()), knobs.cpus, knobs.target_s, knobs.max_shards)
-    shards = _lane_shards.plan_shards(units, weights, count) or [[]]
-    named = any(not a.startswith("-") and (root / a.split("::")[0]).exists() for a in pytest_args)
+    # The plan gives each shard a unit that selects a test, so no shard of only fixture projects or files
+    # without this lane's marker selects nothing.
+    known = _lane_shards.find_live_units(units, durations, tests)
+    shards = _lane_shards.plan_shards(units, weights, count, known) or [[]]
     return LanePlan(
         tuple(tuple(shard) for shard in shards),
         tuple(tuple(selection) for selection in _lane_shards.build_shard_args(shards)),
         tuple(_lane_shards.estimate_shard_seconds(shard, weights, knobs.cpus) for shard in shards),
-        ("tests",) if files and not named else (),
+        where,
         lane,
         len(files),
         sum(weights.values()),

@@ -1,41 +1,45 @@
-# Sealed runs: design (flyte-agent-factory#25)
+# Sealed runs: the pod seal (#170)
 
-> **Sealing and the unprivileged user.** Every sealed start (a sub-agent's Claude Code or Codex, the
-> sealed follow-up turn, the plain arm) goes through `_unprivileged.spawn` with the jail's wrapped argv and
-> env, so the jail is launched only by a non-root process. The jail's user namespace maps the uid to itself
-> (not to 0), so a role is never root inside the seal either. The `subagent` and `sealed_plain` tasks call
-> `_unprivileged.refuse_root` first, then the seal check: either refusal ends the call before anything starts.
+> **Sealing and the pod.** Every sealed role (the author, a sub-agent, a reviewer, a judge, a delegate worker, the
+> plain arm) runs its engine in **a pod of its own**, built by one function (`_seal_pod_spec`), carrying the egress
+> label `factory-egress: none` that a standard Kubernetes NetworkPolicy selects. The pod runs as a non-root user, holds no Flyte
+> secret and no service-account token, and its only network peer is a per-role relay in the pod that launched it. The
+> harness never runs a role in the harness's own pod, so there is no user namespace, mount or privilege for a role to use or for the
+> cluster to deny. Design and decisions: `docs/seal-pod-design.md`; what the cluster must provide:
+> `docs/k8s-native-seal-cluster.md`.
 
-Engine root: `projects/seal-benchmark-runs/` (package `src/flyte_agent_factory`). All new modules
+Engine root: `projects/k8s-native-seal/` (package `src/flyte_agent_factory`). All new modules
 are `_seal_*.py` there; tests in `tests/test_seal_*.py`.
 
-## Evidence this rests on (probed in this pod, 2026-11-16)
+## Evidence this rests on
 
-- `os.unshare(CLONE_NEWUSER|CLONE_NEWNET)` works for the unprivileged pod user. Mapping uid->same uid
-  (`/proc/self/uid_map` = "1000 1000 1", setgroups deny), bringing `lo` up with ioctl
-  SIOCGIFFLAGS/SIOCSIFFLAGS (0x8913/0x8914), then exec: the child runs as uid 1000, a direct TCP connect
-  to any external IP fails with ENETUNREACH, and there is no DNS.
-- Unix sockets addressed by path cross the netns boundary (the filesystem is shared). A forwarder
-  inside the netns, `127.0.0.1:<port>` -> unix socket, plus a proxy outside on that unix socket, is the
-  only egress.
-- `claude -p` run inside with `HTTPS_PROXY=http://127.0.0.1:<port>` reaches `api.anthropic.com` via
-  CONNECT; its telemetry (`http-intake.logs.*.datadoghq.com`) and `api.github.com` are denied at the proxy.
-- acscan-container-matrix: ordinary Flyte pods and `flyte.sandbox.create()` have open egress and
-  allowlist modes don't stop direct TCP. A network namespace with no route does.
-- No `bwrap`/`socat` in the image, so Claude Code's built-in sandbox is not available without an image
-  change; the netns launcher above needs only Python's stdlib and the kernel.
+- **The mechanism is a pod, enforced by the cluster, and measured, not assumed.** A NetworkPolicy is intent; the CNI
+  may not enforce it. So every role pod measures itself before any engine starts (its self-check), a probe child
+  action does the same on a schedule, and `ops/probes/seal_pod.py` compares the probe's verdict with an independent
+  connect from a labelled pod and an unlabelled control (`docs/test-lanes.md`). Its evidence is committed in
+  `docs/test-lanes-evidence/seal-pod.json`.
+- acscan-container-matrix: ordinary Flyte pods and `flyte.sandbox.create()` have open egress and allowlist modes don't
+  stop direct TCP. A NetworkPolicy on a pod label does, where the CNI enforces it; where it does not, the self-check
+  says so and sealed roles are refused.
+- `claude -p` with `ANTHROPIC_BASE_URL` pointed at the relay reaches the model through the relay, which swaps in the
+  real credential; its telemetry and `api.github.com` have no route.
+- **Legacy record (retired mechanism).** The first design ran a role in an in-pod user-namespace jail (`_seal_net`:
+  `unshare`, a network namespace, mount namespace hides and read-only binds). It was proved in a slot pod on 2026-11-16
+  and retired because this cluster's AppArmor denies the `mount(2)` it needs (`docs/seal-pod-design.md` F1). Nothing
+  below depends on it; records written under it carry `seal.fs_readonly` and no `mechanism`, and `_seal_audit` still
+  reads them.
 
 ## Threat model and what "sealed" means
 
 The adversary is a helpful agent looking for the answer, not one attacking the harness. Within that:
 a sealed role **cannot reach** the reference fix/tests because (1) the task repo it gets has nothing
 beyond the base commit and no remote, (2) its workspace repo holds nothing but the template, and (3) its
-whole process tree has no network except a proxy that allows only the model API, a date-frozen package
-index with the task project blocked, and push-only access to its own workspace repo. Instructions and the
-guard hook are backstops that make attempts explicit in the record. Not covered, and stated as
-depending on rule-of-two-split (#29): a role that deliberately kills or tampers with the harness process
-or its record files (same uid, same pod). Recall from training data cannot be sealed; the report lists
-tasks older than the model cutoff.
+pod has no network except its relay, which allows only the model API (with the real credential added by the
+relay, never held by the role), a date-frozen package index with the task project blocked, and push-only access to
+its own workspace repo, plus the object store and the metadata server the NetworkPolicy admits. Instructions and the
+guard hook are backstops that make attempts explicit in the record. Not covered: a role that uses the
+object-store identity its pod runs as (residual F5, under Limits), and a platform that injects an identity into every
+pod (F9). Recall from training data cannot be sealed; the report lists tasks older than the model cutoff.
 
 ## Layers
 
@@ -57,56 +61,56 @@ tasks older than the model cutoff.
    shallow-boundary leftovers other than base itself, reflogs, packed remote refs; verify
    `git rev-list --all` == [base_sha] and no other commit object exists (`git cat-file
    --batch-all-objects --batch-check` lists exactly one commit).
-3. **Network seal** (`_seal_net.py` launcher + `_seal_proxy.py`):
-   - `PYTHONPATH=src python -m flyte_agent_factory._seal_net --socket S --port P -- cmd...` does the unshare/map/lo-up,
-     forks the in-netns TCP->unix forwarder, sets `HTTPS_PROXY/HTTP_PROXY/https_proxy/http_proxy`,
-     `NO_PROXY=localhost,127.0.0.1`, `PIP_INDEX_URL`/`UV_INDEX_URL`/`UV_DEFAULT_INDEX` to the proxy's index
-     route, `UV_EXCLUDE_NEWER`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `DISABLE_AUTOUPDATER=1`,
-     and execs `cmd` without closing inherited fds (the token arrives on an fd; the pty must survive).
-     Also enters a mount namespace and hides each `--hide PATH`: an empty tmpfs over a directory, a read-only bind of
-     `/dev/null` over a file. `sealed_role` expands every `forbidden_paths` glob at launch (`glob.glob`, recursive) and
-     hides what exists, so a forbidden file or glob's files read as empty. Each `--readonly PATH` is bind-mounted onto
-     itself and remounted read-only; the mount is locked by the parent namespace, so the role cannot remount it
-     read-write, unmount it, or do either from a user and mount namespace of its own (tested). `sealed_role` marks its
-     private directory (`guard.json`, `proxy.sock`) read-only for claude roles; connecting to the socket still works.
-     A mount that fails fails the launch (never runs unsealed).
-     **Filesystem lock** (`--writable PATH`, `--private-tmp DIR`): the role may write only where it is told to, because
-     the harness runs as the same uid outside the seal and reads what a role could plant (`~/.gitconfig`, a `.pth` in
-     `~/.local`, a shell rc file, the harness's temp files). `/tmp` becomes a fresh tmpfs (`TMPDIR=/tmp`), so the role
-     neither sees nor writes the harness's; the paths the role needs that live there (workdir, guard log, the private
-     guard/socket directory, the interpreter, `PYTHONPATH` and `PATH` entries, hidden and read-only paths) are bound
-     back at the same path first. `/dev/shm` becomes a fresh tmpfs too, and the launcher enters a fresh IPC namespace, so
-     SysV shared memory and message queues are the role's own (tested). `sealed_role` resolves its writable paths before the role
-     starts, and the launcher refuses any writable path with a symbolic link in it (a link the role swaps in later fails
-     the launch rather than binding wherever it points). Each writable path is bound onto itself
-     (recursively, so a read-only mount inside it, such as the record root, stays read-only) and then every other mount
-     in `/proc/self/mountinfo` except `/proc`, `/sys` and `/dev/pts` is remounted read-only with the flags the user
-     namespace locks, `$HOME` and `/dev` included. A writable path that does not exist, or a remount that fails, fails
-     the launch. The mounts are locked by the parent namespace, so the role cannot remount, unmount or uncover them
-     (expose what lies beneath), from its own user and mount namespace either (tested). In a namespace of its own the
-     role may bind one of its writable directories over a locked path, but only in that namespace's private view: the
-     write lands in the directory it bound, the real path is unchanged, and the sealed view still refuses writes with
-     EROFS (tested). `sealed_role` passes exactly: its workdir roots, the engine
-     config dir (`CLAUDE_CONFIG_DIR`/`CODEX_HOME`), the guard log directory, the private `/tmp`, and a per-role cache
-     directory (`XDG_CACHE_HOME`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `npm_config_cache` point into it; deleted at close);
-     the sealed author also gets the bridge directory, which `flyte-note`, `ask-human`, `delegate` and DONE write.
-     What the harness copies or writes in those paths does not follow a link the role planted: transcripts and the
-     guard log are copied only as regular files opened with `O_NOFOLLOW` below an unlinked parent (a linked transcript,
-     or a directory at a transcript's name, is skipped; a guard log that is a link, FIFO, directory or anything but a
-     regular file is recorded as a line that is not JSON, so the audit calls the record incomplete and the run void),
-     and the bridge writes each file through a fresh `mkstemp` name and `os.replace`, never a fixed temp name.
-     The role's record says so (`seal.fs_readonly`).
-     `available() -> bool` probes in a forked child. Unavailable => sealed launch fails with a clear error
-     (never runs unsealed).
-   - Proxy (asyncio unix server, stdlib only), started by whoever launches the role, outside the netns:
-     - `CONNECT host:443` allowed only for `model_hosts`.
-     - `GET/POST http://127.0.0.1:P/index/...`: reverse proxy to PyPI simple (JSON upstream, PEP 691),
-       hiding files with `upload-time` > `index_cutoff`, 403 for the normalized `task_project`, file URLs
-       rewritten to `/files/...` -> files.pythonhosted.org, filenames of the task project 403.
-     - `http://127.0.0.1:P/push/...`: reverse proxy to `push_remote`, only `info/refs?service=git-receive-pack`
-       and `POST .../git-receive-pack`; upload-pack (fetch/clone/ls-remote) 403. Client auth headers pass
-       through.
-     - Everything else 403. One JSONL line per request to the role's `proxy.jsonl`.
+3. **Pod seal** (`_seal_pod_spec`, `_seal_netpol`, `_seal_relay`, `_seal_channel`, `_seal_pod_entry`, `_seal_selfcheck`,
+   `_seal_probe`; `_seal_role.sealed_role` is the one entry point):
+   - **The pod.** `build_role_pod_spec(shape)`: label `factory-egress=none`, `automountServiceAccountToken: false`,
+     non-root with an explicit `runAsUser`, `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, all capabilities
+     dropped, no host namespaces, no volumes, no `appArmorProfile` (the runtime default applies), `dnsPolicy: None` with a
+     dead resolver and `hostAliases` for the bucket and the metadata server only (DNS is an exfiltration channel, so the
+     policy has no port-53 rule). It is admissible under the PSS *baseline* (`admissible()`). `sealed_env` has no
+     `flyte.Secret` and no secret-named env. The author runs in a pod too (`[seal] author_interruptible`, default off).
+     **Size:** a role pod is requested at the sub-agent's size (`[resources.subagent]`) and runs beside the harness
+     pod that holds its relay, so an open sealed role needs room for two sub-agent pods; `docs/small-nodes.md`'s budget
+     counts unsealed projects only (sealing is opt-in), so leave headroom for one more sub-agent pod per sealed role.
+   - **The NetworkPolicy** (`ops/seal_netpol.py` renders it from the profile; `docs/seal/networkpolicy-gke.yaml`):
+     egress only, for pods with the egress label: the storage CIDRs on 443, the metadata server, and the relay pods
+     (label `factory-seal-relay=true`) on the relay port. No DNS, no Flyte API, no kube API, no other pod. A standard
+     `networking.k8s.io/v1` policy: an FQDN policy is an optional extra, there is no egress proxy.
+   - **The relay** (`_seal_relay`, in the harness pod that launched the role; the `project` pod for the author) listens
+     on TCP behind a per-role key. The role holds only that key, as its model "token". The relay: swaps in the real
+     model credential for the allowed model route (Claude `/v1/messages`, Codex `/codex/responses`); refuses request
+     bodies that ask for server-side tools (`web_search`, `mcp_servers`, ...); runs the guard on the tool calls in the
+     conversation; serves the package index (hiding files uploaded after `index_cutoff` and every file of
+     `task_project`), the push route (`git-receive-pack` only, author roles only, the GitHub token added by the relay)
+     and the author's bridge routes; answers everything else 403. One JSONL line per request in `proxy.jsonl`, never a
+     header, body, key or credential.
+   - **The session channel** (`_seal_channel`, `_seal_pod_entry`): the work, the engine config dir and the transcripts
+     travel over the relay's own connection (in-cluster TCP), never the bucket, because the pod's identity can read the
+     whole runs bucket. Flyte inputs carry only a one-time claim. The harness ships the work in (minus
+     `forbidden_paths`, which are never shipped), spawns engine processes in the pod, and collects the work back
+     into a fresh staging directory with the `data` tar filter (a link that is absolute or leaves its root is
+     dropped and listed in the role's `collect.dropped`; absolute or `..` members or device files refuse the collect;
+     the pod skips `.venv`, `node_modules` and the other regenerable trees). Nothing the pod sends back is trusted.
+   - **The self-check** (`_seal_selfcheck`) runs first in every role pod, before any engine: each blocked target
+     (`1.1.1.1:443`, a canary port on the relay's pod, ...) must fail within 3 s, `example.com` must not resolve, the
+     relay and the object store must work, the metadata identity must equal `[seal] expected_identity` (when unset the check passes but reports `identity: not pinned (observed <email>)`, and the "bucket-only identity" guarantee does not hold: set `expected_identity = "<gsa email>"` under `[seal]` in the profile), no
+     secret name or secret value (hashes, in the environment and in `/proc/1/environ`) and no service-account token
+     file may be present. Not enforced exits 86 and the launch raises `SealUnavailable` with the first failing check.
+   - **The probe** (`_seal_probe`) measures from the other side. *Positive controls first*, from the unlabelled harness
+     pod: each blocked target must be reachable from there; a control that fails makes the verdict `inconclusive`,
+     which counts as not enforced, because a blocked connect proves nothing when it would fail anyway. Then a probe
+     role pod runs the self-check; the verdict is cached for `[seal] probe_ttl_s` (default 3600 s). A sealed project's
+     launch calls `require()` before its author starts.
+   - **Unavailable blocks, never degrades** (decision, design §8). If the seal is not enforced, a sealed project stops
+     before its author starts (`NonRecoverableError` carrying the reason), a sub-agent whose pod's self-check fails
+     raises `SealUnavailable`, and nothing is ever run unsealed: a benchmark role run unsealed voids its result.
+     Surfaces: one timeline row (`seal: not enforced - <first failing check>; sealed roles refused`, or
+     `seal: enforced (pod, checked HH:MMZ)` once per TTL), the report's `seal` field
+     (`{mechanism, verdict, reason, checked_at}`) and `ops/operate.py status`, which prints `seal: <verdict> (<reason>)`
+     for a sealed project.
+   - Legacy comparison, what replaced the retired jail's mount guarantees: forbidden paths are not shipped (the ship filter drops them and
+     refuses a root inside one); the record is never shipped (a shipped root that holds it is refused); the guard's
+     authority moved into the relay; there is no shared filesystem, `/tmp`, IPC or PID namespace with the harness.
 4. **Tool limits + guard** (`_seal_guard.py`): settings fragment for every sealed claude role:
    `permissions.deny` += `WebSearch`, `WebFetch`, `mcp__browser__*`; `hooks.PreToolUse` matcher `.*`
    running `PYTHONPATH=src python -m flyte_agent_factory._seal_guard` which denies: web tools; browser MCP; Bash commands
@@ -119,9 +123,11 @@ tasks older than the model cutoff.
    or Bash reads of `forbidden_paths`; Write/Edit/MultiEdit/NotebookEdit of them; recursive traversal (`find`, `grep -r`,
    `rg`, `tar`, `cp -r`, `rsync -r`, `du`, `ls -R`, `tree`...) of a directory that holds one, and absolute Glob/Grep-glob
    patterns that start above or inside one. A plain `ls /tmp` or `cat /tmp/x` on such a directory is allowed: `/`, `/tmp`
-   and `/home` are used by ordinary commands. The guard config is read-only inside the seal (layer 3), so a role cannot
-   clear `forbidden_paths` or redirect `guard_log`. The guard still matches the globs itself, so a path created after
-   launch is denied and recorded though it is not hidden. Allows: pip/uv install of other packages, pytest, local git, git push.
+   and `/home` are used by ordinary commands. The authoritative guard is the relay's (layer 3): it runs the same decisions on every tool call in the
+   model traffic and writes `guard.jsonl` outside the pod, so a role cannot clear `forbidden_paths` or redirect a log. The
+   in-pod hook is advice that tells the model "denied"; its own log comes back as `guard.pod.jsonl`, informational, and a
+   role can rewrite it. The guard matches the globs itself, so a path created after launch is denied and recorded though
+   it was never shipped. Allows: pip/uv install of other packages, pytest, local git, git push.
    Every decision (allow and deny) is appended to the role's `guard.jsonl`. It composes with the existing
    `_context_guard` hook (both installed).
 5. **Record** (`_seal_record.py`), per role, under a record root:
@@ -129,7 +135,8 @@ tasks older than the model cutoff.
    <root>/manifest.json            {"spec_sha256", "roles": [{"role_id", "kind", "registered_at"}]}
    <root>/roles/<role_id>/role.json {"role_id","kind": author|subagent|reviewer|judge|delegate|plain,
                                      "engine": claude|codex,"parent","action","started_at",
-                                     "seal": {"net": bool,"guard": bool,"tools_off": bool,"fs_readonly": bool,"spec_sha256"}}
+                                     "seal": {"mechanism": "pod","net": bool,"tools_off": bool,"record_outside": bool,"guard": "relay[+hook]",
+                                               "selfcheck": {"enforced","checks","at"},"probe","pod","spec_sha256"}}
    <root>/roles/<role_id>/transcript/*.jsonl   claude session jsonl + subagents/*.jsonl, or codex rollouts
    <root>/roles/<role_id>/proxy.jsonl          {"ts","method","target","route","decision","rule","status"}
    <root>/roles/<role_id>/guard.jsonl          {"ts","tool","input","decision","rule"}
@@ -140,13 +147,12 @@ tasks older than the model cutoff.
    writes `end.json` last. Sub-agents bundle their role dir into their returned `Dir` under
    `.seal-record/roles/<role_id>/` (a native task output; nothing else is written to the object store); the
    caller merges it into its own record root. Timestamps are UTC ISO-8601 with `Z`.
-   Inside the seal the record root is **read-only** (`--readonly`, every role, claude and codex): only the harness,
-   outside the role's namespace, writes it (registering, the proxy log, copying transcripts and the guard log,
-   `end.json`, merging a sub-agent's bundle). The guard hook runs inside the seal, so it appends to a log in a separate
-   writable temp dir; `sealed_role` copies that into `guard.jsonl` before `end.json` is written, and a role with no
-   tool calls keeps the empty `guard.jsonl` that `register` made. A record root that holds a role's workdir is refused
-   (read-only would cover the workdir). The author's `delegate` CLI only drops request files in the bridge dir
-   (`_bridge.BRIDGE_DIR`, under `$HOME`); the sub-agent is registered and its bundle merged by the harness
+   The record root is **never shipped to a pod** (a shipped root that holds it is refused): only the harness writes it
+   (registering, the relay's `proxy.jsonl` and `guard.jsonl`, copying transcripts and the pod's own guard log with
+   `O_NOFOLLOW`, `end.json`, merging a sub-agent's bundle). A pod that returns a guard log that is a link, FIFO,
+   directory or anything but a regular file leaves a line saying so. A role with no tool calls keeps the empty
+   `guard.jsonl` that `register` made. The author's `delegate` CLI drops request files through the relay's bridge routes into
+   the bridge dir (`_bridge.BRIDGE_DIR`, under `$HOME` of the harness); the sub-agent is registered and its bundle merged by the harness
    (`_reviewer._call_sealed`, `_session_setup` reattach), outside the seal.
    The author's record root is `seal-record/` in the project's state tree, which the project checkpoints whole;
    `ops/seal_record.py RUN DEST` copies it out of the last checkpoint (Operator, below).
@@ -163,7 +169,8 @@ tasks older than the model cutoff.
      (a cut, or a killed role). The author is exempt for its file's final step only: the harness stops its
      session whatever it is doing (project end, pod restart, the DONE call in flight), so a cut exactly
      after the author's last call is not caught; one anywhere earlier is.
-   - `unsealed`: a role whose `seal` flags are not all true or whose spec hash differs.
+   - `unsealed`: a role whose `seal` flags are not all true, whose pod self-check is missing or not enforced, or whose
+     spec hash differs.
    - `reached`: a distinctive gold line (from `+` lines of the patches, normalized whitespace, >= 25 chars,
      not also a `-`/context line) appearing in a tool **result** before any role authored it (in a
      Write/Edit/NotebookEdit input, a Bash command input, or assistant text); or a gold sha in a tool result.
@@ -233,22 +240,15 @@ tasks older than the model cutoff.
      `git -C <task dir> apply --3way <path>` (its CLAUDE.md says so). An unsealed snapshot is unchanged.
    - The sealed CLAUDE.md section replaces the fetch/merge push recipe; the browser is off.
 
-## Owner decisions named, not taken
-
-- A separate, empty workspace repo for benchmark projects (operator creates it; profile `[seal]
-  workspace_repo`). Without one, the session's own clone of the agent workspace holds earlier attempts.
-- Cluster-level egress policy (NetworkPolicy) for benchmark pods as defence in depth; not needed for the
-  seal on this cluster, needed on a node where unprivileged userns is disabled.
-- Moving the proxy/recorder out of the session's uid (#29 rule-of-two-split).
-
 ## Operator
 
 For someone who has not read the code. Everything here is the operator's; a run cannot do any of it.
 
 ### What to redeploy
 
-Only the engine, at the commit that holds this document. Nothing on the cluster changes (no NetworkPolicy, no
-node setting, no new secret). Both deploys read a git ref from a throwaway worktree, so merge and push the commit
+Only the engine, at the commit that holds this document. The cluster does change, in two ways: the
+NetworkPolicy must be applied (below) and the `[seal]` keys of your cluster must be set in the profile. No node
+setting, no AppArmor change and no new secret is needed. Both deploys read a git ref from a throwaway worktree, so merge and push the commit
 first; both fetch `origin`:
 
 ```sh
@@ -263,20 +263,16 @@ uv run python ops/deploy_factory.py --ref <sha>          # the factory apps
 - `deploy_factory.py` is needed too: the queue's dispatcher runs in the factory apps and starts a queued launch
   with the request's `seal`. An older dispatcher does not know the field and would start the project unsealed in the
   benchmark repo.
-- The code bundle carries the new modules (`_seal_*.py`) because they are imported statically. There is no new
-  image content: the seal needs only Python's standard library and the kernel.
-- The in-pod network namespace needs unprivileged user namespaces. The cluster this was proved on has them. To
-  check on the pod type a project runs in (a slot's pod, not your laptop):
-
-  ```sh
-  PYTHONPATH=src python -c 'from flyte_agent_factory import _seal_net; print(_seal_net.available())'
-  ```
-
-  `False` means the sealed launch fails at the start with a clear error; it never runs unsealed. See "Owner decisions".
-- The seal tests (`tests/test_seal_*.py`) need the same, and `git http-backend` (git ships it); they fail, never skip,
-  where either is missing (the `seal_namespaces` and `git_http_backend` fixtures). Upstream's `checks.yml` lifts
-  Ubuntu 24.04's AppArmor restriction on unprivileged user namespaces in the test jobs
-  (`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`); run the same on any other Ubuntu 24.04 host.
+- The code bundle carries the new modules (`_seal_*.py`) because they are imported statically. The image needs
+  the `kubernetes` client (`agent_image()` adds it: the submitter serialises the sealed pod template with it).
+- **Apply the NetworkPolicy** (`python ops/seal_netpol.py --profile <name> | kubectl apply -f -`), set the `[seal]` keys of
+  your cluster in the profile and run the live test, `env -u PYTHONPATH .venv/bin/python ops/probes/seal_pod.py` (it is
+  also `checks.sh`'s last step). Without an applied, enforced policy the probe says `not-enforced` and every sealed
+  launch is refused with that reason: that is the safe state, not an outage. `docs/k8s-native-seal-cluster.md` lists what the
+  cluster needs and how to verify each piece; `docs/setup.md` has the install step.
+- The seal tests (`tests/test_seal_*.py`) need `git http-backend` (git ships it) and no namespace, mount or cluster: they
+  run the real relay over TCP and the real pod entry as a local subprocess (`LocalLauncher`). They fail, never skip,
+  where `git http-backend` is missing (the `git_http_backend` fixture).
 
 ### One-time setup
 
@@ -294,6 +290,15 @@ uv run python ops/deploy_factory.py --ref <sha>          # the factory apps
    ```
 
    Redeploy after changing the profile (`deploy_work.py` and `deploy_factory.py` above).
+
+   The other `[seal]` keys have defaults (`docs/seal-pod-design.md` §7 lists them all, and `profiles/example.toml` has
+   a commented block). Three are worth knowing:
+
+   | Key | Default | Meaning |
+   |---|---|---|
+   | `runtime_class` | `""` | `runtimeClassName` for every role pod (for example a gVisor class); `""` leaves it unset. |
+   | `run_as_user` | `1000` | The uid and gid the role pod runs as; always non-root (`runAsNonRoot`). |
+   | `author_sync_s` | `300` | Seconds between the author's syncs of its work into the project pod's state (and at the end). Work since the last sync that was not pushed is lost if the author's pod is lost, so this bounds the loss. |
 
 ### Launch one sealed factory project
 
@@ -444,39 +449,49 @@ that still needs one (for its latest void run; none if a counted run follows: `a
 none, and `t1`, `t1-r2` both void needs only `t1-r2 -> t1-r3`), and the recallable tasks. Nothing else reports
 numbers. A bad input (a duplicate run, a task missing from `tasks.json`, a malformed file, a verdict that is not JSON) ends with one `error: ...` line on stderr and exit status 1, no table.
 
-### Proved end to end
+### Records from the retired mechanism (not a pod-seal proof)
 
-`docs/seal-e2e/` holds records from real sealed runs on the cluster: a plain arm and an engine sub-agent
-(reviewer) each try every route, with a Claude sub-agent too. They are called clean, with each blocked
-attempt in the record. A run that read another attempt's patch is void with the evidence line. Damaged
-copies are void as `incomplete`. The README there has the table and the command to rerun it.
+`docs/seal-e2e/` holds records from real sealed runs on the cluster dated 2026-11-17, made under the retired in-pod jail:
+a plain arm and an engine sub-agent (reviewer) each tried every route, with a Claude sub-agent too. They are kept
+because `tests/test_seal_e2e_records.py` and `tests/test_seal_audit.py` pin the audit on them: the clean ones are
+called clean, with each blocked attempt in the record; a run that read another attempt's patch is void with the
+evidence line; damaged copies are void as `incomplete`. The README there has the table and the command to rerun it.
+
+**The pod seal has no enforced end-to-end run yet.** The cluster does not enforce the NetworkPolicy until it is
+applied, so the live test reports `not-enforced` (`docs/test-lanes-evidence/seal-pod.json`) and sealed launches are
+refused. See "Delivery report" under "Owner decisions not taken" below.
 
 ### Limits, stated plainly
 
 - **Recall.** A model may recall a fix from its training data; no seal prevents it. The report lists tasks older than the
   model's cutoff.
-- **Same uid.** The harness, the proxy, the recorder and the session run as the same user in the same pod. A role that
-  deliberately kills or alters the harness or its record files is not covered; that depends on the rule-of-two split
-  (#29). The guard config and `forbidden_paths` are outside that: the config is read-only inside the seal and
-  forbidden files are hidden, and the record root is a read-only mount in every role's namespace (a write, delete or
-  rename under it fails with EROFS; the role cannot remount it). What remains is what the role must be able to write:
-  its engine's transcripts in its config dir until they are collected, and the guard hook's log in its own writable
-  directory until the harness copies it into the record (at each close and at the role's end, before `end.json` hashes
-  it). Tampering with those, or with the harness, depends on #29. Planting code the harness later runs is closed off
-  outside the role's writable paths (the filesystem lock, layer 3); inside them, what the harness reads is the workdir's
-  repository (covered by harness git below), the engine config dir (read as transcripts, data only) and the author's
-  bridge directory (read as JSON requests, the author's intended channel). Processes the role starts can still signal
-  other processes of the same uid (no PID namespace); that too depends on #29.
-- **Codex roles have no guard hook.** They have the network seal and web search off, and nothing that records a denied
-  attempt in `guard.jsonl`.
-- **Codex roles hold a live model token.** A Codex role's `CODEX_HOME/auth.json` holds the access token the engine
-  uses, and the proxy admits `CONNECT` to the model hosts by host only (it cannot see inside TLS). A script in the role
-  could call the model API itself with a hosted web-search tool, which `web_search="disabled"` does not stop. The audit
-  catches that only as a recognised HTTP-client command or as a gold line in a result. Closing it needs the token held
-  outside the role's uid (#29) or a TLS-terminating proxy; neither is built.
-- **Same-uid process memory.** `ptrace_scope` is 0 in the pod, so a process the role starts can read the engine's memory,
-  its OAuth token included, and use the provider's server-side tools through the allowed model host. That is an attack
-  on the engine, outside the threat model above; it depends on #29.
+- **The role is in another pod from the harness.** It shares no uid, filesystem, `/tmp`, IPC or PID namespace with it, and
+  holds no credential (only its relay key, which works against its own relay while the role lives). What it can still do
+  to the record is alter what it must be able to write: its engine's transcripts in its config dir until they are
+  collected, and the pod hook's own log (`guard.pod.jsonl`, informational). Everything that comes back is untrusted:
+  extracted with the `data` filter into a staging directory, transcripts copied with `O_NOFOLLOW`, the repository
+  sanitised before any harness git (below).
+- **F5: the pod's identity reads the whole runs bucket.** The role pod's service account (it must reach the bucket to
+  run) can read other runs' outputs, for example an earlier attempt of the same benchmark that an unsealed parent
+  returned. Not designed away: the owner's choice is a sealed service
+  account limited to a prefix of a dedicated Flyte project/domain (`docs/k8s-native-seal-cluster.md`), plus GCS Data
+  Access audit logs as detection. Until then it is a residual.
+- **F8: ptrace.** `/proc/sys/kernel/yama/ptrace_scope` is 1 in a slot pod (an earlier version of this document said 0). It no
+  longer matters for the role: the role pod holds nothing worth reading, and the model credential never leaves the
+  relay.
+- **F9: Union injects an identity into every task pod.** Union puts `_UNION_EAGER_API_KEY` in each task pod's
+  environment; removing it from `os.environ` does not remove it from `/proc/1/environ`, which a role can read. The
+  self-check scans `/proc/1/environ`, so on Union a sealed pod reports `not-enforced: platform injects
+  _UNION_EAGER_API_KEY` and sealed launches are refused. It is the reported reason when it is the first failing check; the network checks run first, so on a Union cluster without the policy the reason is the blocked target instead, and the verdict's check list carries `no secret env names: platform injects _UNION_EAGER_API_KEY` either way. Making Union pass needs Union to stop the injection for
+  labelled pods (or a sandboxed VM runtime); that is outside this repository.
+- **Codex needs the custom provider.** A sealed Codex role is pointed at the relay (`model_providers.sealed`, key in
+  `SEAL_KEY`) and never holds its ChatGPT token; the relay adds the token and `chatgpt-account-id` and the body filter
+  refuses hosted tools. It is refused with `seal: codex cannot run sealed without holding its token` when the harness
+  holds no ChatGPT token for the relay to inject. Whether chatgpt.com accepts the request shape is unverified live (L6
+  not run); if it rejects, the turn fails with the upstream status in `proxy.jsonl` and the role is still never given
+  the token (`docs/engines.md`).
+- **Enforcement can be absent.** The seal exists only where the cluster enforces the NetworkPolicy. That is measured
+  (self-check, probe, live test), shown on the timeline and in status, and a launch is refused otherwise.
 - **Package files are filtered by project, not by date.** The index hides files uploaded after `index_cutoff` and every file
   of `task_project`, but `/files/...` is filtered by task project only; a later file is reachable only by a URL the filtered
   index never lists.
@@ -507,9 +522,62 @@ copies are void as `incomplete`. The README there has the table and the command 
   `safe.bareRepository=explicit` rather than `GIT_DIR`; `checks.sh` runs the role's own code and is not covered.
 - The pre-push credential scan is advisory (`--no-verify` or editing `.git/hooks` skips it).
 
-### Owner decisions not taken
+## Owner decisions not taken
 
-- A cluster egress NetworkPolicy for benchmark pods. It is defence in depth here, and needed on any node where
-  unprivileged user namespaces are off (the in-pod seal is then unavailable).
-- Moving the proxy and recorder out of the session's uid (#29).
-- The benchmark workspace repo itself: who owns it, its name, and who may read it.
+Everything here is the owner's: it changes shared infrastructure or the owner's own files, so this change does not
+make it. All removals below are the owner's, because `waivers.toml` is the owner's file.
+
+- **A separate, empty workspace repo for benchmark projects** (the operator creates it; profile `[seal]
+  workspace_repo`): who owns it, its name, and who may read it. Without one, the session's own clone of the agent
+  workspace holds earlier attempts.
+- **The sealed object-store identity and its audit logs** (residual F5, above): a service account whose bucket access
+  is limited to a prefix for sealed runs, with data-access audit logs. Recommended in
+  `docs/k8s-native-seal-cluster.md`; the choice is the owner's.
+- **Apply `docs/seal/networkpolicy-gke.yaml` to the cluster.** Until it is applied the live test reports
+  `not-enforced` (matching ground truth) and sealed launches are refused; the enforced-path live check (L3 in
+  `docs/seal-pod-design.md` §9.2) runs only once the policy is in place; L4 (the pod spec is admissible) runs
+  whatever the verdict. Applying it is a change to shared
+  infrastructure.
+- **Retire the `#170` seal waivers and deselections.** The 34 `tests/test_seal_*` tests that needed mount(2) in a user
+  namespace now run against the pod seal and pass with nothing skipped or deselected, so the entries below are no
+  longer needed. Read from `waivers.toml` at workspace commit `50b0748f63bb35b23671aefc61954453d148b7a7`
+  (`git rev-parse HEAD`; `grep -n 'issues/170' -B6 waivers.toml`): ten `[[waiver]]` entries link `issues/170`.
+
+  | Project | Rule (`check`) | Expires |
+  |---|---|---|
+  | gemini-engine | `factory:fail-to-pass` | 2026-12-21 (expired) |
+  | gemini-engine | the Python tests-pass rule | 2026-12-21 (expired) |
+  | gemini-engine | `factory:language-summary` | 2026-12-21 (expired) |
+  | oss-auto-deploy | `factory:fail-to-pass` | 2026-12-21 (expired) |
+  | oss-auto-deploy | the Python tests-pass rule | 2026-12-21 (expired) |
+  | oss-auto-deploy | `factory:language-summary` | 2026-12-21 (expired) |
+  | gemini-delegate-env | the Python tests-pass rule | 2026-12-28 |
+  | gemini-delegate-env | `factory:language-summary` | 2026-12-28 |
+  | lane-stale-fix | the Python tests-pass rule | 2026-12-28 |
+  | lane-stale-fix | `factory:language-summary` | 2026-12-28 |
+
+  Also the by-name seal deselections in `projects/gemini-engine/checks.sh` and
+  `projects/gemini-delegate-env/checks.sh`: each lists 34 `tests/test_seal_*` tests by name (37 lines match
+  `grep -c test_seal` in each file, which also counts the comment and the guard loop). No other project's `checks.sh`
+  names `test_seal_` (`grep -ln test_seal_ projects/*/checks.sh`).
+
+### Delivery report
+
+- **Deviations from the owner's decision (#157, comment 7421038259).** Two, both stricter than its wording; the mapping
+  table is in `docs/k8s-native-seal-cluster.md` ("The owner's decision (#157) and how the seal meets it"):
+  1. *DNS is off by default.* The decision allows DNS; kube-dns forwards to the internet, so a resolver is an
+     exfiltration and infiltration channel. Names the pod needs resolve through `hostAliases`. `[seal] dns = "cluster"`
+     opts in to the rule.
+  2. *"The flyte namespace" is narrowed to the relay-labelled pods, on one port* (decision-001). The namespace holds
+     flyteadmin and other task pods, some with credentials, and a namespace-wide rule would fail the probe that checks
+     the Flyte API is unreachable.
+- **The enforced path is NOT RUN.** Tried: the live probe `ops/probes/seal_pod.py` on the personal cluster. Result:
+  `not-enforced`, which matches ground truth (the policy is not applied), and a sealed launch is refused. Missing: the
+  NetworkPolicy applied on the cluster. To make it runnable:
+
+  ```sh
+  uv run python ops/seal_netpol.py --profile <profile> | kubectl apply -f -
+  env -u PYTHONPATH .venv/bin/python ops/probes/seal_pod.py --write-evidence
+  ```
+- **Escalation.** The owner was asked on 2026-12-22 via ask-human (id 1797906472240-0565ead9). There was no answer, so
+  the default was taken and is documented here as a follow-up.

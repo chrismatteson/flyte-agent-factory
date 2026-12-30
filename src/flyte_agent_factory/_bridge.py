@@ -47,7 +47,7 @@ import flyte.errors
 
 # Keep runtime imports usable when deployment tools load this file by path.
 if TYPE_CHECKING:
-    from . import _bridge_alert, _names
+    from . import _bridge_alert, _bridge_relay, _names
 
     # `X as X`: re-exported, other modules and tests import these from here.
     from ._bridge_common import _EXIT_ANSWERED_IN_WORDS as _EXIT_ANSWERED_IN_WORDS
@@ -55,7 +55,7 @@ if TYPE_CHECKING:
     from ._bridge_common import _EXIT_WITHDRAWN as _EXIT_WITHDRAWN
     from ._bridge_common import ANSWERS as ANSWERS
     from ._bridge_common import ASK_GRACE_S as ASK_GRACE_S
-    from ._bridge_common import _Close, _withdrawn_close, open_replacement, parse_approval
+    from ._bridge_common import _ci_text, _Close, _withdrawn_close, open_replacement, parse_approval
     from ._bridge_common import _write_atomic as _write_atomic
     from ._bridge_common import gave_up_path as gave_up_path
     from ._bridge_status import _DelegationResult as _DelegationResult
@@ -67,13 +67,14 @@ if TYPE_CHECKING:
     from ._errors import REMOTE_ERRORS
     from ._judgement import Judgement
 else:
-    from flyte_agent_factory import _bridge_alert, _names
+    from flyte_agent_factory import _bridge_alert, _bridge_relay, _names
     from flyte_agent_factory._bridge_common import (
         _EXIT_ANSWERED_IN_WORDS,
         _EXIT_NO_ANSWER,
         _EXIT_WITHDRAWN,
         ANSWERS,
         ASK_GRACE_S,
+        _ci_text,
         _Close,
         _withdrawn_close,
         _write_atomic,
@@ -315,6 +316,29 @@ def ensure_dirs(root: Path | None = None) -> Path:
     return root
 
 
+def _resolve_local_root() -> Path:
+    """Return the bridge root, creating it only when this process talks to the supervisor through files."""
+    return BRIDGE_DIR if _bridge_relay.read_bridge_url() else ensure_dirs()
+
+
+def _put_request(name: str, obj: Any, sub: str = REQUESTS) -> None:
+    """Hand the supervisor `obj` as `<sub>/<name>`: a file, or through the relay in a sealed author's pod."""
+    if _bridge_relay.read_bridge_url():
+        _bridge_relay.put(sub, name, obj)
+    else:
+        _write_atomic(ensure_dirs() / ("" if sub == STOP else sub) / name, obj)
+
+
+def _read_answer_bytes(sub: str, name: str, root: Path | None = None) -> bytes | None:
+    """Return `<sub>/<name>`'s bytes (the supervisor's reply), or None when there is none yet."""
+    if _bridge_relay.read_bridge_url():
+        return _bridge_relay.get(sub, name)
+    try:
+        return ((root or _resolve_local_root()) / sub / name).read_bytes()
+    except OSError:
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # Session side: the CLI the model calls.
 # --------------------------------------------------------------------------- #
@@ -322,10 +346,10 @@ def ensure_dirs(root: Path | None = None) -> Path:
 
 def _read_answer(answer_path: Path, approve: bool) -> int | None:
     """Print the answer and return the exit code, or None if there is none (yet)."""
-    if not answer_path.exists():
-        return None
     try:
-        answer = json.loads(answer_path.read_text())
+        answer = json.loads(
+            _read_answer_bytes(answer_path.parent.name, answer_path.name, answer_path.parent.parent) or ""
+        )
     except json.JSONDecodeError:
         return None
     if "error" in answer:
@@ -423,10 +447,9 @@ def ask_human_cli(argv: list[str] | None = None) -> int:
         )
         return _EXIT_NO_ANSWER
 
-    root = ensure_dirs()
     request_id = f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
-    _write_atomic(
-        root / REQUESTS / f"{request_id}.json",
+    _put_request(
+        f"{request_id}.json",
         {
             "id": request_id,
             "question": args.question,
@@ -442,20 +465,20 @@ def ask_human_cli(argv: list[str] | None = None) -> int:
     # Printed so the session can `--withdraw` this exact question from another shell.
     print(f"asking {request_id}", file=sys.stderr)
 
-    answer_path = root / ANSWERS / f"{request_id}.json"
+    answer_path = _resolve_local_root() / ANSWERS / f"{request_id}.json"
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         rc = _read_answer(answer_path, args.approve)
         if rc is not None:
             return rc
-        if pending_path(answer_path).exists():
+        if _read_answer_bytes(ANSWERS, pending_path(answer_path).name) is not None:
             deadline = time.monotonic() + args.timeout
         time.sleep(_POLL_INTERVAL_S)
 
     # Say so before leaving: the supervisor keeps the question open a little past this
     # deadline (ASK_GRACE_S), and an answer landing in that window was recorded as answered and then
     # read by nobody (a past run, answered 43 s after asking).
-    _write_atomic(gave_up_path(answer_path), {"id": request_id, "gave_up_at": time.time()})
+    _put_request(gave_up_path(answer_path).name, {"id": request_id, "gave_up_at": time.time()}, ANSWERS)
     # One more look *after* the marker: the bridge writes the answer and then checks for
     # the marker, so with this order at least one side sees the other and an answer that
     # landed during the last poll interval is never lost (at worst it is also in the inbox).
@@ -474,17 +497,13 @@ def ask_human_cli(argv: list[str] | None = None) -> int:
 
 def _withdraw(target: str, reason: str) -> int:
     """Ask the supervisor to close an open question, and report whether it did."""
-    root = ensure_dirs()
     request_id = f"withdraw-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
-    _write_atomic(
-        root / REQUESTS / f"{request_id}.json", {"id": request_id, "withdraw": target, "reason": reason}
-    )
-    answer_path = root / ANSWERS / f"{request_id}.json"
+    _put_request(f"{request_id}.json", {"id": request_id, "withdraw": target, "reason": reason})
     deadline = time.monotonic() + _WITHDRAW_WAIT_S
     while time.monotonic() < deadline:
-        if answer_path.exists():
+        if (data := _read_answer_bytes(ANSWERS, f"{request_id}.json")) is not None:
             try:
-                answer = json.loads(answer_path.read_text())
+                answer = json.loads(data)
             except json.JSONDecodeError:
                 continue
             if "error" in answer:
@@ -511,13 +530,12 @@ def delegate_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--file", type=Path)
     parser.add_argument("--timeout", type=float, default=DEFAULT_ASK_TIMEOUT_S)
     args = parser.parse_args(argv)
-    root = ensure_dirs()
+    root = _resolve_local_root()
     jobs = Path(_names.getenv("AGENT_FACTORY_WORKSPACE", os.getcwd())) / ".claude-flyte/delegations"
 
     def result_for(job_id: str) -> _DelegationResult:
-        answer = root / ANSWERS / f"{job_id}.json"
         try:
-            result = json.loads(answer.read_text())
+            result = json.loads(_read_answer_bytes(ANSWERS, f"{job_id}.json") or "")
             if isinstance(result, dict) and "state" in result:
                 # Answer files are written by the delegation service with this shape.
                 return cast(_DelegationResult, result)
@@ -552,8 +570,7 @@ def delegate_cli(argv: list[str] | None = None) -> int:
     if args.task == "wait" and not explicit_submit:
         if not args.job_id or Path(args.job_id).name != args.job_id:
             parser.error("wait requires a job id")
-        request = root / REQUESTS / f"{args.job_id}.json"
-        if not request.exists() and not (jobs / args.job_id).is_dir():
+        if _read_answer_bytes(REQUESTS, f"{args.job_id}.json") is None and not (jobs / args.job_id).is_dir():
             parser.error("unknown job id")
         deadline = time.monotonic() + args.timeout
         while True:
@@ -580,34 +597,9 @@ def delegate_cli(argv: list[str] | None = None) -> int:
         parser.error("provide a task brief or --file")
     brief = args.file.read_text() if args.file else args.answer or args.task
     job_id = f"delegate-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
-    _write_atomic(
-        root / REQUESTS / f"{job_id}.json", {"id": job_id, "brief": brief, "answer_only": bool(args.answer)}
-    )
+    _put_request(f"{job_id}.json", {"id": job_id, "brief": brief, "answer_only": bool(args.answer)})
     print(job_id)
     return 0
-
-
-def _ci_text(data: dict[str, Any]) -> str:
-    """Return a human-readable form of a `ci-status` answer."""
-    if "log" in data:
-        note = " (truncated: the end of the log)" if data["truncated"] else ""
-        return f"job {data['job']} of {data['repo']}{note}\n{data['log']}"
-    lines = [f"{data['repo']} {data['branch']} @ {data['sha'][:12]}"]
-    for title, key, state, name in (
-        ("workflow runs", "runs", "conclusion", "name"),
-        ("check-runs (id is the job id for --logs)", "checks", "conclusion", "name"),
-        ("statuses", "statuses", "state", "context"),
-    ):
-        lines.append(f"{title}:")
-        for item in data[key]:
-            result = item[state] or item.get("status") or "?"
-            ident = f"{item['id']} " if "id" in item else ""
-            lines.append(f"  {ident}{item[name]}: {result} {item['url']}".rstrip())
-        if not data[key]:
-            lines.append("  (none)")
-    if data["missing"]:
-        lines.append(f"not readable, so missing above: the GitHub App lacks {', '.join(data['missing'])}")
-    return "\n".join(lines)
 
 
 def ci_status_cli(argv: list[str] | None = None) -> int:
@@ -623,18 +615,14 @@ def ci_status_cli(argv: list[str] | None = None) -> int:
     if args.sha and args.logs:
         parser.error("--sha and --logs do not combine")
 
-    root = ensure_dirs()
     request_id = f"ci-status-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}"
-    answer = root / ANSWERS / f"{request_id}.json"
-    _write_atomic(
-        root / REQUESTS / f"{request_id}.json", {"id": request_id, "sha": args.sha, "job": args.logs}
-    )
+    _put_request(f"{request_id}.json", {"id": request_id, "sha": args.sha, "job": args.logs})
     deadline = time.monotonic() + args.timeout
     while True:
         try:
-            reply = json.loads(answer.read_text())
+            reply = json.loads(_read_answer_bytes(ANSWERS, f"{request_id}.json") or "")
             break
-        except (OSError, ValueError):
+        except ValueError:
             pass
         if time.monotonic() >= deadline:
             print("ci-status timed out waiting for the supervisor", file=sys.stderr)
@@ -660,8 +648,7 @@ def end_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("summary", nargs="?", default="", help="One line on what was delivered.")
     args = parser.parse_args(argv)
 
-    root = ensure_dirs()
-    _write_atomic(root / f"{STOP}.json", {"at": time.time(), "summary": args.summary})
+    _put_request(f"{STOP}.json", {"at": time.time(), "summary": args.summary}, STOP)
     print("ending the project: final checkpoint, publishing the workspace, completing the run")
     return 0
 
@@ -672,10 +659,14 @@ def note_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("message")
     args = parser.parse_args(argv)
 
-    root = ensure_dirs()
+    root = _resolve_local_root()
     ident = uuid.uuid4().hex
-    with (root / NOTES).open("a") as fh:
-        fh.write(json.dumps({"at": time.time(), "message": args.message, "id": ident}) + "\n")
+    note = {"at": time.time(), "message": args.message, "id": ident}
+    if _bridge_relay.read_bridge_url():
+        _bridge_relay.put("notes", ident, note)  # the relay appends it, once it holds the work a DONE reports
+    else:
+        with (root / NOTES).open("a") as fh:
+            fh.write(json.dumps(note) + "\n")
     capability_path = os.environ.get("AGENT_FACTORY_DONE_CAPABILITY", "")
     if capability_path:
         from flyte_agent_factory import _done_ingress, _supervise_support

@@ -52,7 +52,7 @@ class SubagentSeal:
         self._base = base
         self._record = base / "seal-record"
         self._work = work
-        self._stack = contextlib.ExitStack()
+        self._stack = contextlib.AsyncExitStack()
         self._ids: list[str] = []
         self.role: _seal_role.SealedRole | None = None
         self.exit_code: int | None = None
@@ -61,13 +61,17 @@ class SubagentSeal:
         """Return the engine config dir of the next attempt: its own, so a transcript is in one role only."""
         return self._base / (name if not self._ids else f"{name}-a{len(self._ids)}")
 
-    def open(self, engine: str, config_dir: Path) -> _seal_role.SealedRole:
-        """Seal an attempt on `engine`; `config_dir` is where its transcripts are written."""
+    async def open(self, engine: str, config_dir: Path) -> _seal_role.SealedRole:
+        """Seal an attempt on `engine`; `config_dir` is where its transcripts are written.
+
+        Starts the attempt's pod and checks it is sealed (`SealUnavailable` when it is not); the work and
+        `config_dir` are shipped to it by the first `role.spawn`, so prepare them after this call.
+        """
         # An attempt still open here ended without a result (the engine refused), so it failed.
-        self.close(failed=True)
+        await self.close(failed=True)
         role_id = self._role_id if not self._ids else f"{self._role_id}-a{len(self._ids)}"
         self._ids.append(role_id)
-        self.role = self._stack.enter_context(
+        self.role = await self._stack.enter_async_context(
             _seal_role.sealed_role(
                 self._spec,
                 self._record,
@@ -80,13 +84,13 @@ class SubagentSeal:
         )
         return self.role
 
-    def close(self, failed: bool = False) -> None:
-        """Finish the open attempt's record (idempotent)."""
+    async def close(self, failed: bool = False) -> None:
+        """Finish the open attempt's record (idempotent): collect its pod's work, then write `end.json`."""
         if self.role is None:
             return
         self.role.exit_code = 1 if failed and self.exit_code is None else self.exit_code
         self.role = None
-        self._stack.close()
+        await self._stack.aclose()
 
     async def result_dir(self, *, whole: bool = False) -> Dir:
         """Finish the record, bundle every attempt into the workspace and upload it.
@@ -100,7 +104,7 @@ class SubagentSeal:
         it is not ours to repack. It is a baseline arm run occasionally, not the per-result path whose write
         operations this archive is here to cut.
         """
-        self.close()
+        await self.close()
         for role_id in self._ids:
             _seal_record.bundle(self._record, role_id, self._work)
         if whole:

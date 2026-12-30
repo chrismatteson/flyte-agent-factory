@@ -46,7 +46,7 @@ SESSION_KEY_ENV = "AGENT_FACTORY_SESSION_UNION_KEY"
 TIER_ENV = "AGENT_FACTORY_UNION_TIER"  # names, not values, so the token command can say who failed
 SECRET_ENV = "AGENT_FACTORY_UNION_SECRET"
 #: Whose this process is: never copied from a deploying shell into an environment it defines
-#: (`agent._shell_policy_env`), where the key would sit in plain text and every pod would act as it (#183).
+#: (`_pod_env._shell_policy_env`), where the key would sit in plain text and every pod would act as it (#183).
 OWN_IDENTITY_ENV = frozenset({KEY_ENV, SESSION_KEY_ENV, TIER_ENV, SECRET_ENV})
 #: A JSON array: the SDK accepts that or a shell-quoted line. `python` from PATH, as in the image.
 TOKEN_COMMAND = '["python", "-m", "flyte_agent_factory._union_token"]'

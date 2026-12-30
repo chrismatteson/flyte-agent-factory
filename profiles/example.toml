@@ -183,6 +183,17 @@ brand = "" # empty keeps inferred BRAND.md behaviour
 # [telemetry]
 # flyte_sdk = true
 
+# Optional: pod-sealed benchmark roles (docs/sealed-runs.md, docs/seal-pod-design.md section 7). Without a [seal] table
+# sealed launches use the defaults shown here and are refused until the cluster enforces the NetworkPolicy.
+# [seal]
+# workspace_repo = "owner/bench-workspace"   # empty benchmark workspace repo, never the regular one
+# service_account = ""                       # "" = the namespace's task service account
+# expected_identity = "sealed-sa@example-project.iam.gserviceaccount.com"   # pins the pod's metadata identity
+# runtime_class = ""                         # runtimeClassName for role pods (for example a gVisor class); "" leaves it unset
+# run_as_user = 1000                         # uid and gid of the role pod; always non-root
+# author_sync_s = 300                        # seconds between syncs of the author's work; bounds the loss if its pod is lost
+# dns = "none"                               # "cluster" adds a kube-dns egress rule (DNS is an exfiltration channel)
+
 [planner]
 # Change only after the single-writer deployment and live smoke gates pass.
 admission = "legacy"

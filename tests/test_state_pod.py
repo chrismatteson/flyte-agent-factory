@@ -26,6 +26,9 @@ VOLUME = (
 )
 #: Defined by the modules below, and not touching state.
 NO_STATE = {"sub-one", "sub-two", "factory-setup", "factory-deployer", "claude-browser"}
+#: A sealed role pod touches no state either, but has a pod template of its own (its egress label): one
+#: without a volume, a mount or a service account (docs/sealed-runs.md).
+SEALED = "agent-factory-sealed"
 
 _PRINT = """
 import json, sys
@@ -76,7 +79,7 @@ def test_every_state_touching_environment_mounts_the_volume_and_runs_as_the_fact
     touching = {
         name: (account, template)
         for name, (account, template) in seen.items()
-        if name not in NO_STATE and name not in ("claude-browser-github", "factory-webhook")
+        if name not in NO_STATE and name not in ("claude-browser-github", "factory-webhook", SEALED)
     }
     assert set(touching) == {
         "agent-one",
@@ -94,6 +97,7 @@ def test_every_state_touching_environment_mounts_the_volume_and_runs_as_the_fact
     for name in (NO_STATE | {"factory-webhook"}) & seen.keys():
         assert seen[name] == [None, None], name
     assert seen["claude-browser-github"][0] == "flyte-browser"
+    assert seen[SEALED] == [None, {"claims": [], "paths": []}]
 
 
 @pytest.mark.parametrize("state", ["", '\n[state]\nbucket = "s3://bkt/factory"\n'], ids=["git", "bucket"])

@@ -336,6 +336,8 @@ def agent_image(
         .with_source_folder(_ASSETS / "agents", dst=AGENT_ROLES_DIR)
         # The GitHub App JWT (`_github`); the factory-deployer runs in this image.
         .with_pip_packages("pyjwt[crypto]>=2.8,<3")
+        # Every pod that submits a task with the sealed role pod template (`_seal_pod_spec`) serializes it.
+        .with_pip_packages("kubernetes>=31.0.0")
         .with_env_vars(
             {
                 "PATH": f"{CLAUDE_HOME}/.local/bin:${{PATH}}:/opt/gate-tools/bin",

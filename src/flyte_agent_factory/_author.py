@@ -36,7 +36,6 @@ from flyte_agent_factory import (
     _pins,
     _policy,
     _router,
-    _seal_role,
     _seal_session,
     _secret_env,
     _session_config,
@@ -146,15 +145,20 @@ async def _start_session(
     """Start Claude Code, stepping past a startup failure we know how to fix."""
     last: BaseException | None = None
     sealed = _seal_session.role()
+    # The author's pod is launched here, after the workspace is ready to be shipped, and again after a loss;
+    # the role's key and relay address (`sealed.env`) are those of the pod it opens.
+    await _seal_session.ensure_open()
     for index, argv in enumerate(candidates):
         timeline.row("🚀", " ".join(shlex.quote(a) for a in argv))
         capture = _session_setup._log_session_line(timeline)
-        token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
-        # Every candidate (plain, --continue, --resume) goes through the launcher; it passes the
-        # token's inherited descriptor on to `claude`.
-        run_argv = sealed.wrap(argv) if sealed else argv
+        # A sealed session has no token: the role pod holds a key, and its relay holds the credential.
+        token = "" if sealed else os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+        run_argv = argv
         run_env = {**env, **sealed.env} if sealed else env
         proc: ClaudeProcess | StreamClaudeProcess
+        if sealed and "--input-format" not in argv:
+            # Every candidate (plain, --continue, --resume) must go through the role pod; the pty one cannot.
+            raise flyte.errors.NonRecoverableError("a sealed author runs only as a stream-json session")
         if "--input-format" in argv:
             proc = StreamClaudeProcess(
                 run_argv,
@@ -167,6 +171,7 @@ async def _start_session(
                 # Its credential's windows, for the meter: a `-p` session runs no status line.
                 on_rate_limit=lambda event: _usage.ingest_author_rate_limit(event, timeline),
                 token=token,
+                spawner=sealed.spawn if sealed else _unprivileged.spawn,
             )
         else:
             proc = ClaudeProcess(
@@ -1340,8 +1345,9 @@ def _start_codex_author(
     proc = CodexAuthor(
         cwd=_session_config.WORKSPACE,
         env=env,
-        command=sealed.wrap(_CODEX_COMMAND) if sealed else _CODEX_COMMAND,
-        args=[*args, *_seal_role.CODEX_TOOLS_OFF_ARGS] if sealed else args,
+        command=_CODEX_COMMAND,
+        args=[*args, *sealed.codex_args] if sealed else args,
+        spawner=sealed.spawn if sealed else _unprivileged.spawn,
         thread_file=_CODEX_THREAD_FILE,
         on_line=_session_setup._log_session_line(timeline),
     )

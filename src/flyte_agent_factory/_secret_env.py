@@ -108,6 +108,27 @@ def browser_token_vars(env: Mapping[str, str], profile: Profile | None) -> set[s
     return names | {_profile.BrowserIdentity(name, "").token_env for name in listed}
 
 
+def list_credential_names(env: Mapping[str, str], profile: Profile | None) -> set[str]:
+    """Every variable name the factory treats as a credential: hidden from a session, none in a sealed pod.
+
+    Includes the Union keys (`AGENT_FACTORY_UNION_KEY`, the session's, and the ones Union injects); a session
+    keeps the first by `SESSION_KEEPS`, but a sealed pod holds none of them.
+    """
+    secret = profile.github.private_key_secret if profile else ""
+    board_secret = profile.board.pat_secret if profile and profile.board else ""
+    return {
+        *CREDENTIAL_VARS,
+        *_union_identity.INJECTED_VARS,  # another tier's identity: no child may act as it
+        _union_identity.KEY_ENV,
+        _union_identity.SESSION_KEY_ENV,
+        *_pull_requests.credential_env_vars(secret, env),
+        *_board.credential_env_vars(board_secret, env),
+        *_browser_exit_node.credential_env_vars(_browser_exit_node.settings()["tailscale_secret"], env),
+        *mounted_secret_vars(env, profile),
+        *browser_token_vars(env, profile),
+    }
+
+
 def session_env(env: Mapping[str, str], profile: Profile | None) -> dict[str, str]:
     """Return `env` without any raw credential, for the session and every child it starts.
 
@@ -118,18 +139,8 @@ def session_env(env: Mapping[str, str], profile: Profile | None) -> dict[str, st
     written to (`_git`, the Codex home), but those are 0600 in a 0700 directory and are referenced by path,
     not by value.
     """
-    secret = profile.github.private_key_secret if profile else ""
-    board_secret = profile.board.pat_secret if profile and profile.board else ""
     prefix = env.get(_pull_requests.SECRETS_PREFIX_ENV_VAR, _pull_requests.DEFAULT_SECRETS_PREFIX)
-    hidden = {
-        *CREDENTIAL_VARS,
-        *_union_identity.INJECTED_VARS,  # another tier's identity: no child may act as it
-        *_pull_requests.credential_env_vars(secret, env),
-        *_board.credential_env_vars(board_secret, env),
-        *_browser_exit_node.credential_env_vars(_browser_exit_node.settings()["tailscale_secret"], env),
-        *mounted_secret_vars(env, profile),
-        *browser_token_vars(env, profile),
-    }
+    hidden = list_credential_names(env, profile)
     kept = {
         k: v
         for k, v in env.items()

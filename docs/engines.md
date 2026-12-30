@@ -115,6 +115,13 @@ A Gemini pin is hard like any other (see "Pins and usage limits"). Gemini has no
 so the router shows no percentage for it: only a 429 from `agy` is a limit, noted like Codex's usage limit, and the
 engine waits or the work moves on as for any limited engine. Four things are not built for Gemini:
 
+- **Sealed Codex.** A sealed Codex role runs in its own pod pointed at the relay as a custom model provider
+  (`-c model_provider="sealed"`, `base_url` the relay's `/codex`, key in `SEAL_KEY`); it never holds its ChatGPT token: the relay adds the
+  access token and `chatgpt-account-id` and refuses hosted tools. Whether chatgpt.com accepts that request shape is
+  unverified live (L6 not run). Sealed Codex is refused with `seal: codex cannot run sealed without holding its token`
+  when the harness holds no ChatGPT token for the relay to inject; if chatgpt.com rejects the request, the turn fails
+  with the upstream status in `proxy.jsonl` and the role is still never given the token (`docs/seal-pod-design.md` F6,
+  `docs/sealed-runs.md`).
 - **Sealed runs.** A sealed run refuses a Gemini coordinator ("a sealed run cannot use the Gemini coordinator
   engine", `_seal_session.begin`), and a Gemini worker refuses a seal (`_gemini_worker.py`). The seal modules'
   engine lists (`_seal_record`, `_seal_audit`) and `_bootstrap --engine` leave Gemini out.

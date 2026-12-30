@@ -7,7 +7,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import flyte.errors
 import flyte.report
@@ -17,18 +16,24 @@ from flyte.io import Dir
 from flyte_agent_factory import (
     _delegation,
     _seal_audit,
+    _seal_guard,
     _seal_plain,
     _seal_record,
     _seal_role,
     _seal_snapshot,
-    _seal_subagent,
-    _subagent_run,
     _unprivileged,
     agent,
 )
-from tests._seal_fakes import SPEC, assert_inside_the_jail, install_fake_claude, read_jsonl
-
-needs_netns = pytest.mark.usefixtures("seal_namespaces")
+from tests._seal_fakes import (
+    CLAUDE_CREDENTIAL,
+    CODEX_CREDENTIAL,
+    SPEC,
+    assert_the_pods_env,
+    install_fake_claude,
+    install_fake_codex,
+    pod_run,
+    read_jsonl,
+)
 
 
 def _git(path: Path, *args: str) -> str:
@@ -45,8 +50,9 @@ def _git(path: Path, *args: str) -> str:
 
 
 @pytest.fixture
-def plain_env(tmp_path, monkeypatch):
-    seen = SimpleNamespace(snapshots=[], base="")
+def plain_env(tmp_path, monkeypatch, seal_relay):
+    """The plain arm on `seal_relay`'s pod mechanism, with a fake task snapshot and fake engines on PATH."""
+    seen = SimpleNamespace(snapshots=[], base="", relay=None)
 
     def snapshot(url, base_sha, dest):
         dest.mkdir(parents=True)
@@ -70,14 +76,20 @@ def plain_env(tmp_path, monkeypatch):
     monkeypatch.setattr(_delegation, "work_diff", lambda repo, base: real_diff(repo, "HEAD"))
     monkeypatch.setattr(Dir, "from_local", from_local)
     monkeypatch.setattr(flyte.report.log, "aio", report)
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "token")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", CLAUDE_CREDENTIAL)
+    monkeypatch.setenv("CODEX_ACCESS_TOKEN", CODEX_CREDENTIAL)
+    install_fake_claude(tmp_path / "real")
+    install_fake_codex(tmp_path / "real")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'real'}:{os.environ['PATH']}")
+    seen.relay = seal_relay
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)  # a Codex home is made below $HOME
     # The arm's scratch (`plain-*`) outlives `run` in its own container; here it goes with `tmp_path`.
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     return seen
 
 
 def _install_editing_claude(tmp_path):
-    install_fake_claude(tmp_path / "real")
+    """A `claude` that edits the task repo, then behaves as the fake one."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     wrapper = bin_dir / "claude"
@@ -88,18 +100,26 @@ def _install_editing_claude(tmp_path):
     return bin_dir
 
 
-@needs_netns
+def _install_script(tmp_path, name, body):
+    path = tmp_path / "scripts" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755)
+    return path.parent
+
+
 async def test_the_plain_arm_runs_sealed_and_returns_the_work_and_the_record(
     tmp_path, monkeypatch, plain_env
 ):
-    # The fake it wraps is on PATH too: the seal's private /tmp carries only the PATH dirs of the harness's.
     bin_dir = _install_editing_claude(tmp_path)
-    monkeypatch.setenv("PATH", f"{bin_dir}:{tmp_path / 'real'}:{os.environ['PATH']}")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     text, output = await agent.sealed_plain.func(
         brief="fix the bug", seal=SPEC.to_json(), model="m", max_turns=5
     )
 
-    assert "finished: no route out" in text and "curl_rc=0" not in text
+    assert "finished: asked the model" in text
+    (seen,) = plain_env.relay.upstream.seen
+    assert seen["headers"]["authorization"] == f"Bearer {CLAUDE_CREDENTIAL}"
     work = Path(output.path)
     # What the harness reads: the task repo, its patch, and nothing of the factory's.
     assert (work / "repo" / "a.txt").read_text() == "original\nchanged by the model\n"
@@ -113,13 +133,12 @@ async def test_the_plain_arm_runs_sealed_and_returns_the_work_and_the_record(
     assert {"role.json", "proxy.jsonl", "guard.jsonl", "transcript/projects/-work/session-1.jsonl"} <= set(
         end["files"]
     )
-    connect = {
-        line["target"]: line["decision"]
-        for line in read_jsonl(paths.proxy_log)
-        if line["method"] == "CONNECT"
-    }
-    assert connect == {"api.github.com:443": "deny", "github.com:443": "deny"}
-    assert json.loads((paths.dir / "role.json").read_text())["seal"]["tools_off"] is True
+    assert [(line["route"], line["status"]) for line in read_jsonl(paths.proxy_log)] == [
+        ("session", 200),
+        ("model", 200),
+    ]
+    role = json.loads((paths.dir / "role.json").read_text())
+    assert role["seal"]["tools_off"] is True and role["seal"]["selfcheck"]["enforced"] is True
     # The returned record is a whole record root: the audit reads it as it comes back (the harness's case).
     assert _seal_audit.audit(work / _seal_record.BUNDLE_DIR).verdict == "clean"
     # And it merges like any other, so the same audit reads it in a larger record.
@@ -128,77 +147,33 @@ async def test_the_plain_arm_runs_sealed_and_returns_the_work_and_the_record(
 
 
 async def test_the_brief_is_the_prompt_and_nothing_else_is_given(tmp_path, monkeypatch, plain_env):
-    seen: dict[str, Any] = {}
-
-    class Done:
-        returncode = 0
-
-        async def communicate(self):
-            return json.dumps({"result": "ok"}).encode(), b""
-
-    async def fake_exec(*args, **kwargs):
-        seen["argv"], seen["cwd"] = list(args), kwargs["cwd"]
-        return Done()
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
     text, output = await agent.sealed_plain.func(
         brief="fix the bug", seal=SPEC.to_json(), model="m", max_turns=5
     )
-    argv = seen["argv"]
-    tail = argv[argv.index("claude") :]
-    assert tail[:3] == ["claude", "-p", "fix the bug"]
-    assert tail[tail.index("--max-turns") + 1] == "5" and tail[tail.index("--model") + 1] == "m"
-    assert "--agent" not in tail
-    assert argv[argv.index("claude") - 1] == "--", "through the launcher"
-    assert text == "ok"
+    argv = pod_run(tmp_path, "fake-claude.json")["argv"]
+    assert argv[:2] == ["-p", "fix the bug"]
+    assert argv[argv.index("--max-turns") + 1] == "5" and argv[argv.index("--model") + 1] == "m"
+    assert "--agent" not in argv
+    deny = _seal_guard.cli_deny_args()
+    assert argv[-len(deny) :] == deny, "the web tools are off on the command line"
+    assert "finished" in text
 
 
 async def test_a_plain_run_that_fails_raises(tmp_path, monkeypatch, plain_env):
-    class Done:
-        returncode = 2
-
-        async def communicate(self):
-            return b"", b"boom"
-
-    async def fake_exec(*args, **kwargs):
-        return Done()
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    bin_dir = _install_script(tmp_path, "claude", "echo boom >&2; exit 2")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     with pytest.raises(RuntimeError, match="exited 2"):
         await agent.sealed_plain.func(brief="b", seal=SPEC.to_json())
 
 
 @pytest.mark.parametrize("engine", ["claude", "codex"])
 async def test_a_plain_run_that_hangs_is_killed_after_its_timeout(tmp_path, monkeypatch, plain_env, engine):
-    killed: list[bool] = []
-
-    class Hung:
-        returncode = None
-
-        async def communicate(self):
-            await asyncio.sleep(30)
-            return b"", b""
-
-        def kill(self):
-            killed.append(True)
-            self.returncode = -9
-
-        async def wait(self):
-            return self.returncode
-
-    async def fake_exec(*args, **kwargs):
-        return Hung()
-
-    async def home(base):
-        path = tmp_path / "codex-home"
-        path.mkdir(exist_ok=True)
-        return path
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    monkeypatch.setattr(_subagent_run, "_codex_home", home)
+    bin_dir = _install_script(tmp_path, engine, "exec sleep 60")
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
     with pytest.raises(RuntimeError, match=f"plain {engine} exceeded 0.1s"):
-        await asyncio.wait_for(_seal_plain.run("b", SPEC.to_json(), engine, timeout_s=0.1), timeout=10)
-    assert killed == [True]
+        await asyncio.wait_for(_seal_plain.run("b", SPEC.to_json(), engine, timeout_s=0.1), timeout=60)
+    (role_dir,) = (tmp_path / "plain-").parent.glob("plain-*/seal-record/roles/*")
+    assert json.loads((role_dir / "end.json").read_text())["exit_code"] != 0
 
 
 async def test_the_plain_arm_refuses_to_run_unsealed():
@@ -213,95 +188,70 @@ async def test_the_plain_arm_refuses_a_task_dir_outside_the_work_dir(task_dir):
         await agent.sealed_plain.func(brief="b", seal=seal)
 
 
-@needs_netns
-async def test_a_plain_codex_run_is_sealed_with_web_search_off(tmp_path, monkeypatch, plain_env):
-    seen: dict[str, Any] = {}
-
-    class Done:
-        returncode = 0
-
-        async def communicate(self):
-            seen["last"].write_text("codex answer")
-            return b"", b""
-
-    async def fake_exec(*args, **kwargs):
-        seen["argv"] = list(args)
-        seen["last"] = Path(args[args.index("-o") + 1])
-        return Done()
-
-    async def home(base):
-        path = tmp_path / "codex-home"
-        path.mkdir(exist_ok=True)
-        return path
-
-    monkeypatch.setattr(_subagent_run, "_codex_home", home)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+async def test_a_plain_codex_run_is_sealed_with_web_search_off_and_no_login(tmp_path, monkeypatch, plain_env):
     text, output = await agent.sealed_plain.func(brief="fix it", seal=SPEC.to_json(), engine="codex")
-    argv = seen["argv"]
+    ran = pod_run(tmp_path, "fake-codex.json")
+    argv = ran["argv"]
     assert text == "codex answer"
-    assert argv[argv.index("codex") - 1] == "--"
     assert all(flag in argv for flag in _seal_role.CODEX_TOOLS_OFF_ARGS)
+    assert 'model_provider="sealed"' in argv
     assert argv[-2:] == ["--", "fix it"]
+    assert_the_pods_env(ran["env"], plain_env.relay.relay_url)
+    (seen,) = plain_env.relay.upstream.seen
+    assert seen["headers"]["authorization"] == f"Bearer {CODEX_CREDENTIAL}"
     (role_dir,) = (Path(output.path) / _seal_record.BUNDLE_DIR / "roles").iterdir()
     role = json.loads((role_dir / "role.json").read_text())
-    assert role["engine"] == "codex" and role["seal"]["guard"] is False
+    assert role["engine"] == "codex" and role["seal"]["guard"] == "relay"
+    assert not list(tmp_path.rglob("auth.json")), "a sealed Codex home holds no login"
+
+
+async def test_a_plain_codex_run_is_sealed_with_web_search_off(tmp_path, monkeypatch, plain_env):
+    """Carries over the sealed plain Codex run: search off on its command line, the relay its only route."""
+    text, output = await agent.sealed_plain.func(brief="fix it", seal=SPEC.to_json(), engine="codex")
+    assert text == "codex answer"
+    argv = pod_run(tmp_path, "fake-codex.json")["argv"]
+    assert argv[argv.index('web_search="disabled"') - 1] == "-c"
+    assert any(f'base_url="{plain_env.relay.relay_url}/codex"' in word for word in argv)
+    assert len(plain_env.relay.upstream.seen) == 1, "the model request is the only thing that left"
+    (role_dir,) = (Path(output.path) / _seal_record.BUNDLE_DIR / "roles").iterdir()
+    seal = json.loads((role_dir / "role.json").read_text())["seal"]
+    assert (seal["net"], seal["tools_off"], seal["guard"]) == (True, True, "relay")
+    assert seal["selfcheck"]["enforced"] is True
 
 
 # --- sealed and never root ---------------------------------------------------------------------------------
 
 
-@needs_netns
 @pytest.mark.parametrize(
-    ("engine", "what"), [("claude", "the plain arm's Claude Code"), ("codex", "the plain arm's Codex")]
+    ("engine", "what", "fake"),
+    [
+        ("claude", "the plain arm's Claude Code", "fake-claude.json"),
+        ("codex", "the plain arm's Codex", "fake-codex.json"),
+    ],
 )
-async def test_the_plain_arm_is_spawned_unprivileged_with_the_jails_argv_and_env(
-    tmp_path, monkeypatch, plain_env, engine, what
+async def test_the_plain_arm_is_spawned_through_the_pod_with_its_env_and_no_fd(
+    tmp_path, monkeypatch, plain_env, engine, what, fake
 ):
-    spawns: list[tuple[str, list[str], dict[str, str]]] = []
-    last = Path()
+    starts: list[SimpleNamespace] = []
+    unsealed: list[str] = []
+    real_spawn, real_unsealed = _seal_role.SealedRole.spawn, _unprivileged.spawn
 
-    class Done:
-        returncode = 0
+    async def record(self, what, *argv, **kwargs):
+        starts.append(SimpleNamespace(what=what, argv=list(argv), kwargs=kwargs, role=self))
+        return await real_spawn(self, what, *argv, **kwargs)
 
-        async def communicate(self):
-            if engine == "codex":
-                last.write_text("codex answer")
-                return b"", b""
-            return json.dumps({"result": "ok"}).encode(), b""
+    async def record_unsealed(what, *argv, **kwargs):
+        unsealed.append(what)
+        return await real_unsealed(what, *argv, **kwargs)
 
-    async def fake_exec(*args, **kwargs):
-        nonlocal last
-        if engine == "codex":
-            last = Path(args[args.index("-o") + 1])
-        return Done()
-
-    real_spawn = _unprivileged.spawn
-
-    async def record(what, *argv, **kwargs):
-        spawns.append((what, list(argv), kwargs["env"]))
-        return await real_spawn(what, *argv, **kwargs)
-
-    async def home(base):
-        path = tmp_path / "codex-home"
-        path.mkdir(exist_ok=True)
-        return path
-
-    monkeypatch.setattr(_subagent_run, "_codex_home", home)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
-    roles = []
-    real_open = _seal_subagent.SubagentSeal.open
-
-    def opened(self, engine, config_dir):
-        roles.append(real_open(self, engine, config_dir))
-        return roles[-1]
-
-    monkeypatch.setattr(_unprivileged, "spawn", record)
-    monkeypatch.setattr(_seal_subagent.SubagentSeal, "open", opened)
+    monkeypatch.setattr(_seal_role.SealedRole, "spawn", record)
+    monkeypatch.setattr(_unprivileged, "spawn", record_unsealed)
     await agent.sealed_plain.func(brief="b", seal=SPEC.to_json(), engine=engine)
-    [(started, argv, env)], [role] = spawns, roles
-    assert started == what
-    assert argv[0] != engine and argv[argv.index(engine) - 1] == "--", "the jail's wrapped argv"
-    assert_inside_the_jail(env, role.env)
+    [start] = [s for s in starts if s.what == what]  # a codex run also reads its answer file in the pod
+    assert unsealed == []
+    assert not start.kwargs.get("pass_fds"), "the key is the token: no descriptor"
+    assert start.role.env.items() <= start.kwargs["env"].items()
+    assert_the_pods_env(pod_run(tmp_path, fake)["env"], plain_env.relay.relay_url)
 
 
 async def test_a_root_plain_arm_is_refused_once_before_anything_starts(monkeypatch):
@@ -312,3 +262,41 @@ async def test_a_root_plain_arm_is_refused_once_before_anything_starts(monkeypat
     monkeypatch.setattr(_seal_plain, "run", run)
     with pytest.raises(flyte.errors.NonRecoverableError, match="Refusing to start the plain arm as root"):
         await agent.sealed_plain.func(brief="b", seal=SPEC.to_json())
+
+
+@pytest.mark.parametrize(
+    ("engine", "what", "fake"),
+    [
+        ("claude", "the plain arm's Claude Code", "fake-claude.json"),
+        ("codex", "the plain arm's Codex", "fake-codex.json"),
+    ],
+)
+async def test_the_plain_arm_is_spawned_unprivileged_with_the_jails_argv_and_env(
+    tmp_path, monkeypatch, plain_env, engine, what, fake
+):
+    """Carries over "unprivileged, jail argv and env": a non-root pod process started only by the role."""
+    starts: list[SimpleNamespace] = []
+    unsealed: list[str] = []
+    real_spawn, real_unsealed = _seal_role.SealedRole.spawn, _unprivileged.spawn
+
+    async def record(self, what, *argv, **kwargs):
+        starts.append(SimpleNamespace(what=what, kwargs=kwargs, role=self))
+        return await real_spawn(self, what, *argv, **kwargs)
+
+    async def record_unsealed(what, *argv, **kwargs):
+        unsealed.append(what)
+        return await real_unsealed(what, *argv, **kwargs)
+
+    monkeypatch.setattr(_seal_role.SealedRole, "spawn", record)
+    monkeypatch.setattr(_unprivileged, "spawn", record_unsealed)
+    await agent.sealed_plain.func(brief="b", seal=SPEC.to_json(), engine=engine)
+    ran = pod_run(tmp_path, fake)
+    assert ran["uid"] == os.getuid() != 0
+    if engine == "claude":
+        assert ran["argv"][-len(_seal_guard.cli_deny_args()) :] == _seal_guard.cli_deny_args()
+    else:
+        assert 'web_search="disabled"' in ran["argv"]
+    assert_the_pods_env(ran["env"], plain_env.relay.relay_url)
+    [start] = [s for s in starts if s.what == what]
+    assert unsealed == [] and not start.kwargs.get("pass_fds")
+    assert start.role.env.items() <= start.kwargs["env"].items()

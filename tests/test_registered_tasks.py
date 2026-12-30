@@ -14,6 +14,7 @@ import flyte_agent_factory
 
 EXPECTED = {
     "agent-factory": ["agent-factory.project"],
+    "agent-factory-sealed": ["agent-factory-sealed.run_sealed_role_pod"],
     "agent-factory-subagent": ["agent-factory-subagent.sealed_plain", "agent-factory-subagent.subagent"],
     "factory": [
         "factory.browser_link",

@@ -446,6 +446,8 @@ INTERNAL_VARIABLES = frozenset(
         "AGENT_FACTORY_GRANTS_URL",
         # The supervisor supplies the completion capability to the session.
         "AGENT_FACTORY_DONE_CAPABILITY",
+        # A sealed author's bridge CLIs reach the supervisor through the relay (`_seal_role._build_role_env`).
+        "AGENT_FACTORY_BRIDGE_RELAY",
         # Test lanes: the sharded and slow lanes tell their children how to run.
         "AGENT_FACTORY_CPU_MAX_FILE",
         "AGENT_FACTORY_LANE_BUDGET_S",

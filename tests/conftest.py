@@ -165,6 +165,19 @@ CLAUDE_AUTH_VARS = (
 
 
 @pytest.fixture(autouse=True)
+def _slow_lane_plans_without_counting_tests(monkeypatch):
+    """Plan lanes from recorded durations only, as when the count fails.
+
+    Many tests reach `_slow_lane._plan_lane`, some from the project root, where each count would collect the
+    whole suite; and the plans some of them assert are only those of an uncounted plan. A test of the count
+    puts the real one back with `monkeypatch.setattr(_slow_lane, "_count_lane_tests", count_lane_tests)`.
+    """
+    from flyte_agent_factory import _slow_lane
+
+    monkeypatch.setattr(_slow_lane, "_count_lane_tests", lambda root, python, pytest_args: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_in_memory_refusal_outlives_its_test():
     from flyte_agent_factory import _account_safety
 
@@ -773,14 +786,38 @@ def _a_pod_with_its_tier_key(monkeypatch):
 
 
 @pytest.fixture
-def seal_namespaces():
-    """The seal tests launch through user namespaces, as a sealed run does: required, never skipped."""
-    from flyte_agent_factory import _seal_net
+async def seal_relay(monkeypatch):
+    """The process relay on an ephemeral port, and role pods that are local entry subprocesses.
 
-    assert _seal_net.available(), (
-        f"these tests need unprivileged user, net and mount namespaces ({_seal_net.unavailable_reason()}); "
-        "on Ubuntu 24.04: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0"
+    As a sealed run is wired in production, minus the cluster: the real relay over TCP, the real pod entry
+    (`_seal_pod_entry`) in a subprocess with a scrubbed environment, the real channel between them. Needs no
+    mount, namespace or Kubernetes. The self-check is the real one on a plan that asks nothing of the network
+    (this sandbox is not a pod: it has no policy to measure, which is what the live test is for). The model
+    upstream is a fake: the yielded relay has it as `.upstream`, with the requests it saw in `.upstream.seen`.
+    """
+    from flyte_agent_factory import _seal_model, _seal_relay, _seal_role, _seal_selfcheck
+    from tests._seal_fakes import local_launcher
+    from tests.test_seal_relay import FakeUpstream
+
+    upstream = FakeUpstream()
+    await upstream.start()
+    local = f"http://127.0.0.1:{upstream.port}"
+    upstreams = {
+        engine: _seal_model.Upstream(local, real.routes) for engine, real in _seal_model.UPSTREAMS.items()
+    }
+    relay = _seal_relay.Relay(
+        upstreams=upstreams, advertise_host="127.0.0.1", allow_http_upstreams_for_tests=True
     )
+    relay.upstream = upstream  # type: ignore[attr-defined]
+    await relay.start("127.0.0.1", 0)
+    monkeypatch.setattr(_seal_relay, "_RELAY", relay)
+    monkeypatch.setattr(_seal_role, "launcher", local_launcher())
+    # This sandbox has a service-account token of its own; a real role pod must not.
+    plan = _seal_selfcheck.Plan(sa_token_path="/nonexistent/token")
+    monkeypatch.setattr(_seal_role, "build_selfcheck_plan", lambda shape, secret_values: plan)
+    yield relay
+    await relay.stop()
+    await upstream.stop()
 
 
 @pytest.fixture

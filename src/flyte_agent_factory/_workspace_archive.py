@@ -92,10 +92,113 @@ async def download(workdir: Dir, workspace: Path) -> None:
     if archive_path is not None:
 
         def unpack() -> None:
-            with tarfile.open(archive_path, "r:") as archive:
-                # "tar", not "data": a workspace .venv links to the image's interpreter by absolute
-                # path, which "data" refuses. "tar" still keeps members inside the workspace.
-                archive.extractall(workspace, filter="tar")
+            extract(archive_path, workspace)
             archive_path.unlink()
 
         await asyncio.to_thread(unpack)
+
+
+class UnsafeArchive(ValueError):
+    """An archive from a sealed role holds a member that must not be extracted."""
+
+
+def extract(
+    archive_path: Path,
+    destination: Path,
+    *,
+    untrusted: bool = False,
+    within: Iterable[str] = (),
+    dropped: list[str] | None = None,
+) -> None:
+    """Unpack the tar at `archive_path` into `destination`.
+
+    The default is for archives we wrote ourselves: filter "tar" keeps members inside the workspace but
+    allows a `.venv` link to the image's interpreter by absolute path, which "data" refuses.
+
+    `untrusted=True` is for a tar a sealed role produced. Nothing is extracted unless every member is safe
+    (a first pass checks them all, so a bad archive leaves nothing behind), then extraction uses "data":
+    no link that leaves the tree, no device or pipe, no setuid bits. Absolute and `..` names are refused
+    outright: "data" would merely strip them, and an archive that has them is not one we asked for. When
+    `within` is given, every member must also lie under one of those relative POSIX paths (the roots we asked
+    the role to send back), so a role cannot return a file we did not request.
+
+    A link is judged against its own root (the `within` root holding it, else the archive's top): "data"
+    only checks against `destination`, but a root is later moved elsewhere, where a link that was fine in
+    staging points out. A link, symbolic or hard, that is absolute, whose target leaves that root, or that
+    passes `..` through another link of the archive is unsafe. By default it refuses the whole archive.
+    With `dropped` it is not extracted instead (nor anything below it) and its name is appended to
+    `dropped`, so one such link -- a venv's absolute interpreter -- does not lose the rest of the tree.
+    Devices, pipes, absolute names and `..` names are refused either way: no well-behaved role makes them.
+    """
+    destination.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, "r:") as archive:
+        if not untrusted:
+            archive.extractall(destination, filter="tar")
+            return
+        roots = [PurePosixPath(w) for w in within]
+        members = archive.getmembers()
+        links = {PurePosixPath(m.name) for m in members if m.issym() or m.islnk()}
+        refused: set[PurePosixPath] = set()
+        wanted: list[tarfile.TarInfo] = []
+        for member in members:
+            path = PurePosixPath(member.name)
+            if refused.intersection(path.parents):  # below a link we dropped: nothing to put it in
+                continue
+            try:
+                _check_untrusted_member(member, roots, links, destination)
+            except UnsafeLink:
+                if dropped is None:
+                    raise
+                refused.add(path)
+                dropped.append(member.name)
+                continue
+            wanted.append(member)
+        archive.extractall(destination, members=wanted, filter="data")
+
+
+class UnsafeLink(UnsafeArchive):
+    """A link member that is absolute or leaves its root; the one kind of member `extract` can drop."""
+
+
+def _link_leaves_root(member: tarfile.TarInfo, roots: list[PurePosixPath], links: set[PurePosixPath]) -> bool:
+    """Whether `member`'s target, resolved lexically from its own directory, is not inside its root."""
+    path = PurePosixPath(member.name)
+    target = PurePosixPath(member.linkname)
+    if target.is_absolute():
+        return True
+    # A hard link's target is a member name: relative to the archive, not to the link's directory.
+    walk = [] if member.islnk() else list(path.parent.parts)
+    for part in target.parts:
+        if part == "..":
+            # Through a link of the archive `..` is not lexical: it is the parent of where the link points.
+            if not walk or PurePosixPath(*walk) in links:
+                return True
+            walk.pop()
+        elif part != ".":
+            walk.append(part)
+    resolved = PurePosixPath(*walk)
+    root = next((r for r in roots if path == r or r in path.parents), None)
+    return root is not None and not (resolved == root or root in resolved.parents)
+
+
+def _check_untrusted_member(
+    member: tarfile.TarInfo, roots: list[PurePosixPath], links: set[PurePosixPath], destination: Path
+) -> None:
+    """Raise `UnsafeArchive` when `member` is not something we would extract from a sealed role."""
+    path = PurePosixPath(member.name)
+    if path.is_absolute() or ".." in path.parts:
+        raise UnsafeArchive(f"member {member.name!r} is absolute or leaves the tree")
+    if not (member.isfile() or member.isdir() or member.issym() or member.islnk()):
+        raise UnsafeArchive(f"member {member.name!r} is a device or pipe")
+    if roots and not any(path == root or root in path.parents for root in roots):
+        raise UnsafeArchive(f"member {member.name!r} is outside the requested roots")
+    # A file written "through" a link the same archive planted would land where the link points.
+    if links.intersection(path.parents):
+        raise UnsafeArchive(f"member {member.name!r} lies below a link in the archive")
+    is_link = member.issym() or member.islnk()
+    if is_link and _link_leaves_root(member, roots, links):
+        raise UnsafeLink(f"link {member.name!r} -> {member.linkname!r} leaves its root")
+    try:
+        tarfile.data_filter(member, str(destination.resolve()))  # the links that leave the tree
+    except tarfile.FilterError as exc:
+        raise (UnsafeLink if is_link else UnsafeArchive)(str(exc)) from exc

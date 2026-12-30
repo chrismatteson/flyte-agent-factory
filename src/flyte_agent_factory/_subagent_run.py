@@ -11,7 +11,7 @@ import os
 import subprocess
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -34,8 +34,6 @@ from flyte_agent_factory import (
     _reviewer,
     _roles,
     _router,
-    _seal_guard,
-    _seal_role,
     _seal_subagent,
     _session_config,
     _session_setup,
@@ -233,38 +231,47 @@ async def _ask_remaining_work(
     model: str,
     effort: str,
     *,
-    launcher: Sequence[str] = (),
+    spawn: Callable[..., Awaitable[Any]] | None = None,
 ) -> str:
-    """Return the worker's own plan for what remains: one short `--resume` turn on its session."""
+    """Return the worker's own plan for what remains: one short `--resume` turn on its session.
+
+    `spawn` is a sealed worker's `role.spawn`: the follow-up turn runs in the same pod, under the same seal.
+    """
     session = payload.get("session_id")
     if not session:
         return ""
-    # The same credential path as the worker's own call: in token deployments `env` alone has no login.
-    with _auth.token_fd(env, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()) as (child_env, pass_fds):
-        proc = await _unprivileged.spawn(
-            "a Claude Code sub-agent",
-            *launcher,  # a sealed worker's follow-up turn is inside the same seal
-            claude,
-            "-p",
-            _PLAN_PROMPT,
-            "--resume",
-            str(session),
-            "--output-format",
-            "stream-json",
-            "--verbose",  # stream-json requires it; the stream carries the `rate_limit_event`s
-            *_policy.argv(_policy.Setting(model, effort)),
-            "--max-turns",
-            "2",
-            "--permission-mode",
-            "bypassPermissions",
-            *(_seal_guard.cli_deny_args() if launcher else ()),
-            cwd=str(work),
-            env=child_env,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            pass_fds=pass_fds,
-        )
+    argv = [
+        claude,
+        "-p",
+        _PLAN_PROMPT,
+        "--resume",
+        str(session),
+        "--output-format",
+        "stream-json",
+        "--verbose",  # stream-json requires it; the stream carries the `rate_limit_event`s
+        *_policy.argv(_policy.Setting(model, effort)),
+        "--max-turns",
+        "2",
+        "--permission-mode",
+        "bypassPermissions",
+    ]
+    options: dict[str, Any] = {
+        "cwd": str(work),
+        "stdin": asyncio.subprocess.DEVNULL,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.DEVNULL,
+    }
+    if spawn is not None:
+        proc = await spawn("a Claude Code sub-agent", argv, env=env, **options)
+    else:
+        # The same credential path as the worker's own call: in token deployments `env` alone has no login.
+        with _auth.token_fd(env, os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()) as (
+            child_env,
+            pass_fds,
+        ):
+            proc = await _unprivileged.spawn(
+                "a Claude Code sub-agent", *argv, env=child_env, pass_fds=pass_fds, **options
+            )
     try:
         raw, _ = await asyncio.wait_for(proc.communicate(), timeout=_PLAN_FOLLOWUP_TIMEOUT_S)
     except asyncio.TimeoutError:
@@ -450,8 +457,12 @@ def _codex_tokens(events: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-async def _codex_home(base: Path) -> Path:
-    """Return a private `CODEX_HOME` for the sub-agent working under `base`, logged in with its credential."""
+async def _codex_home(base: Path, *, sealed: bool = False) -> Path:
+    """Return a private `CODEX_HOME` for the sub-agent working under `base`, logged in with its credential.
+
+    A sealed sub-agent's home is shipped to its pod, so it gets no login: the pod's Codex authenticates to
+    the relay with the role's key (`SealedRole.codex_args`) and the relay holds the credential.
+    """
     credential = os.environ.get(_session_config.CODEX_TOKEN_ENV_VAR, "").strip()
     if not credential:
         raise RuntimeError(
@@ -470,6 +481,8 @@ async def _codex_home(base: Path) -> Path:
     home = Path.home() / ".codex-subagents" / base.name
     home.mkdir(parents=True, exist_ok=True)
     home.chmod(0o700)
+    if sealed:
+        return home
     if login:
         # No refresh token: the first holder to refresh invalidates every other copy, and the author is
         # the one that keeps the chain (`_author._persist_codex_login`).
@@ -498,7 +511,7 @@ async def _run_codex(
     in `AGENTS.md` (Codex's CLAUDE.md), a role file prepended when one is named. A usage-limit
     refusal raises with USAGE_LIMIT_MARK so the caller waits or falls back like any limit.
     """
-    home = await _codex_home(base)
+    home = await _codex_home(base, sealed=sealed is not None)
     _session_setup._write_managed_block(work / "AGENTS.md", _subagent_memory(answer_only=answer_only))
     role_text = ""
     if role:
@@ -522,7 +535,7 @@ async def _run_codex(
         f"did."
     )
     last = base / "codex-last.txt"
-    jail = sealed.open("codex", home) if sealed else None
+    jail = await sealed.open("codex", home) if sealed else None
     argv = [
         "codex",
         "exec",
@@ -545,16 +558,16 @@ async def _run_codex(
         argv += ["-m", model]
     # After `--`: a prompt starting with "-" (a role file's `---` header did) was read as an option.
     if jail:
-        argv += _seal_role.CODEX_TOOLS_OFF_ARGS
+        argv += jail.codex_args
     argv += ["--", prompt]
     env = {
         **_session_setup._session_env({**os.environ, **(extra_env or {})}),
         "CODEX_HOME": str(home),
         **(jail.env if jail else {}),
     }
-    proc = await _unprivileged.spawn(
+    proc = await (jail.spawn if jail else _unprivileged.spawn)(
         "a Codex sub-agent",
-        *(jail.wrap(argv) if jail else argv),
+        *argv,
         cwd=str(work),
         env=env,
         stdin=asyncio.subprocess.DEVNULL,  # it otherwise waits for more input on stdin
@@ -570,7 +583,12 @@ async def _run_codex(
         with contextlib.suppress(ValueError):
             if line.strip().startswith("{"):
                 events.append(json.loads(line))
-    answer = last.read_text(errors="replace").strip() if last.is_file() else ""
+    # A sealed role's `-o` file is in its pod until the role closes: read it from there.
+    answer = (
+        (await jail.read_file(last)).strip()
+        if jail
+        else (last.read_text(errors="replace").strip() if last.is_file() else "")
+    )
     observed = _meter.from_events(events, _session_config._codex_account())
     if proc.returncode != 0 or not answer:
         # Codex reports refusals (its usage limit included) as JSON events on stdout; stderr
@@ -628,8 +646,8 @@ async def _run_codex(
                 model=model,
                 effort=effort,
                 tokens=_codex_tokens,
-                wrap=jail.wrap if jail else list,
-                tools_off=_seal_role.CODEX_TOOLS_OFF_ARGS if jail else (),
+                role=jail,
+                tools_off=jail.codex_args if jail else (),
                 scratch=base,
             ),
         )
@@ -771,7 +789,7 @@ async def _claude_summary(
                 payload,
                 model,
                 effort,
-                launcher=jail.argv_prefix if jail else (),
+                spawn=jail.spawn if jail else None,
             ),
         )
         return summary + _usage._usage_trailer(out)
@@ -801,7 +819,7 @@ async def _claude_summary(
                 env,
                 model,
                 effort,
-                launcher=jail.argv_prefix if jail else (),
+                spawn=jail.spawn if jail else None,
             ),
         )
         summary, trailer = followup.text, _verdict_recovery.with_followup(trailer, followup)

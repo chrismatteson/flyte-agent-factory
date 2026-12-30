@@ -50,6 +50,7 @@ from flyte_agent_factory import (  # noqa: E402 -- must follow select_from_argv(
     _factory_gardening,
     _factory_meters,
     _factory_policy,
+    _factory_status,
     _meter,
     _queue,
     _seal_launch,
@@ -191,6 +192,15 @@ def _conditions(run_name: str) -> list[remote.Condition]:
     return list(remote.Condition.listall(run_name=run_name))
 
 
+def _read_seal_line(run: remote.Run) -> str:
+    """Return `seal: <verdict> (<reason>)` from the run's report; "" for a project that is not sealed."""
+    try:
+        data = _dashboard.from_report(_factory_base.report_html(run))
+    except REMOTE_ERRORS:  # a missing report leaves the line out; the conditions above still print
+        return ""
+    return _factory_status.format_seal_line(_factory_status.report_seal_fields(data or {})["seal"])
+
+
 def status(args: argparse.Namespace) -> None:
     """Print a run's phase and its conditions, marking which are questions open for an answer."""
     run = remote.Run.get(args.run)
@@ -205,6 +215,9 @@ def status(args: argparse.Namespace) -> None:
             else (" <- OPEN, needs an answer" if waiting else "")
         )
         print(f"  condition {c.name}: {c.phase.replace('ACTION_PHASE_', '')}{open_}")
+    seal = _read_seal_line(run)
+    if seal:
+        print(seal)
     if args.report:
         try:
             html = run.get_report() if hasattr(run, "get_report") else ""

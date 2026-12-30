@@ -10,6 +10,7 @@ import signal
 import tarfile
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING, cast
 
 from flyte.io import Dir
 
@@ -24,6 +25,9 @@ from flyte_agent_factory import (
 )
 from flyte_agent_factory._delegation import Emit
 from flyte_agent_factory._errors import REMOTE_ERRORS
+
+if TYPE_CHECKING:
+    from flyte_agent_factory._seal_channel import PodProcess
 
 _WORKSPACE_ARCHIVE = _workspace_archive.WORKSPACE_ARCHIVE
 _LEGACY_WORKSPACE_ARCHIVE = _workspace_archive.LEGACY_WORKSPACE_ARCHIVE
@@ -114,10 +118,13 @@ async def _git_head(workspace: Path) -> str | None:
     return out.decode().strip() or None if proc.returncode == 0 else None
 
 
-async def _reap(proc: asyncio.subprocess.Process) -> None:
+async def _reap(proc: asyncio.subprocess.Process | PodProcess) -> None:
     """Kill the process group too: children such as ssh can outlive their parent."""
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGKILL)
+    if (signal_group := getattr(proc, "signal_group", None)) is not None:
+        signal_group(signal.SIGKILL)  # a process in a sealed role's pod: it has no pid here
+    else:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(cast(int, proc.pid), signal.SIGKILL)
     with contextlib.suppress(ProcessLookupError):
         proc.kill()
     await proc.wait()

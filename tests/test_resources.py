@@ -310,6 +310,8 @@ NOT_COUNTED = {
     "claude-browser": "the shared browser is deployed by hand; no profile enables it",
     "factory-setup": "an owner's one-off bootstrap, not part of a project's run; the headroom covers one",
     "voice-factory": "a GPU retraining flow outside the factory's footprint",
+    "agent-factory-sealed": "a sealed project's role pods (opt-in `seal=`): one per open sealed role, at the "
+    "sub-agent's size beside its harness, which docs/sealed-runs.md sizes; an unsealed project starts none",
 }
 
 _LIST_ENVIRONMENTS = """

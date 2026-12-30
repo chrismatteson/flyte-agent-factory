@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -75,28 +76,186 @@ class Gardening:
     max_open_issues: int = 10
 
 
+#: The aliases a sealed pod's `/etc/hosts` carries instead of a resolver: Google's private VIP for the storage
+#: and auth APIs, the GCE metadata server by its name. (`dns = "none"`: a role pod resolves nothing else.)
+DEFAULT_HOST_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("199.36.153.8", ("storage.googleapis.com", "www.googleapis.com", "oauth2.googleapis.com")),
+    ("169.254.169.254", ("metadata.google.internal",)),
+)
+DEFAULT_METADATA_EGRESS = ("169.254.169.254/32:80", "169.254.169.252/32:988")
+
+
 @dataclass(frozen=True)
 class Seal:
-    """Where sealed benchmark projects live: `[seal] workspace_repo = "owner/name"`, the empty benchmark repo.
+    """`[seal]`: where sealed benchmark projects live, and the shape of the pod a sealed role runs in.
 
-    Never the regular workspace repo: its history holds earlier attempts a sealed project must not see.
+    `workspace_repo = "owner/name"` is the empty benchmark repo, never the regular workspace repo: its history
+    holds earlier attempts a sealed project must not see. The other keys are read by `_seal_pod_spec` (the
+    pod) and `_seal_netpol` (the NetworkPolicy that enforces it); docs/k8s-native-seal-cluster.md says what
+    each means on a cluster.
     """
 
     workspace_repo: str = ""
+    egress_label: str = "factory-egress=none"
+    relay_label: str = "factory-seal-relay=true"
+    relay_port: int = 18555
+    namespace: str = "flyte"
+    service_account: str = ""
+    expected_identity: str = ""
+    runtime_class: str = ""
+    run_as_user: int = 1000
+    dns: str = "none"
+    host_aliases: tuple[tuple[str, tuple[str, ...]], ...] = DEFAULT_HOST_ALIASES
+    storage_cidrs: tuple[str, ...] = ("199.36.153.8/30",)
+    storage_port: int = 443
+    metadata_egress: tuple[str, ...] = DEFAULT_METADATA_EGRESS
+    probe_ttl_s: int = 3600
+    author_sync_s: int = 300
+    author_interruptible: bool = False
 
 
 _OWNER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*")
+_DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
+_DNS_NAME = re.compile(rf"{_DNS_LABEL.pattern}(\.{_DNS_LABEL.pattern})*")
+
+
+def valid_namespace(value: str) -> bool:
+    """Say whether `value` is a namespace name: a DNS-1123 label of at most 63 characters."""
+    return len(value) <= 63 and _DNS_LABEL.fullmatch(value) is not None
+
+
+#: A Kubernetes label key (optionally `prefix/`) or value: alphanumerics with `-_.` inside, 63 characters.
+_LABEL_PART = re.compile(r"[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?")
+
+
+def _read_seal_str(table: Mapping[str, Any], key: str, default: str) -> str:
+    value = table.get(key, default)
+    if not isinstance(value, str):
+        raise PolicyError(f"[seal] {key} must be a string, got {value!r}")
+    return value
+
+
+def _read_seal_int(table: Mapping[str, Any], key: str, default: int, low: int, high: int) -> int:
+    value = table.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise PolicyError(f"[seal] {key} must be an integer from {low} to {high}, got {value!r}")
+    return value
+
+
+def _read_seal_bool(table: Mapping[str, Any], key: str) -> bool:
+    value = table.get(key, False)
+    if not isinstance(value, bool):
+        raise PolicyError(f"[seal] {key} must be true or false, got {value!r}")
+    return value
+
+
+def _read_seal_str_list(table: Mapping[str, Any], key: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    value = table.get(key, list(default))
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise PolicyError(f"[seal] {key} must be a list of strings, got {value!r}")
+    return tuple(value)
+
+
+def _read_seal_label(table: Mapping[str, Any], key: str, default: str) -> str:
+    value = _read_seal_str(table, key, default)
+    name, sep, label_value = value.partition("=")
+    prefix, _, short = name.rpartition("/")
+    if not (
+        sep
+        and _LABEL_PART.fullmatch(short)
+        and _LABEL_PART.fullmatch(label_value)
+        and (not prefix or _DNS_NAME.fullmatch(prefix))
+    ):
+        raise PolicyError(f"[seal] {key} must be key=value, a Kubernetes label, got {value!r}")
+    return value
+
+
+def split_host_port(value: str) -> tuple[str, int]:
+    """Return `(host, port)` of `host:port`; raise ValueError when the port is not 1-65535."""
+    host, _, port = value.rpartition(":")
+    if not host or not port.isdigit() or not 0 < int(port) < 65536:
+        raise ValueError(f"not host:port: {value!r}")
+    return host, int(port)
+
+
+def _parse_seal_host_aliases(value: object) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Parse `host_aliases = { "<ip>" = ["name", ...] }` (an IP and the names `/etc/hosts` pins to it)."""
+    if not isinstance(value, Mapping):
+        raise PolicyError(f"[seal] host_aliases must be a table of ip = [names], got {value!r}")
+    aliases = []
+    for ip, names in value.items():
+        try:
+            ipaddress.ip_address(ip)
+        except ValueError:
+            raise PolicyError(f"[seal] host_aliases key must be an IP address, got {ip!r}") from None
+        if (
+            not isinstance(names, list)
+            or not names
+            or not all(isinstance(n, str) and _DNS_NAME.fullmatch(n) for n in names)
+        ):
+            raise PolicyError(f"[seal] host_aliases[{ip!r}] must be a list of host names, got {names!r}")
+        aliases.append((ip, tuple(names)))
+    return tuple(aliases)
 
 
 def parse_seal(table: Mapping[str, Any]) -> Seal:
-    """Parse `[seal]`: only `workspace_repo`, as `owner/name`."""
+    """Parse `[seal]`; every key is validated, an unknown key is an error."""
     unknown = sorted(set(table) - set(Seal.__dataclass_fields__))
     if unknown:
         raise PolicyError(f"unknown key(s) in [seal]: {', '.join(unknown)}")
     repo = table.get("workspace_repo", "")
     if not isinstance(repo, str) or (repo and not _OWNER_NAME.fullmatch(repo)):
         raise PolicyError(f"[seal] workspace_repo must be owner/name, got {repo!r}")
-    return Seal(workspace_repo=repo)
+    default = Seal()
+    dns = _read_seal_str(table, "dns", default.dns)
+    if dns not in ("none", "cluster"):
+        raise PolicyError(f'[seal] dns must be "none" or "cluster", got {dns!r}')
+    namespace = _read_seal_str(table, "namespace", default.namespace)
+    if not valid_namespace(namespace):
+        raise PolicyError(f"[seal] namespace must be a DNS-1123 label, got {namespace!r}")
+    for key in ("service_account", "runtime_class"):
+        value = _read_seal_str(table, key, "")
+        if value and not _DNS_NAME.fullmatch(value):
+            raise PolicyError(f"[seal] {key} must be a DNS-1123 name or empty, got {value!r}")
+    storage_cidrs = _read_seal_str_list(table, "storage_cidrs", default.storage_cidrs)
+    if not storage_cidrs:
+        raise PolicyError("[seal] storage_cidrs must not be empty: a sealed role has to reach its bucket")
+    for cidr in storage_cidrs:
+        try:
+            ipaddress.ip_network(cidr)
+        except ValueError:
+            raise PolicyError(f"[seal] storage_cidrs must hold CIDRs, got {cidr!r}") from None
+    metadata_egress = _read_seal_str_list(table, "metadata_egress", default.metadata_egress)
+    for entry in metadata_egress:
+        try:
+            ipaddress.ip_network(split_host_port(entry)[0])
+        except ValueError:
+            raise PolicyError(f"[seal] metadata_egress entries must be cidr:port, got {entry!r}") from None
+    return Seal(
+        workspace_repo=repo,
+        egress_label=_read_seal_label(table, "egress_label", default.egress_label),
+        relay_label=_read_seal_label(table, "relay_label", default.relay_label),
+        relay_port=_read_seal_int(
+            table, "relay_port", default.relay_port, 1024, 65534
+        ),  # the probe uses port + 1
+        namespace=namespace,
+        service_account=_read_seal_str(table, "service_account", ""),
+        expected_identity=_read_seal_str(table, "expected_identity", ""),
+        runtime_class=_read_seal_str(table, "runtime_class", ""),
+        run_as_user=_read_seal_int(table, "run_as_user", default.run_as_user, 1, 2**31 - 1),
+        dns=dns,
+        host_aliases=(
+            _parse_seal_host_aliases(table["host_aliases"])
+            if "host_aliases" in table
+            else default.host_aliases
+        ),
+        storage_cidrs=storage_cidrs,
+        storage_port=_read_seal_int(table, "storage_port", default.storage_port, 1, 65535),
+        metadata_egress=metadata_egress,
+        probe_ttl_s=_read_seal_int(table, "probe_ttl_s", default.probe_ttl_s, 1, 86400 * 7),
+        author_sync_s=_read_seal_int(table, "author_sync_s", default.author_sync_s, 1, 86400),
+        author_interruptible=_read_seal_bool(table, "author_interruptible"),
+    )
 
 
 @dataclass(frozen=True)

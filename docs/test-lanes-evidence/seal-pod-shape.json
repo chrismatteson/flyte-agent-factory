@@ -1,0 +1,136 @@
+{
+  "dns": "none",
+  "requested": {
+    "metadata": {
+      "labels": {
+        "factory-egress": "none"
+      }
+    },
+    "spec": {
+      "automountServiceAccountToken": false,
+      "enableServiceLinks": false,
+      "hostNetwork": false,
+      "hostPID": false,
+      "hostIPC": false,
+      "securityContext": {
+        "runAsNonRoot": true,
+        "runAsUser": 1000,
+        "runAsGroup": 1000,
+        "seccompProfile": {
+          "type": "RuntimeDefault"
+        }
+      },
+      "containers": [
+        {
+          "name": "primary",
+          "securityContext": {
+            "allowPrivilegeEscalation": false,
+            "privileged": false,
+            "capabilities": {
+              "drop": [
+                "ALL"
+              ]
+            }
+          }
+        }
+      ],
+      "dnsPolicy": "None",
+      "dnsConfig": {
+        "nameservers": [
+          "127.0.0.1"
+        ]
+      },
+      "hostAliases": [
+        {
+          "ip": "199.36.153.8",
+          "hostnames": [
+            "storage.googleapis.com",
+            "www.googleapis.com",
+            "oauth2.googleapis.com"
+          ]
+        },
+        {
+          "ip": "169.254.169.254",
+          "hostnames": [
+            "metadata.google.internal"
+          ]
+        }
+      ]
+    }
+  },
+  "image": "docker.io/chrismatteson/agent-factory-browser:14501fd2d536707a19b30a49ea6a7299",
+  "observed": {
+    "service_account_dir_exists": false,
+    "service_account_dir": null,
+    "id": "uid=1000(flyte) gid=1000(flyte) groups=1000(flyte)",
+    "env_names": [
+      "ACTION_NAME",
+      "BUILDAH_ISOLATION",
+      "DISPLAY",
+      "FLYTE_ATTEMPT_NUMBER",
+      "FLYTE_INTERNAL_DOMAIN",
+      "FLYTE_INTERNAL_EXECUTION_DOMAIN",
+      "FLYTE_INTERNAL_EXECUTION_ID",
+      "FLYTE_INTERNAL_EXECUTION_PROJECT",
+      "FLYTE_INTERNAL_NAME",
+      "FLYTE_INTERNAL_PROJECT",
+      "FLYTE_INTERNAL_TASK_DOMAIN",
+      "FLYTE_INTERNAL_TASK_NAME",
+      "FLYTE_INTERNAL_TASK_PROJECT",
+      "FLYTE_INTERNAL_TASK_VERSION",
+      "FLYTE_INTERNAL_VERSION",
+      "GPG_KEY",
+      "HOME",
+      "HOSTNAME",
+      "KUBERNETES_PORT",
+      "KUBERNETES_PORT_443_TCP",
+      "KUBERNETES_PORT_443_TCP_ADDR",
+      "KUBERNETES_PORT_443_TCP_PORT",
+      "KUBERNETES_PORT_443_TCP_PROTO",
+      "KUBERNETES_SERVICE_HOST",
+      "KUBERNETES_SERVICE_PORT",
+      "KUBERNETES_SERVICE_PORT_HTTPS",
+      "LANG",
+      "LD_LIBRARY_PATH",
+      "LOG_FORMAT",
+      "LOG_LEVEL",
+      "NODE_VERSION",
+      "PATH",
+      "PLAYWRIGHT_BROWSERS_PATH",
+      "PLAYWRIGHT_MCP_VERSION",
+      "PWD",
+      "PYTHONPATH",
+      "PYTHON_SHA256",
+      "PYTHON_VERSION",
+      "RUN_NAME",
+      "SEAL_PROBE_IN_POD",
+      "STORAGE_DRIVER",
+      "STORAGE_OPTS",
+      "USER_LOG_LEVEL",
+      "UV_COMPILE_BYTECODE",
+      "UV_LINK_MODE",
+      "UV_PYTHON",
+      "VIRTUALENV",
+      "VIRTUAL_ENV",
+      "_F_EXEC_WRAPPED",
+      "_F_EXEC_WRAPPER",
+      "_F_IMG_ID",
+      "_F_PN",
+      "_U_EP_OVERRIDE",
+      "_U_INSECURE",
+      "_U_ORG_NAME",
+      "_U_RUN_BASE",
+      "_U_USE_ACTIONS"
+    ],
+    "resolv_conf": "nameserver 127.0.0.1\n",
+    "hosts": "# Kubernetes-managed hosts file.\n127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\nfe00::0\tip6-localnet\nfe00::0\tip6-mcastprefix\nfe00::1\tip6-allnodes\nfe00::2\tip6-allrouters\n10.20.2.18\tk8s-native-seal-1-0-cqoqkc-2liuor86zcm6ujzzsao0bin8m-0\n\n# Entries added by HostAliases.\n199.36.153.8\tstorage.googleapis.com\twww.googleapis.com\toauth2.googleapis.com\n169.254.169.254\tmetadata.google.internal\n",
+    "proc_status": {
+      "Uid": "1000\t1000\t1000\t1000",
+      "Gid": "1000\t1000\t1000\t1000",
+      "CapEff": "0000000000000000",
+      "CapBnd": "0000000000000000",
+      "NoNewPrivs": "1",
+      "Seccomp": "2"
+    }
+  }
+}

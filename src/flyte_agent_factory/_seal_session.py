@@ -8,7 +8,9 @@ path calls `close_record` before review. Sub-agents are sealed separately (`_sea
 
 from __future__ import annotations
 
-import contextlib
+import logging
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +25,12 @@ from . import (
     _seal_audit,
     _seal_git,
     _seal_guard,
+    _seal_record,
+    _seal_relay,
     _seal_role,
     _session_config,
 )
+from ._errors import REMOTE_ERRORS
 from ._seal_snapshot import snapshot_task_repo
 from ._seal_spec import SealSpec
 from ._workspace import run_git
@@ -33,7 +38,8 @@ from ._workspace import run_git
 #: The audit of the record at the session's latest DONE, kept beside the record (not in it) for the operator.
 AUDIT_AT_DONE = "seal-audit-at-done.json"
 
-_stack: contextlib.ExitStack | None = None
+_log = logging.getLogger(__name__)
+
 _role: _seal_role.SealedRole | None = None
 _config_dir: Path | None = None
 
@@ -44,40 +50,72 @@ def role() -> _seal_role.SealedRole | None:
 
 
 def begin(seal: str, engine: str, push_store: Path) -> _seal_role.SealedRole:
-    """Seal the author: set the project's spec, start its proxy and open its record.
+    """Seal the author: set the project's spec, register its role and record, and return the role.
 
-    `push_store` is the credential file the push token is kept in; the proxy reads it, so the session's
-    clone holds no push credential of its own to use. Refuses (not retried) when this pod cannot seal.
+    The role is not up yet. `begin` is synchronous and the author's pod is a launch that waits, so the pod
+    is launched by `ensure_open` (the session start calls it; `_author._start_session`), after the harness
+    has prepared the workspace it will be shipped, and again whenever the pod is lost. Until then the role
+    knows its guard settings and where its record is, which is what the session's setup and the DONE hook
+    need. `push_store` is the push token's file: the relay holds the token and the pod never gets the file.
     """
-    global _stack, _role, _config_dir
+    global _role, _config_dir
     end()
     if engine == "gemini":
         # Nothing contains an `agy` session the way the sealed role contains the others.
         raise flyte.errors.NonRecoverableError("a sealed run cannot use the Gemini coordinator engine")
     spec = SealSpec.from_json(seal)
-    _config_dir = _session_config.CODEX_HOME_DIR if engine == "codex" else _session_config.CONFIG_DIR
-    stack = contextlib.ExitStack()
-    try:
-        _role = stack.enter_context(
-            _seal_role.sealed_role(
-                spec,
-                _session_config.SEAL_RECORD,
-                "author",
-                "author",
-                engine,
-                workdir_roots=[_session_config.WORKSPACE],
-                push_auth=_git_https.push_auth(push_store),
-                config_dir=_config_dir,
-                # `flyte-note`, `ask-human`, `delegate` and DONE reach the supervisor through these files.
-                extra_writable=[_bridge.BRIDGE_DIR],
-            )
+    config_dir = _session_config.CODEX_HOME_DIR if engine == "codex" else _session_config.CONFIG_DIR
+    config_dir.mkdir(parents=True, exist_ok=True)
+    workspace = _session_config.WORKSPACE
+    root = _session_config.SEAL_RECORD
+    if not (_seal_record.role_paths(root, "author").dir / "role.json").is_file():
+        _seal_record.register(
+            root, "author", "author", engine=engine, seal=_seal_role.seal_flags(spec, engine)
         )
-    except RuntimeError as exc:
-        # Nothing about a retry will make namespaces available.
-        raise flyte.errors.NonRecoverableError(str(exc)) from exc
-    _stack = stack
+    # The hook's directory is named in the engine's settings file, so it is the same for every pod.
+    guard_dir = Path(tempfile.mkdtemp(prefix="sealg"))
+    settings: dict[str, Any] = {}
+    if engine == "claude":
+        settings = _seal_role.build_guard_hook_settings(guard_dir, spec, "author", [workspace])
+    # Held by the harness alone: the push token, and a Codex login (the relay holds the credential).
+    keep = [push_store, *([config_dir / "auth.json"] if engine == "codex" else [])]
+    role = _seal_role.AuthorRole(
+        role_id="author",
+        env={},
+        settings_extra=settings,
+        engine=engine,
+        role_dir=_seal_record.role_paths(root, "author").dir,
+        open_args={
+            "spec": spec,
+            "record_root": root,
+            "role_id": "author",
+            "kind": "author",
+            "engine": engine,
+            "workdir_roots": [workspace],
+            "push_auth": _git_https.push_auth(push_store),
+            "config_dir": config_dir,
+            # `flyte-note`, `ask-human`, `delegate` and DONE reach the supervisor through the relay's routes.
+            "bridge_dir": _bridge.BRIDGE_DIR,
+            "guard": (guard_dir, settings),
+            # The `ask-human` / `flyte-note` wrappers on PATH: run from the pod, never collected back.
+            "ship_only": [_session_config.BIN_DIR],
+            "keep": keep,
+            "prepare": lambda claim: _route_pushes_through(claim, workspace),
+        },
+    )
+    _role, _config_dir = role, config_dir
     _session_config._seal = spec
-    return _role
+    return role
+
+
+def _route_pushes_through(claim: _seal_relay.Claim, workspace: Path) -> None:
+    """Point the clone's pushes at this pod's keyed push route (the key exists once the pod is claimed)."""
+    remote = _seal_git.remote_url(workspace)
+    if remote is None:  # `arm_workspace` never armed this clone: nothing of the harness's to rewrite
+        return
+    route = f"{claim.relay_url}/k/{claim.key}/push/"
+    _seal_git.set_push_route(workspace, route)
+    route_pushes(workspace, remote, route)
 
 
 def settings_extra(base: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -85,14 +123,37 @@ def settings_extra(base: dict[str, Any] | None) -> dict[str, Any] | None:
     return _seal_guard.merge_settings(base, _role.settings_extra) if _role is not None else base
 
 
+async def ensure_open() -> None:
+    """Launch the author's pod if none is up (the session start calls it); no-op for an ordinary project."""
+    if _role is not None:
+        await _role.ensure_open()
+
+
 def end() -> None:
-    """Close the author's role (collect its transcripts, write `end.json`, stop the proxy); idempotent."""
-    global _stack, _role
-    stack, _stack, _role = _stack, None, None
+    """Forget the author's role and the project's seal; idempotent.
+
+    Synchronous, so it cannot collect from the pod: the project's end calls `end_async`, which does,
+    and then this.
+    """
+    global _role, _config_dir
+    role, _role, _config_dir = _role, None, None
     _session_config._seal = None
     _seal_git.disarm_all()
-    if stack is not None:
-        stack.close()
+    if isinstance(role, _seal_role.AuthorRole):
+        if role._stack is not None:
+            _log.warning("the author's pod was still open at end(); `end_async` closes it")
+        shutil.rmtree(role.open_args["guard"][0], ignore_errors=True)
+
+
+async def end_async() -> None:
+    """Close the author's role (collect its work, write `end.json`, stop its pod), then `end`."""
+    try:
+        if isinstance(_role, _seal_role.AuthorRole):
+            await _role.close()
+    except REMOTE_ERRORS:  # the role's record says its collect failed; the project still ends
+        _log.exception("closing the author's role failed")
+    finally:
+        end()
 
 
 def close_record() -> None:
@@ -224,8 +285,8 @@ def _refspec(branch: str) -> str:
     return f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
 
 
-def route_pushes(checkout: Path, remote_url: str) -> None:
-    """Send the clone's pushes to `remote_url` through the proxy's push-only route.
+def route_pushes(checkout: Path, remote_url: str, push_route: str = _seal_role.PUSH_ROUTE) -> None:
+    """Send the clone's pushes to `remote_url` through the relay's push-only route, `push_route`.
 
     Git rewrites the push URL only (`pushInsteadOf`), so the harness's fetches keep the real URL. The
     pre-push hook is installed without `_push_guard.install`'s own rewrites, which would send the route's
@@ -233,8 +294,8 @@ def route_pushes(checkout: Path, remote_url: str) -> None:
     nothing else, but the hook still scans the pushed commits for credentials (`_push_guard.scan_main`),
     which no proxy rule can do.
     """
-    run_git(checkout, "config", "--replace-all", f"url.{_seal_role.PUSH_ROUTE}.pushInsteadOf", remote_url)
-    _push_guard.install_hook(checkout, _seal_role.PUSH_ROUTE)
+    run_git(checkout, "config", "--replace-all", f"url.{push_route}.pushInsteadOf", remote_url)
+    _push_guard.install_hook(checkout, push_route)
 
 
 def task_dir_rel(spec: SealSpec | None) -> Path | None:
